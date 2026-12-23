@@ -1,0 +1,89 @@
+{
+  "services": {
+    "heading": "Website, software and digital marketing services",
+    "intro": "Explore EagleBytes website, software and digital marketing services for businesses across India. Choose a service or combine them; every project starts with a short call and a written quote.",
+    "directoryHeading": "Explore a specific service"
+  },
+  "solutions": {
+    "heading": "Digital solutions for healthcare, finance, education and more",
+    "intro": "We start by understanding your users, workflows and constraints. Domain, integration and compliance requirements are confirmed during discovery.",
+    "industries": [
+      {
+        "number": "01",
+        "title": "Healthcare",
+        "description": "Patient-facing and administrative workflows scoped with privacy, access and operational requirements in mind."
+      },
+      {
+        "number": "02",
+        "title": "Finance",
+        "description": "Business workflows and reporting scoped with the organisation’s access, data and review requirements."
+      },
+      {
+        "number": "03",
+        "title": "Education",
+        "description": "Web experiences and learning or admissions workflows planned around users and the tools already in place."
+      },
+      {
+        "number": "04",
+        "title": "Manufacturing",
+        "description": "Operations views and system integrations assessed against available data and existing processes."
+      },
+      {
+        "number": "05",
+        "title": "E-Commerce",
+        "description": "Storefronts planned around product content, checkout requirements and the selected platform."
+      },
+      {
+        "number": "06",
+        "title": "Startups",
+        "description": "Early product scope and release planning based on validated requirements; timelines are agreed in writing."
+      }
+    ]
+  },
+  "portfolio": {
+    "heading": "Website and software projects",
+    "intro": "Browse selected EagleBytes web experiences and digital products. Open each project to review its available details or demo.",
+    "links": [
+      {
+        "href": "/services",
+        "label": "Explore our services"
+      },
+      {
+        "href": "/#start",
+        "label": "Start a project"
+      }
+    ]
+  },
+  "pricing": {
+    "heading": "Website and software project pricing",
+    "intro": "Choose a source-code package from our portfolio or request a written quote for custom design and hosting.",
+    "portfolioLink": {
+      "href": "/portfolio",
+      "label": "Browse the portfolio →"
+    },
+    "packages": [
+      {
+        "title": "One website source code",
+        "price": "₹1,599",
+        "details": "Choose any one website from our portfolio and enquire about its source code.",
+        "cta": "Enquire about one website",
+        "message": "I am interested in the one-website source-code package (₹1,599). My chosen website is: "
+      },
+      {
+        "title": "Any three website source codes",
+        "price": "₹4,099",
+        "details": "Choose any three websites from our portfolio and enquire about their source code.",
+        "cta": "Enquire about three websites",
+        "message": "I am interested in the three-website source-code package (₹4,099). My chosen websites are: "
+      },
+      {
+        "title": "Custom design + hosting",
+        "price": "Let's talk",
+        "details": "Tell us about the design you need and your hosting requirements. We will discuss the scope and prepare a quote.",
+        "cta": "Discuss your requirements",
+        "message": "I would like to discuss custom website design and hosting. My requirements are: "
+      }
+    ],
+    "note": "These packages are not paid for through online checkout. Tell us which websites you want and we will confirm the details with you."
+  }
+}

@@ -1,0 +1,486 @@
+{
+  "version": 1,
+  "pages": [
+    {
+      "slug": "website-design-development",
+      "name": "Website Design & Development",
+      "lastModified": "2026-12-18",
+      "title": "Website Design & Development in India | EagleBytes",
+      "description": "Plan an accessible website or online store with EagleBytes, a Kolkata-based studio serving businesses across India with clear content and mobile usability.",
+      "intro": "A business website should explain what you offer, help the right people take the next step, and remain manageable after launch. We plan and build responsive websites around your brand, content and operational needs.",
+      "fit": "This service is for teams replacing an outdated site, launching a new business, or improving a website that is difficult to use or update.",
+      "challenges": [
+        "Visitors cannot quickly understand the offer or find the next step.",
+        "Pages are hard to update, slow on mobile, or inconsistent across devices.",
+        "A redesign risks losing useful content, links or existing search visibility."
+      ],
+      "deliverables": [
+        "Content structure, page layouts and responsive visual design.",
+        "Accessible front-end implementation and agreed content-management setup.",
+        "On-page metadata, canonical URLs and technical launch checks.",
+        "Handover notes and a scoped plan for hosting or ongoing support."
+      ],
+      "process": [
+        "Review the audience, current site, content and business goals.",
+        "Agree the sitemap, features, responsibilities, budget and timeline.",
+        "Design and build in reviewable stages with content and accessibility checks.",
+        "Test key devices and routes, then launch after written approval."
+      ],
+      "technology": "The stack is selected for the project rather than assumed. Existing EagleBytes work uses HTML, CSS, JavaScript, Node.js and PostgreSQL where suitable; hosting, CMS and integrations are confirmed in the quote.",
+      "faqs": [
+        {
+          "question": "Can you redesign an existing website without losing its search visibility?",
+          "answer": "We can inventory current URLs and metadata, plan redirects where needed, and check the new site before launch. Search rankings cannot be guaranteed."
+        },
+        {
+          "question": "How much does a business website cost?",
+          "answer": "The scope, content, integrations and delivery requirements affect the quote. We confirm price and timing in writing before work starts."
+        }
+      ]
+    },
+    {
+      "slug": "custom-software-development",
+      "name": "Custom Software Development",
+      "lastModified": "2026-12-18",
+      "title": "Custom Software Development in India | EagleBytes",
+      "description": "Scope custom software with the EagleBytes team in Kolkata serving businesses across India, around real workflows, existing systems and delivery requirements.",
+      "intro": "When spreadsheets and disconnected tools create repeated work, custom software can bring a defined process into one place. We start with the workflow and constraints, then scope the smallest useful system before discussing expansion.",
+      "fit": "This service suits businesses with a repeatable process that cannot be handled well by their current tools, and a team available to validate requirements.",
+      "challenges": [
+        "Staff re-enter the same information across several tools.",
+        "Important steps depend on manual reminders or individual knowledge.",
+        "Off-the-shelf software does not fit the agreed workflow or integration needs."
+      ],
+      "deliverables": [
+        "A documented workflow, user roles and acceptance criteria.",
+        "A web application and admin tools scoped to the agreed requirements.",
+        "Selected data, API and integration work with defined failure handling.",
+        "Testing, handover documentation and a maintenance discussion."
+      ],
+      "process": [
+        "Map users, inputs, approvals, exceptions and current tools.",
+        "Prioritize a first release and agree what is explicitly out of scope.",
+        "Build, review and test in stages using representative sample data.",
+        "Deploy after acceptance and document operation and support needs."
+      ],
+      "technology": "Technology choices follow the required users, data, integrations and support model. Node.js, JavaScript and PostgreSQL are part of the existing EagleBytes stack; other platforms are agreed before commitment.",
+      "faqs": [
+        {
+          "question": "Do you replace our existing system?",
+          "answer": "Not by default. Discovery identifies what should remain, integrate, migrate or be retired, and any migration is separately scoped."
+        },
+        {
+          "question": "Can you estimate the cost before discovery?",
+          "answer": "We can discuss a preliminary scope, but a reliable quote depends on workflows, integrations, data and acceptance requirements."
+        }
+      ]
+    },
+    {
+      "slug": "crm-development",
+      "name": "CRM Software Development",
+      "lastModified": "2026-12-18",
+      "title": "CRM Software Development in India | EagleBytes",
+      "description": "Plan a custom CRM with EagleBytes around your lead capture, sales pipeline and follow-up process, with roles and reporting scoped to your team's needs.",
+      "intro": "A CRM is useful only when the team can keep it current and managers can see the next action. We scope customer records, stages, reminders and reporting around the sales process you already use or want to establish.",
+      "fit": "This service is for teams that need a shared view of enquiries and follow-ups, but should begin with a workflow review before choosing custom software.",
+      "challenges": [
+        "Leads sit in inboxes or spreadsheets without a clear owner.",
+        "Follow-up dates and conversation history are difficult to find.",
+        "Reports do not match the team's actual pipeline stages."
+      ],
+      "deliverables": [
+        "Lead and customer fields, roles and pipeline stages agreed with the team.",
+        "Capture forms, tasks and reminders included in the approved scope.",
+        "Search, filters and reports based on defined operational questions.",
+        "Data import assessment, access controls and user handover."
+      ],
+      "process": [
+        "Map lead sources, qualification, handoffs and reporting needs.",
+        "Review data quality and decide whether an import is appropriate.",
+        "Build a small workflow, test it with representative users and refine.",
+        "Roll out with training, ownership and a documented support path."
+      ],
+      "technology": "A web CRM can use Node.js, JavaScript and PostgreSQL, as in the existing EagleBytes stack. Email, messaging, calendar and payment integrations are included only after provider, permissions and costs are agreed.",
+      "faqs": [
+        {
+          "question": "Can you move our spreadsheet data into a CRM?",
+          "answer": "We first review the fields, duplicates, consent and data quality. Any import is planned and tested before production records are changed."
+        },
+        {
+          "question": "Will the CRM send WhatsApp or email messages automatically?",
+          "answer": "Only if the chosen provider, approved message flows and applicable consent requirements are confirmed in scope."
+        }
+      ]
+    },
+    {
+      "slug": "healthcare-software-development",
+      "name": "Healthcare Software Development",
+      "lastModified": "2026-12-18",
+      "title": "Healthcare Software Development in India | EagleBytes",
+      "description": "Scope healthcare websites and workflow software with privacy, user roles and needs reviewed in discovery before agreeing data handling and integrations.",
+      "intro": "Healthcare software needs careful discovery of users, information flows and operational responsibilities. We can scope patient-facing and administrative web workflows, with privacy and applicable regulatory requirements reviewed before implementation.",
+      "fit": "This service is for healthcare organizations that can identify the intended users, accountable product owner and requirements for handling health information.",
+      "challenges": [
+        "Patients and staff navigate disconnected information and booking steps.",
+        "Access needs differ between patients, clinicians and administrators.",
+        "Privacy, retention and integration requirements are not yet documented."
+      ],
+      "deliverables": [
+        "User journeys, roles and information-flow mapping.",
+        "A scoped portal, booking or administrative workflow where appropriate.",
+        "A review of authentication, access and data-handling requirements.",
+        "A written list of assumptions, integrations and external compliance reviews."
+      ],
+      "process": [
+        "Identify users, data categories, system owners and operational risks.",
+        "Confirm applicable legal, clinical, hosting and security requirements with the client.",
+        "Prototype and test the agreed workflows with authorized stakeholders.",
+        "Release only after acceptance, access review and an agreed operating plan."
+      ],
+      "technology": "Architecture and providers are selected after privacy and security requirements are known. The existing EagleBytes stack includes Node.js and PostgreSQL, but no certification or regulatory compliance is implied by using a particular technology.",
+      "faqs": [
+        {
+          "question": "Is EagleBytes healthcare software certified or HIPAA compliant?",
+          "answer": "No certification or compliance status is claimed here. Applicable requirements, hosting controls and independent review must be confirmed for each project before implementation."
+        },
+        {
+          "question": "Can you integrate with an existing clinical system?",
+          "answer": "We can assess documented APIs and access requirements during discovery. Integration feasibility is confirmed before it is included in a quote."
+        }
+      ]
+    },
+    {
+      "slug": "hospital-management-software",
+      "name": "Hospital Management Software",
+      "lastModified": "2026-12-18",
+      "title": "Hospital Management Software Development in India | EagleBytes",
+      "description": "Scope hospital operations software around staff roles, patient workflows and existing systems, reviewing privacy and integration requirements before build.",
+      "intro": "Hospital operations span multiple teams and systems. A useful software project begins by documenting the exact workflow, data owners and handoffs rather than promising a generic all-in-one platform.",
+      "fit": "This service is for hospital teams with an accountable process owner and a clear first workflow to improve, such as administration, scheduling or internal coordination.",
+      "challenges": [
+        "Teams repeat data entry between operational tools.",
+        "Approvals and handoffs are difficult to audit or follow.",
+        "A proposed platform has not yet been assessed against existing systems and policies."
+      ],
+      "deliverables": [
+        "A workflow map with roles, permissions and exception paths.",
+        "A scoped administrative or patient-service web application.",
+        "Integration and data-migration feasibility notes.",
+        "Testing and an operational handover plan."
+      ],
+      "process": [
+        "Interview authorized stakeholders and map the first workflow.",
+        "Confirm security, privacy, retention and integration requirements with the organization.",
+        "Prototype and validate the agreed functions before expanding scope.",
+        "Test with approved sample data and prepare a controlled rollout."
+      ],
+      "technology": "The platform and hosting model are chosen after the organization's technical and compliance requirements are documented. No clinical certification, interoperability standard or regulatory approval is assumed.",
+      "faqs": [
+        {
+          "question": "Can you build a complete hospital information system?",
+          "answer": "That scope requires detailed discovery, specialist review and a phased delivery plan. We do not represent this page as a prebuilt or certified hospital system."
+        },
+        {
+          "question": "Can patient data be used during testing?",
+          "answer": "Testing should use approved, minimized or synthetic data unless the organization has authorized another controlled approach."
+        }
+      ]
+    },
+    {
+      "slug": "restaurant-crm-development",
+      "name": "Restaurant CRM Development",
+      "lastModified": "2026-12-18",
+      "title": "Restaurant CRM Development in India | EagleBytes",
+      "description": "Plan restaurant customer, reservation and enquiry workflows around the service team and existing tools, with roles and CRM needs scoped before build.",
+      "intro": "Restaurant teams may need a clearer view of enquiries, reservations, repeat customers or catering requests. We scope the specific workflow first and avoid adding customer data or messaging features without a clear purpose.",
+      "fit": "This service is for restaurant operators who can identify the guest or sales workflow to improve and the systems staff already use.",
+      "challenges": [
+        "Reservation and catering enquiries arrive through separate channels.",
+        "Staff cannot easily see follow-up or guest preferences they are allowed to use.",
+        "Promotional messages risk being sent without clear permission or controls."
+      ],
+      "deliverables": [
+        "A workflow and data-minimization review for the chosen use case.",
+        "A scoped enquiry, reservation or customer-management interface.",
+        "Role-based access and operational reports where required.",
+        "Integration feasibility and staff handover notes."
+      ],
+      "process": [
+        "Map guest touchpoints and staff responsibilities.",
+        "Select the smallest workflow that addresses a measured operational problem.",
+        "Test with sample records and staff feedback.",
+        "Agree launch, retention and any message-consent rules before rollout."
+      ],
+      "technology": "A web CRM can use the existing Node.js, JavaScript and PostgreSQL stack. Reservation, point-of-sale and messaging integrations depend on provider documentation and are not assumed.",
+      "faqs": [
+        {
+          "question": "Can it connect to our reservation or point-of-sale platform?",
+          "answer": "We assess the vendor's API and account permissions during discovery. The integration is quoted only after feasibility is confirmed."
+        },
+        {
+          "question": "Can it send offers to restaurant guests?",
+          "answer": "Only with an agreed provider, clear opt-in and unsubscribe handling, and a reviewed data-use policy."
+        }
+      ]
+    },
+    {
+      "slug": "real-estate-crm-development",
+      "name": "Real Estate CRM Development",
+      "lastModified": "2026-12-18",
+      "title": "Real Estate CRM Development in India | EagleBytes",
+      "description": "Scope real estate CRM around lead capture, property listings and follow-up, aligning user roles with your sales process and existing listing tools.",
+      "intro": "Property enquiries can become difficult to manage when listings, lead ownership and follow-ups live in different places. We map the team's actual sales process before deciding whether a custom CRM is warranted.",
+      "fit": "This service is for brokers, agencies or property teams that can define lead stages, listing data and the people who need access.",
+      "challenges": [
+        "Leads are duplicated or assigned without a clear follow-up owner.",
+        "Property availability and enquiry history are difficult to reconcile.",
+        "Managers lack a consistent view of pipeline activity."
+      ],
+      "deliverables": [
+        "Lead stages, property fields and role permissions documented.",
+        "A scoped CRM interface for capture, search and follow-up.",
+        "Import and listing-integration feasibility assessment.",
+        "Reports based on agreed definitions rather than unverified performance claims."
+      ],
+      "process": [
+        "Map lead sources, listing workflow and team handoffs.",
+        "Review existing data and decide what should be migrated.",
+        "Build and test the selected workflow with representative users.",
+        "Document ownership, training and future integration options."
+      ],
+      "technology": "The proposed stack is chosen to fit data, access and integration needs. Node.js and PostgreSQL are part of the current EagleBytes stack; listing portals and messaging providers require separate feasibility checks.",
+      "faqs": [
+        {
+          "question": "Can the CRM import property listings from portals?",
+          "answer": "Only where the portal offers an authorized integration and the required access is available. We confirm this before including it in scope."
+        },
+        {
+          "question": "Will it guarantee more property sales?",
+          "answer": "No software can guarantee sales. The system can support agreed workflows; business outcomes depend on many factors outside the software."
+        }
+      ]
+    },
+    {
+      "slug": "ecommerce-development",
+      "name": "E-commerce Development",
+      "lastModified": "2026-12-18",
+      "title": "E-commerce Website Development in India | EagleBytes",
+      "description": "Plan an online store around catalog, checkout, fulfilment and content needs, confirming payment, shipping and integrations before agreeing the build scope.",
+      "intro": "An online store connects product content, checkout, stock, payments and fulfilment. We scope those operational pieces together so the storefront is usable by customers and manageable by the team.",
+      "fit": "This service is for businesses launching or improving a catalogue and checkout, with a clear owner for product data, payment accounts and fulfilment.",
+      "challenges": [
+        "Product information and inventory are difficult to maintain.",
+        "Checkout or payment requirements are unclear across devices.",
+        "Order handling depends on manual messages or spreadsheet updates."
+      ],
+      "deliverables": [
+        "Catalog structure and mobile-friendly storefront design.",
+        "A checkout and payment flow using an agreed provider.",
+        "Order administration and fulfilment steps within approved scope.",
+        "Technical SEO, analytics-consent and launch checks."
+      ],
+      "process": [
+        "Review products, pricing ownership, tax, shipping and returns.",
+        "Select a platform and payment provider based on requirements and fees.",
+        "Build and test checkout using sandbox/test credentials.",
+        "Launch only after the merchant approves content, policies and payment setup."
+      ],
+      "technology": "Platform selection depends on catalog size, integrations, maintenance and provider fees. The existing EagleBytes stack includes JavaScript, Node.js and PostgreSQL; no payment provider or paid platform is assumed.",
+      "faqs": [
+        {
+          "question": "Can you set up payments and shipping?",
+          "answer": "We can scope supported providers and integrations. Merchant accounts, transaction fees, tax settings and policies remain the business owner's responsibility."
+        },
+        {
+          "question": "Can you promise a conversion rate?",
+          "answer": "No. We can test usability and performance, but sales and conversion results depend on products, traffic, pricing and other factors."
+        }
+      ]
+    },
+    {
+      "slug": "ai-automation",
+      "name": "AI Automation",
+      "lastModified": "2026-12-18",
+      "title": "AI Automation Services in India | EagleBytes",
+      "description": "Identify practical business tasks for AI agents or workflow automation, with human review, data controls, integration needs and ongoing costs scoped first.",
+      "intro": "Automation is most useful when a process is understood and exceptions are handled safely. We identify suitable repetitive tasks, define where a person must review the result, and assess data and provider costs before implementation.",
+      "fit": "This service is for teams with a repeatable workflow, an accountable owner and a clear way to verify whether automation is accurate and useful.",
+      "challenges": [
+        "Routine information is copied between systems by hand.",
+        "Automation ideas lack clear exception or human-approval steps.",
+        "Data access, model-provider terms or recurring usage costs are not understood."
+      ],
+      "deliverables": [
+        "A workflow assessment and prioritized automation proposal.",
+        "A limited proof of concept using approved test data where appropriate.",
+        "Human review, fallback and error-handling rules.",
+        "Provider, privacy and ongoing cost assumptions documented before rollout."
+      ],
+      "process": [
+        "Document inputs, outputs, failure cases and the accountable owner.",
+        "Assess whether rules-based automation is safer than an AI model.",
+        "Test with approved data and define a human handoff.",
+        "Proceed only after the client approves providers, data use and costs."
+      ],
+      "technology": "The implementation may use APIs and existing business systems. No paid model, AI provider or recurring service is selected without explicit approval; model output is not treated as authoritative without suitable review.",
+      "faqs": [
+        {
+          "question": "Can an AI agent make decisions without human review?",
+          "answer": "That depends on the task and risk. High-impact or uncertain actions should have defined limits, logging and human approval."
+        },
+        {
+          "question": "Are model usage fees included?",
+          "answer": "No provider or fee is assumed. Any third-party service and recurring cost is identified and approved before integration."
+        }
+      ]
+    },
+    {
+      "slug": "digital-marketing",
+      "name": "Digital Marketing",
+      "lastModified": "2026-12-18",
+      "title": "Digital Marketing Services in India | EagleBytes",
+      "description": "Plan digital marketing around defined audiences, approved channels and measurable goals, with campaign scope and reporting agreed without traffic guarantees.",
+      "intro": "Digital marketing works best when the audience, offer and next action are clear. We can help plan content, landing pages and channel activity, then report against data sources the business has approved.",
+      "fit": "This service is for businesses ready to define a target audience, provide accurate product information and review results on an agreed schedule.",
+      "challenges": [
+        "Marketing activity is spread across channels without a common goal.",
+        "Landing pages do not give visitors a clear next step.",
+        "Reports mix clicks, leads and sales without agreed definitions."
+      ],
+      "deliverables": [
+        "A channel and content plan tied to defined business objectives.",
+        "Landing-page recommendations and conversion-path review.",
+        "Analytics setup subject to consent and access approvals.",
+        "A reporting outline that separates measured outcomes from estimates."
+      ],
+      "process": [
+        "Agree audience, offer, budget owner and success measures.",
+        "Review current pages, content and available analytics.",
+        "Prepare campaigns or content for owner approval before publishing.",
+        "Review verified results and adjust the plan without promising outcomes."
+      ],
+      "technology": "Tools are selected with the client. Existing site integrations include Google Tag Manager and consent-gated Google Analytics; advertising accounts, media budgets and paid platforms are not activated by this page.",
+      "faqs": [
+        {
+          "question": "Do you guarantee leads or sales?",
+          "answer": "No. We agree measurable work and reporting, but audience response and commercial results cannot be guaranteed."
+        },
+        {
+          "question": "Will you launch paid campaigns?",
+          "answer": "Campaigns and spending require the account owner's explicit approval, budget and access. No advertising is activated by requesting a quote."
+        }
+      ]
+    },
+    {
+      "slug": "seo-services",
+      "name": "SEO Services",
+      "lastModified": "2026-12-18",
+      "title": "SEO Services in India | EagleBytes",
+      "description": "Improve technical crawlability, page quality and measurement with SEO work based on verified site data, prioritizing useful fixes over ranking promises.",
+      "intro": "Search optimization starts with making the site accessible, understandable and useful to visitors. We review technical foundations and page intent, then prioritize improvements using available Search Console and analytics evidence.",
+      "fit": "This service is for businesses that can provide access to their website and webmaster tools and are prepared for sustained, evidence-based improvements.",
+      "challenges": [
+        "Important pages, redirects or crawl rules are difficult to verify.",
+        "Several pages target the same intent or have incomplete metadata.",
+        "SEO reports rely on assumed search volumes or guaranteed ranking claims."
+      ],
+      "deliverables": [
+        "Technical crawl and indexability review with evidence and priorities.",
+        "Canonical, sitemap, metadata and internal-link recommendations.",
+        "Content mapping based on verified query data when available.",
+        "A change log and follow-up checks in the owner's webmaster tools."
+      ],
+      "process": [
+        "Confirm the site's canonical host, crawl rules and analytics consent setup.",
+        "Review pages, queries and errors from authorized search tools.",
+        "Prioritize changes that improve user experience and technical reliability.",
+        "Retest and report actual responses without promising indexing or rank."
+      ],
+      "technology": "The current EagleBytes site uses Next.js with a custom Node.js API, a server-generated sitemap and optional IndexNow. Search Console and Bing access depend on owner permissions.",
+      "faqs": [
+        {
+          "question": "Can you guarantee a first-page ranking?",
+          "answer": "No. Search engines control indexing and rankings; no position or timing is guaranteed."
+        },
+        {
+          "question": "Do you use paid SEO APIs?",
+          "answer": "No paid API is assumed. If a data source is unavailable, the report marks it as unverified rather than inventing volume or difficulty."
+        }
+      ]
+    },
+    {
+      "slug": "mobile-app-development",
+      "name": "Mobile App Development",
+      "lastModified": "2026-12-18",
+      "title": "Mobile App Development in India | EagleBytes",
+      "description": "Scope a mobile product around its users, device needs and operating model before choosing web, cross-platform or native delivery, features and integrations.",
+      "intro": "A mobile product may be best delivered as a responsive website, installable web app, cross-platform application or native app. We clarify the user need, device features, distribution and ongoing support before choosing an approach.",
+      "fit": "This service is for organizations with a defined mobile use case, product owner and willingness to test with representative users.",
+      "challenges": [
+        "The required device features and offline behavior are unclear.",
+        "A mobile app is proposed when a responsive web flow may be sufficient.",
+        "Store publishing, maintenance and platform responsibilities are unplanned."
+      ],
+      "deliverables": [
+        "User journeys, device requirements and platform options.",
+        "A scoped interface and implementation plan.",
+        "API, authentication and data requirements where needed.",
+        "Testing and distribution steps agreed with the owner."
+      ],
+      "process": [
+        "Identify users, tasks, devices and connectivity assumptions.",
+        "Compare responsive web, PWA, cross-platform and native options.",
+        "Prototype and validate the highest-priority flow.",
+        "Agree release, store-account ownership and maintenance responsibilities."
+      ],
+      "technology": "No mobile framework is assumed. Web components can use the existing JavaScript and Node.js stack; cross-platform or native technology is selected only after platform requirements and team ownership are confirmed.",
+      "faqs": [
+        {
+          "question": "Do you publish apps to the Apple App Store or Google Play?",
+          "answer": "Store release depends on the selected platform, owner accounts, review requirements and agreed scope. No store approval is guaranteed."
+        },
+        {
+          "question": "Should we build an app or a mobile website?",
+          "answer": "We compare device features, distribution, maintenance and user needs during discovery before recommending an approach."
+        }
+      ]
+    },
+    {
+      "slug": "cinematic-3d-web-design",
+      "name": "Cinematic & 3D Website Design",
+      "lastModified": "2026-12-18",
+      "title": "Cinematic 3D Website Design in India | EagleBytes",
+      "description": "Design cinematic, motion-rich websites with responsive media, accessible controls and reduced-motion support, balancing story, usability and performance.",
+      "intro": "Cinematic visuals can make a product or brand memorable, but they must support the message rather than slow down or obstruct the experience. We plan motion, imagery and 3D effects around the audience, devices and performance budget.",
+      "fit": "This service suits brands with a clear visual direction and media assets or an approved production plan for an interactive web experience.",
+      "challenges": [
+        "Visual effects compete with content or make key actions hard to find.",
+        "Large video and 3D assets delay mobile content.",
+        "Motion needs to respect reduced-motion preferences and user controls."
+      ],
+      "deliverables": [
+        "A visual direction and interaction plan tied to page goals.",
+        "Responsive layouts with progressive media loading.",
+        "Reduced-motion and keyboard-accessibility checks.",
+        "Asset optimization and browser/device testing within an agreed budget."
+      ],
+      "process": [
+        "Agree the story, assets, devices and content priorities.",
+        "Prototype motion and fallback states before full production.",
+        "Optimize media and verify mobile, reduced-motion and no-autoplay behavior.",
+        "Measure real page behavior and refine after launch."
+      ],
+      "technology": "The implementation may use CSS, JavaScript, WebGL or video depending on the brief. The existing site already uses deferred video, WebP posters, responsive variants and reduced-motion safeguards; exact effects are separately scoped.",
+      "faqs": [
+        {
+          "question": "Will cinematic effects work on every phone?",
+          "answer": "The experience is tested against agreed devices and includes suitable fallbacks, but hardware and browser behavior vary."
+        },
+        {
+          "question": "Will 3D animation reduce performance?",
+          "answer": "It can add cost. We budget assets, defer non-critical media and measure the result rather than promising a score."
+        }
+      ]
+    }
+  ]
+}
