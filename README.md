@@ -23,8 +23,7 @@ Local development uses Node's built-in SQLite database and stores uploads in `up
 1. Install **Node.js 22.13+**.
 2. Copy `.env.example` to `.env` and set `JWT_SECRET` (run `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`), `ADMIN_EMAIL`, `ADMIN_PASSWORD`.
 3. `npm run dev`, then open http://localhost:3000 and http://localhost:3000/admin
-4. On first start 6 sample projects are added unless `SEED_DEMO=false` is set.
-5. For production, run `npm run build` followed by `npm start`. The Node API listens on loopback at port 3001 by default; Next.js serves the public port.
+4. For production, run `npm run build` followed by `npm start`. The Node API listens on loopback at port 3001 by default; Next.js serves the public port.
 
 ## Home page slider
 The "Featured projects" slider reads published projects from the database every time the page loads:

@@ -1,0 +1,21 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { margin: 0; }
+main { max-width: 56rem; margin: 0 auto; padding: 1.5rem 1rem 4rem; }
+header, header form, summary { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+header { justify-content: space-between; }
+label { display: grid; gap: .25rem; font-size: .875rem; }
+input, select, textarea, button { font: inherit; padding: .5rem .65rem; border: 1px solid GrayText; border-radius: .4rem; min-width: 0; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .5; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .75rem; }
+.stats div, details { border: 1px solid color-mix(in srgb, GrayText 40%, transparent); border-radius: .5rem; padding: .75rem 1rem; }
+dt { font-size: .8rem; opacity: .7; }
+dd { margin: 0; font-size: 1.5rem; font-weight: 600; }
+.runner { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; }
+.wide, .runner button { grid-column: 1 / -1; }
+details { margin-bottom: .5rem; }
+summary { cursor: pointer; align-items: center; }
+summary time { margin-left: auto; font-size: .8rem; opacity: .7; }
+pre { overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; }
+.error { color: light-dark(#b00020, #ff8a95); }
+.success { color: light-dark(#146c2e, #6fdc8c); }
