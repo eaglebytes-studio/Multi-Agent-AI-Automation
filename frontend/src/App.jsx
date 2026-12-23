@@ -1,188 +1,595 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 const API = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/+$/, '');
+const DEMO_TOKEN = import.meta.env.VITE_DEMO_TOKEN || '';
+const TOKEN_KEY = 'api_access_token';
 
-const LABELS = {
-  'trend-research': 'Trend research',
-  'content-script': 'Content script',
-  optimization: 'Optimization',
-  'n8n-publish': 'Send to n8n',
+const AGENTS = [
+  { name: 'trend-research', label: 'Trend Research', short: 'Research', description: 'Find the signal in what is trending.' },
+  { name: 'content-script', label: 'Content Script', short: 'Script', description: 'Turn an idea into a ready-to-shoot script.' },
+  { name: 'optimization', label: 'Optimization', short: 'Optimize', description: 'Tune a saved script for stronger retention.' },
+  { name: 'n8n-publish', label: 'n8n Publish', short: 'Publish', description: 'Send approved content into your workflow.' },
+];
+const NEEDS_ITEM = new Set(['optimization', 'n8n-publish']);
+const PLATFORMS = ['Instagram Reels', 'TikTok', 'YouTube Shorts', 'YouTube', 'LinkedIn'];
+const EMPTY_DATA = {
+  agents: AGENTS.map(({ name }) => ({ name, configured: false })),
+  stats: { total_runs: 0, success_rate: null, avg_latency_ms: null, content_items: 0 },
+  runs: [],
+  items: [],
 };
-const NEEDS_ITEM = ['optimization', 'n8n-publish'];
+
+class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function readToken() {
-  try { return sessionStorage.getItem('token') || ''; } catch { return ''; }
+  try {
+    const saved = window.localStorage.getItem(TOKEN_KEY) || window.localStorage.getItem('token');
+    if (saved) return saved;
+  } catch {
+    // Continue with the previous-session and public-demo options.
+  }
+  try {
+    return window.sessionStorage.getItem('token') || DEMO_TOKEN;
+  } catch {
+    return DEMO_TOKEN;
+  }
 }
 
 async function request(path, token, body) {
-  if (!API) throw new Error('VITE_API_BASE_URL is not set for this build');
+  if (!API) throw new Error('VITE_API_BASE_URL is not set for this build.');
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   if (body) headers['Content-Type'] = 'application/json';
-  const res = await fetch(API + path, {
-    method: body ? 'POST' : 'GET',
-    headers,
-    body: body && JSON.stringify(body),
-  }).catch(() => { throw new Error('Cannot reach the backend'); });
-  const data = await res.json().catch(() => null);
-  if (!res.ok) {
+
+  let response;
+  try {
+    response = await fetch(API + path, {
+      method: body ? 'POST' : 'GET',
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new Error('Cannot reach the backend. It may be starting up or temporarily unavailable.');
+  }
+
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
     const detail = data?.detail;
-    throw new Error(typeof detail === 'string' ? detail : `Request failed (HTTP ${res.status})`);
+    throw new ApiError(typeof detail === 'string' ? detail : `Request failed (HTTP ${response.status}).`, response.status);
   }
   return data;
 }
 
-const when = (iso) => new Date(iso).toLocaleString();
-const show = (value, unit = '') => (value === null || value === undefined ? '—' : `${value}${unit}`);
+function useCountUp(value, duration = 850) {
+  const target = typeof value === 'number' && Number.isFinite(value) ? value : null;
+  const previous = useRef(0);
+  const [display, setDisplay] = useState(0);
+
+  useEffect(() => {
+    if (target === null) return undefined;
+    const from = previous.current;
+    const start = performance.now();
+    let frame;
+    const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (reducedMotion) {
+      setDisplay(target);
+      previous.current = target;
+      return undefined;
+    }
+
+    const tick = (now) => {
+      const progress = Math.min((now - start) / duration, 1);
+      const eased = 1 - (1 - progress) ** 3;
+      setDisplay(from + (target - from) * eased);
+      if (progress < 1) frame = window.requestAnimationFrame(tick);
+      else previous.current = target;
+    };
+
+    frame = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(frame);
+  }, [target, duration]);
+
+  return target === null ? null : display;
+}
+
+function Icon({ name, size = 18 }) {
+  const common = { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true };
+  const paths = {
+    sparkles: <><path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z" /><path d="m19 14 .9 2.1L22 17l-2.1.9L19 20l-.9-2.1L16 17l2.1-.9L19 14Z" /></>,
+    layers: <><path d="m12 3 9 5-9 5-9-5 9-5Z" /><path d="m3 12 9 5 9-5" /><path d="m3 16 9 5 9-5" /></>,
+    clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+    files: <><path d="M14 2H6a2 2 0 0 0-2 2v14" /><path d="M10 6h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z" /><path d="M12 11h4m-4 4h4" /></>,
+    settings: <><circle cx="12" cy="12" r="3" /><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2Z" transform="translate(-1 -1) scale(1.08)" /></>,
+    copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>,
+    check: <path d="m5 12 4 4L19 6" />,
+    arrow: <><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></>,
+    refresh: <><path d="M20 7v5h-5" /><path d="M4 17v-5h5" /><path d="M5.6 9a7 7 0 0 1 11.6-2L20 12M4 12l2.8 5a7 7 0 0 0 11.6-2" /></>,
+    close: <><path d="m18 6-12 12M6 6l12 12" /></>,
+  };
+  return <svg {...common}>{paths[name] || paths.sparkles}</svg>;
+}
+
+function Count({ value, suffix = '', decimals = 0 }) {
+  const count = useCountUp(value);
+  if (count === null) return <>{'—'}</>;
+  return <>{count.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}{suffix}</>;
+}
+
+function CopyButton({ value }) {
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState('');
+  const timeout = useRef();
+
+  useEffect(() => () => window.clearTimeout(timeout.current), []);
+
+  async function copy(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    setError('');
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      window.clearTimeout(timeout.current);
+      timeout.current = window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setError('Copy unavailable');
+    }
+  }
+
+  return (
+    <span className="copy-control">
+      <button className="icon-button copy-button" type="button" onClick={copy} aria-label={copied ? 'Copied to clipboard' : 'Copy details'} title={copied ? 'Copied' : 'Copy details'}>
+        {copied ? <Icon name="check" size={15} /> : <Icon name="copy" size={15} />}
+      </button>
+      {error && <span className="copy-error" role="status">{error}</span>}
+    </span>
+  );
+}
+
+function SettingsModal({ token, onClose, onSave }) {
+  const [value, setValue] = useState(token);
+  const [error, setError] = useState('');
+
+  function submit(event) {
+    event.preventDefault();
+    try {
+      if (value.trim()) window.localStorage.setItem(TOKEN_KEY, value.trim());
+      else {
+        window.localStorage.removeItem(TOKEN_KEY);
+        window.localStorage.removeItem('token');
+        window.sessionStorage.removeItem('token');
+      }
+      onSave(value.trim());
+      onClose();
+    } catch {
+      onSave(value.trim());
+      setError('Token is active for this session, but browser storage is unavailable.');
+    }
+  }
+
+  useEffect(() => {
+    function onKeyDown(event) {
+      if (event.key === 'Escape') onClose();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div className="modal-heading">
+          <div className="modal-icon"><Icon name="settings" /></div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Close settings"><Icon name="close" /></button>
+        </div>
+        <p className="eyebrow">WORKSPACE ACCESS</p>
+        <h2 id="settings-title">Connect your command center</h2>
+        <p className="modal-copy">Add your API access token to unlock live agent runs and private dashboard data.</p>
+        <form onSubmit={submit}>
+          <label className="field-label" htmlFor="access-token">API access token</label>
+          <input id="access-token" className="text-input" type="password" autoComplete="current-password" placeholder="Paste your bearer token" value={value} onChange={(event) => setValue(event.target.value)} />
+          {error && <p className="inline-error" role="alert">{error}</p>}
+          <div className="modal-actions">
+            {token && <button className="button button-quiet" type="button" onClick={() => setValue('')}>Clear token</button>}
+            <button className="button button-primary" type="submit">{value.trim() ? 'Save & connect' : 'Continue in view mode'}</button>
+          </div>
+        </form>
+        {DEMO_TOKEN && <p className="modal-footnote">A demo token is configured for this build. A saved token takes priority.</p>}
+      </section>
+    </div>
+  );
+}
+
+function HealthPill({ status, onRefresh }) {
+  const label = status === 'connected' ? 'Backend online' : status === 'offline' ? 'Backend offline' : 'Waking up';
+  return (
+    <button className={`health-pill health-${status}`} type="button" onClick={onRefresh} title="Check backend health">
+      <span className="health-dot" />
+      <span>{label}</span>
+    </button>
+  );
+}
+
+function AgentPipeline({ agent, onSelect, runs, runningAgent }) {
+  const currentIndex = AGENTS.findIndex((entry) => entry.name === runningAgent);
+  const latest = useMemo(() => {
+    const byAgent = new Map();
+    runs.forEach((run) => {
+      if (!byAgent.has(run.agent_name)) byAgent.set(run.agent_name, run);
+    });
+    return byAgent;
+  }, [runs]);
+
+  function statusFor(name) {
+    if (runningAgent === name) return 'running';
+    const last = latest.get(name);
+    if (last?.status === 'success') return 'completed';
+    if (last?.status === 'error') return 'error';
+    return 'idle';
+  }
+
+  return (
+    <section className="panel pipeline-panel" aria-labelledby="pipeline-heading">
+      <div className="section-heading">
+        <div>
+          <p className="eyebrow">YOUR CONTENT ENGINE</p>
+          <h2 id="pipeline-heading">Agent workflow</h2>
+        </div>
+        <span className="pipeline-caption"><span className="tiny-live-dot" /> 4 agents · connected flow</span>
+      </div>
+      <div className="pipeline">
+        <svg className="pipeline-lines" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
+          {[250, 500, 750].map((x, index) => {
+            const active = currentIndex >= 0 && (index === currentIndex || index === currentIndex - 1);
+            return (
+              <g key={x}>
+                <path className="pipeline-track" d={`M ${x - 30} 50 H ${x + 30}`} />
+                {active && <path className="pipeline-flow" d={`M ${x - 30} 50 H ${x + 30}`} />}
+                {active && <circle className="pipeline-packet" r="3.5"><animateMotion dur="1.15s" repeatCount="indefinite" path={`M ${x - 30} 50 H ${x + 30}`} /></circle>}
+              </g>
+            );
+          })}
+        </svg>
+        <div className="pipeline-nodes">
+          {AGENTS.map((entry, index) => {
+            const status = statusFor(entry.name);
+            const selected = agent === entry.name;
+            return (
+              <button
+                type="button"
+                key={entry.name}
+                className={`pipeline-node ${selected ? 'is-selected' : ''} ${status !== 'idle' ? `node-${status}` : ''}`}
+                onClick={() => onSelect(entry.name)}
+                aria-pressed={selected}
+              >
+                <span className="node-topline"><span className={`node-index ${status === 'completed' ? 'index-complete' : ''}`}>{status === 'completed' ? <Icon name="check" size={14} /> : `0${index + 1}`}</span><StatusBadge status={status} compact /></span>
+                <span className="node-name">{entry.label}</span>
+                <span className="node-description">{entry.description}</span>
+                <span className="node-select">{selected ? 'Selected' : 'Select agent'} <Icon name="arrow" size={14} /></span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function StatusBadge({ status, compact = false }) {
+  const label = status === 'completed' ? 'Completed' : status === 'running' ? 'Running' : status === 'error' ? 'Error' : 'Idle';
+  return (
+    <span className={`status-badge status-${status} ${compact ? 'status-compact' : ''}`}>
+      {status === 'running' ? <span className="status-spinner" /> : status === 'completed' ? <Icon name="check" size={12} /> : <span className="status-mark" />}
+      <span>{label}</span>
+    </span>
+  );
+}
+
+function MetricCard({ label, value, suffix = '', decimals = 0, icon, tone, helper }) {
+  return (
+    <article className={`metric-card metric-${tone}`}>
+      <div className="metric-top">
+        <span className="metric-icon"><Icon name={icon} /></span>
+        <span className="metric-live">LIVE</span>
+      </div>
+      <p className="metric-label">{label}</p>
+      <p className="metric-value"><Count value={value} suffix={suffix} decimals={decimals} /></p>
+      <p className="metric-helper">{helper}</p>
+    </article>
+  );
+}
+
+function RunCard({ run }) {
+  const detail = JSON.stringify({ input: run.input_payload, output: run.output_result, error: run.error_message }, null, 2);
+  return (
+    <details className="history-card">
+      <summary>
+        <span className={`history-agent-icon history-${run.status}`}><Icon name={run.status === 'success' ? 'check' : run.status === 'running' ? 'clock' : 'sparkles'} size={16} /></span>
+        <span className="history-primary"><strong>{AGENTS.find((entry) => entry.name === run.agent_name)?.label || run.agent_name}</strong><small>Run #{run.id} · {run.latency_ms == null ? '—' : `${run.latency_ms} ms`}</small></span>
+        <StatusBadge status={run.status === 'success' ? 'completed' : run.status} />
+        <time>{new Date(run.created_at).toLocaleString()}</time>
+        <CopyButton value={detail} />
+      </summary>
+      <div className="history-preview">
+        {run.error_message && <p className="inline-error">{run.error_message}</p>}
+        <pre>{detail}</pre>
+      </div>
+    </details>
+  );
+}
+
+function ContentCard({ item }) {
+  const [showJson, setShowJson] = useState(false);
+  const script = item.script_json || {};
+  const detail = JSON.stringify({ platform: item.platform, status: item.status, script }, null, 2);
+  return (
+    <article className="content-card">
+      <div className="content-card-heading">
+        <div className="content-card-mark"><Icon name="files" /></div>
+        <div className="content-card-title"><h3>{item.title}</h3><p>{item.platform} <span>·</span> #{item.id}</p></div>
+        <span className={`content-status ${item.status === 'sent' ? 'is-sent' : ''}`}>{item.status === 'sent' ? 'Sent' : 'Draft'}</span>
+        <CopyButton value={detail} />
+      </div>
+      {script.hook && <blockquote>{script.hook}</blockquote>}
+      {Array.isArray(script.scenes) && script.scenes.length > 0 && (
+        <div className="scene-strip">
+          {script.scenes.slice(0, 3).map((scene, index) => (
+            <div className="scene-chip" key={`${item.id}-scene-${index}`}><span>SCENE 0{index + 1}</span><p>{typeof scene === 'string' ? scene : scene?.visual || scene?.voiceover || 'Scene details'}</p></div>
+          ))}
+          {script.scenes.length > 3 && <span className="scene-more">+{script.scenes.length - 3} more</span>}
+        </div>
+      )}
+      <div className="content-card-footer">
+        <time>{new Date(item.created_at).toLocaleString()}</time>
+        <button className="text-button" type="button" onClick={() => setShowJson((shown) => !shown)} aria-expanded={showJson}>
+          {showJson ? 'Hide script' : 'View full script'} <Icon name="arrow" size={14} />
+        </button>
+      </div>
+      {showJson && <pre className="script-json">{JSON.stringify(script, null, 2)}</pre>}
+    </article>
+  );
+}
 
 export default function App() {
   const [token, setToken] = useState(readToken);
-  const [draftToken, setDraftToken] = useState(token);
-  const [data, setData] = useState(null);
+  const [data, setData] = useState(EMPTY_DATA);
+  const [viewMode, setViewMode] = useState(false);
   const [loadError, setLoadError] = useState('');
+  const [health, setHealth] = useState('waking');
   const [agent, setAgent] = useState('trend-research');
   const [topic, setTopic] = useState('');
   const [platform, setPlatform] = useState('Instagram Reels');
   const [itemId, setItemId] = useState('');
   const [busy, setBusy] = useState(false);
+  const [runningAgent, setRunningAgent] = useState('');
   const [runError, setRunError] = useState('');
+  const [activeTab, setActiveTab] = useState('runs');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const checkHealth = useCallback(async () => {
+    if (!API) {
+      setHealth('offline');
+      return;
+    }
+    try {
+      const response = await fetch(`${API}/health`);
+      const status = await response.json().catch(() => null);
+      setHealth(response.ok && status?.status === 'ok' ? 'connected' : 'waking');
+    } catch {
+      setHealth('offline');
+    }
+  }, []);
 
   const load = useCallback(async () => {
     try {
       const [agents, stats, runs, items] = await Promise.all(
-        ['/api/agents', '/api/dashboard/stats', '/api/runs', '/api/content'].map((p) => request(p, token)),
+        ['/api/agents', '/api/dashboard/stats', '/api/runs', '/api/content'].map((path) => request(path, token)),
       );
       setData({ agents, stats, runs, items });
+      setViewMode(false);
       setLoadError('');
-    } catch (err) {
-      setData(null);
-      setLoadError(err.message);
+    } catch (error) {
+      if (error.status === 401) {
+        setData(EMPTY_DATA);
+        setViewMode(true);
+        setLoadError('');
+        return;
+      }
+      setLoadError(error.message);
     }
   }, [token]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+  }, [load]);
 
-  function saveToken(event) {
-    event.preventDefault();
-    try { sessionStorage.setItem('token', draftToken); } catch { /* kept in memory only */ }
-    if (draftToken === token) load();
-    else setToken(draftToken);
+  useEffect(() => {
+    checkHealth();
+    const interval = window.setInterval(checkHealth, 30000);
+    return () => window.clearInterval(interval);
+  }, [checkHealth]);
+
+  function saveToken(value) {
+    setToken(value);
+    setRunError('');
   }
 
   async function run(event) {
     event.preventDefault();
+    if (busy) return;
     setBusy(true);
+    setRunningAgent(agent);
     setRunError('');
     try {
       await request(`/api/agents/${agent}/run`, token, {
         topic,
         platform,
-        content_item_id: NEEDS_ITEM.includes(agent) ? Number(itemId) : null,
+        content_item_id: NEEDS_ITEM.has(agent) ? Number(itemId) : null,
       });
-    } catch (err) {
-      setRunError(err.message);
+      await load();
+    } catch (error) {
+      if (error.status === 401) {
+        setData(EMPTY_DATA);
+        setViewMode(true);
+        setRunError('Your access token is missing or no longer valid. Connect in Settings to run agents.');
+      } else {
+        setRunError(error.message);
+      }
+      await load();
+    } finally {
+      setBusy(false);
+      setRunningAgent('');
     }
-    await load();
-    setBusy(false);
   }
 
-  const needsItem = NEEDS_ITEM.includes(agent);
-  const configured = data?.agents.find((a) => a.name === agent)?.configured;
-  const ready = configured && (needsItem ? data.items.some((i) => String(i.id) === itemId) : topic.trim());
+  const needsItem = NEEDS_ITEM.has(agent);
+  const selectedConfig = data.agents.find((entry) => entry.name === agent);
+  const configured = selectedConfig?.configured;
+  const selectedItemExists = data.items.some((item) => String(item.id) === itemId);
+  const hasInput = needsItem ? selectedItemExists : agent === 'optimization' || topic.trim().length > 0;
+  const ready = Boolean(configured && !viewMode && hasInput && (!needsItem || itemId) && !busy);
+  const stats = data.stats;
 
   return (
-    <main>
-      <header>
-        <h1>Agent Dashboard</h1>
-        <form onSubmit={saveToken}>
-          <label>
-            Access token
-            <input type="password" value={draftToken} onChange={(e) => setDraftToken(e.target.value)} autoComplete="current-password" />
-          </label>
-          <button type="submit">Connect</button>
-        </form>
+    <div className="app-shell">
+      <header className="topbar">
+        <a className="brand" href="#" aria-label="Command Center home">
+          <span className="brand-mark"><span /><span /><span /></span>
+          <span className="brand-copy"><strong>MAI<span>.</span></strong><small>COMMAND CENTER</small></span>
+        </a>
+        <div className="topbar-right">
+          <div className="environment-tag"><span className="environment-dot" /> PRODUCTION WORKSPACE</div>
+          <HealthPill status={health} onRefresh={checkHealth} />
+          <button className="settings-button" type="button" onClick={() => setSettingsOpen(true)}><Icon name="settings" size={16} /><span>Settings</span></button>
+        </div>
       </header>
 
-      {loadError && <p role="alert" className="error">{loadError}</p>}
-      {!data && !loadError && <p role="status">Loading… a sleeping server can take a minute to wake.</p>}
+      <main className="dashboard">
+        <section className="hero">
+          <div>
+            <p className="eyebrow hero-eyebrow"><span className="eyebrow-line" /> MULTI-AGENT AI AUTOMATION</p>
+            <h1>Your ideas,<br className="mobile-break" /> <span>in motion.</span></h1>
+            <p className="hero-copy">One intelligent pipeline from early signal to publish-ready content.</p>
+          </div>
+          <div className="hero-status"><span className="hero-orbit"><Icon name="sparkles" size={21} /></span><span><strong>Creative operations</strong><small>4 agents standing by</small></span></div>
+        </section>
 
-      {data && (
-        <>
-          <dl className="stats">
-            <div><dt>Total runs</dt><dd>{data.stats.total_runs}</dd></div>
-            <div><dt>Success rate</dt><dd>{show(data.stats.success_rate, '%')}</dd></div>
-            <div><dt>Average latency</dt><dd>{show(data.stats.avg_latency_ms, ' ms')}</dd></div>
-            <div><dt>Content items</dt><dd>{data.stats.content_items}</dd></div>
-          </dl>
+        {viewMode && (
+          <aside className="view-banner" role="status">
+            <span className="view-banner-icon"><Icon name="layers" size={16} /></span>
+            <span><strong>Demo / View Mode</strong><small>Connect with an API token to access live runs and workspace data.</small></span>
+            <button className="view-unlock" type="button" onClick={() => setSettingsOpen(true)}>Unlock live runs <Icon name="arrow" size={15} /></button>
+          </aside>
+        )}
+        {loadError && (
+          <aside className="notice-banner" role="alert"><span>{loadError}</span><button className="text-button" type="button" onClick={() => { load(); checkHealth(); }}>Try again <Icon name="refresh" size={14} /></button></aside>
+        )}
 
-          <section>
-            <h2>Run an agent</h2>
-            <form className="runner" onSubmit={run}>
-              <label>
-                Agent
-                <select value={agent} onChange={(e) => { setAgent(e.target.value); setRunError(''); }}>
-                  {data.agents.map((a) => <option key={a.name} value={a.name}>{LABELS[a.name] || a.name}</option>)}
-                </select>
-              </label>
+        <section className="metrics-grid" aria-label="Workspace metrics">
+          <MetricCard label="Total runs" value={stats.total_runs} icon="sparkles" tone="violet" helper="All-time agent executions" />
+          <MetricCard label="Success rate" value={stats.success_rate} suffix="%" decimals={1} icon="check" tone="emerald" helper="Completed without errors" />
+          <MetricCard label="Avg. latency" value={stats.avg_latency_ms} suffix=" ms" icon="clock" tone="cyan" helper="Across completed runs" />
+          <MetricCard label="Content items" value={stats.content_items} icon="files" tone="amber" helper="Saved to your workspace" />
+        </section>
+
+        <AgentPipeline agent={agent} onSelect={(next) => { setAgent(next); setRunError(''); }} runs={data.runs} runningAgent={runningAgent} />
+
+        <section className="panel runner-panel" aria-labelledby="runner-heading">
+          <div className="section-heading runner-heading">
+            <div><p className="eyebrow">TAKE THE NEXT STEP</p><h2 id="runner-heading">Run an agent</h2></div>
+            <span className="runner-step"><span>01</span> / 01</span>
+          </div>
+          <div className="runner-agent-list" role="group" aria-label="Select an agent">
+            {AGENTS.map((entry) => (
+              <button key={entry.name} className={`agent-pill ${agent === entry.name ? 'active' : ''}`} type="button" onClick={() => { setAgent(entry.name); setRunError(''); }} aria-pressed={agent === entry.name}>
+                <span className="agent-pill-dot" />{entry.short}
+              </button>
+            ))}
+          </div>
+          <div className="runner-context">
+            <span className="context-icon"><Icon name="sparkles" size={17} /></span>
+            <span><strong>{AGENTS.find((entry) => entry.name === agent)?.label}</strong><small>{AGENTS.find((entry) => entry.name === agent)?.description}</small></span>
+          </div>
+          <form onSubmit={run}>
+            <div className="runner-fields">
               {needsItem ? (
-                <label>
-                  Content item
-                  <select value={itemId} onChange={(e) => setItemId(e.target.value)}>
-                    <option value="">{data.items.length ? 'Choose one' : 'Create a content script first'}</option>
-                    {data.items.map((i) => <option key={i.id} value={i.id}>#{i.id} {i.title}</option>)}
+                <label className="form-field field-item">
+                  <span className="field-label">Content item <span className="required-mark">*</span></span>
+                  <select className="text-input" value={itemId} onChange={(event) => setItemId(event.target.value)} required>
+                    <option value="">{data.items.length ? 'Select a saved content item' : 'Create a script before continuing'}</option>
+                    {data.items.map((item) => <option key={item.id} value={item.id}>#{item.id} · {item.title}</option>)}
                   </select>
                 </label>
               ) : (
-                <label>
-                  Platform
-                  <input value={platform} onChange={(e) => setPlatform(e.target.value)} maxLength={40} required />
+                <label className="form-field">
+                  <span className="field-label">Platform</span>
+                  <input className="text-input" list="platform-options" value={platform} onChange={(event) => setPlatform(event.target.value)} maxLength={40} required />
+                  <datalist id="platform-options">{PLATFORMS.map((value) => <option key={value} value={value} />)}</datalist>
                 </label>
               )}
               {agent !== 'n8n-publish' && (
-                <label className="wide">
-                  {agent === 'optimization' ? 'Goal (optional)' : 'Topic'}
-                  <textarea value={topic} onChange={(e) => setTopic(e.target.value)} maxLength={1000} rows={3} />
+                <label className="form-field topic-field">
+                  <span className="field-label">{agent === 'optimization' ? 'Optimization goal' : 'What are we creating about?'}{agent !== 'optimization' && <span className="required-mark"> *</span>}</span>
+                  <textarea className="text-input topic-input" value={topic} onChange={(event) => setTopic(event.target.value)} maxLength={1000} rows={3} placeholder={agent === 'optimization' ? 'e.g. Build a stronger opening and improve audience retention' : 'Share a topic, idea, or point of view…'} required={agent !== 'optimization'} />
+                  <span className="character-count">{topic.length}/1000</span>
                 </label>
               )}
-              <button type="submit" disabled={!ready || busy}>{busy ? 'Running…' : 'Run Agent'}</button>
-            </form>
-            {!configured && <p className="error">This agent is not configured. Add its key or webhook URL on the backend.</p>}
-            {runError && <p role="alert" className="error">{runError}</p>}
-          </section>
+              {needsItem && agent === 'optimization' && (
+                <label className="form-field field-platform">
+                  <span className="field-label">Goal platform</span>
+                  <span className="platform-note">{data.items.find((item) => String(item.id) === itemId)?.platform || 'Uses the selected item platform'}</span>
+                </label>
+              )}
+            </div>
+            {runError && <p className="run-error" role="alert"><span className="error-dot" />{runError}</p>}
+            {!viewMode && !configured && <p className="configuration-note">This agent is not configured on the backend yet.</p>}
+            {viewMode && <p className="configuration-note">Connect a token to enable live execution. Your dashboard stays available in view mode.</p>}
+            <div className="runner-footer">
+              <span className="execution-note"><span className="execution-dot" /> Results are logged to your run history</span>
+              <button className="run-button" type="submit" disabled={!ready}>
+                {busy ? <><span className="button-spinner" /> Running agent</> : <>Run {AGENTS.find((entry) => entry.name === agent)?.short} <Icon name="arrow" size={17} /></>}
+              </button>
+            </div>
+          </form>
+        </section>
 
-          <section>
-            <h2>Runs</h2>
-            {data.runs.length === 0 && <p>No runs yet — click Run Agent to start.</p>}
-            {data.runs.map((r) => (
-              <details key={r.id}>
-                <summary>
-                  <strong>{LABELS[r.agent_name] || r.agent_name}</strong>
-                  <span className={r.status}>{r.status}</span>
-                  <span>{show(r.latency_ms, ' ms')}</span>
-                  <time>{when(r.created_at)}</time>
-                </summary>
-                {r.error_message && <p className="error">{r.error_message}</p>}
-                <pre>{JSON.stringify({ input: r.input_payload, output: r.output_result }, null, 2)}</pre>
-              </details>
+        <section className="panel history-panel" aria-labelledby="history-heading">
+          <div className="section-heading history-heading">
+            <div><p className="eyebrow">YOUR WORKSPACE</p><h2 id="history-heading">Activity</h2></div>
+            <div className="tab-list" role="tablist" aria-label="Workspace activity">
+              <button className={`tab-button ${activeTab === 'runs' ? 'active' : ''}`} type="button" role="tab" aria-selected={activeTab === 'runs'} onClick={() => setActiveTab('runs')}>Recent runs <span className="tab-count">{data.runs.length}</span></button>
+              <button className={`tab-button ${activeTab === 'content' ? 'active' : ''}`} type="button" role="tab" aria-selected={activeTab === 'content'} onClick={() => setActiveTab('content')}>Generated content <span className="tab-count">{data.items.length}</span></button>
+            </div>
+          </div>
+          <div className="activity-list" role="tabpanel">
+            {activeTab === 'runs' && (data.runs.length ? data.runs.map((runItem) => <RunCard key={runItem.id} run={runItem} />) : (
+              <EmptyState icon="clock" title={viewMode ? 'Connect to view run history' : 'No runs yet'} detail={viewMode ? 'Your run history appears here after connecting your workspace.' : 'Run an agent to see its status, timing, and output appear here.'} />
             ))}
-          </section>
+            {activeTab === 'content' && (data.items.length ? data.items.map((item) => <ContentCard key={item.id} item={item} />) : (
+              <EmptyState icon="files" title={viewMode ? 'Connect to view saved content' : 'Your content starts here'} detail={viewMode ? 'Generated scripts and delivery status are available after connecting.' : 'Generate your first script and it will be saved here automatically.'} />
+            ))}
+          </div>
+          <div className="activity-footer"><span>Showing latest {activeTab === 'runs' ? 'agent activity' : 'content items'}</span><button className="icon-button refresh-button" type="button" onClick={() => { load(); checkHealth(); }} aria-label="Refresh dashboard" title="Refresh dashboard"><Icon name="refresh" size={16} /></button></div>
+        </section>
 
-          <section>
-            <h2>Content</h2>
-            {data.items.length === 0 && <p>No content yet — run the Content script agent.</p>}
-            {data.items.map((i) => (
-              <details key={i.id}>
-                <summary>
-                  <strong>#{i.id} {i.title}</strong>
-                  <span>{i.platform}</span>
-                  <span>{i.status}</span>
-                  <time>{when(i.created_at)}</time>
-                </summary>
-                <pre>{JSON.stringify(i.script_json, null, 2)}</pre>
-              </details>
-            ))}
-          </section>
-        </>
-      )}
-    </main>
+        <footer className="dashboard-footer"><span><span className="footer-mark">M</span> Multi-Agent AI Automation</span><span>Built for ideas that move.</span></footer>
+      </main>
+      {settingsOpen && <SettingsModal token={token} onClose={() => setSettingsOpen(false)} onSave={saveToken} />}
+    </div>
+  );
+}
+
+function EmptyState({ icon, title, detail }) {
+  return (
+    <div className="empty-state">
+      <span className="empty-icon"><Icon name={icon} size={20} /></span>
+      <strong>{title}</strong>
+      <p>{detail}</p>
+    </div>
   );
 }
