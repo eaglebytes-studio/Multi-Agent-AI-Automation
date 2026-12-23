@@ -1,4 +1,4 @@
-"""Real outbound calls: Gemini or Groq for the three agents, n8n for automation."""
+﻿"""Real outbound calls: Gemini or Groq for the three agents, n8n for automation."""
 import json
 import os
 
@@ -38,58 +38,132 @@ def _post(service: str, url: str, timeout: httpx.Timeout, **kwargs) -> httpx.Res
         raise AgentError(f"{service} timed out", 504)
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise AgentError(f"{service} request failed: {type(exc).__name__}")
-    if not response.is_success:
-        raise AgentError(f"{service} returned HTTP {response.status_code}: {response.text[:500]}")
     return response
 
 
-def call_llm(prompt: str, *, as_json: bool = False, web_search: bool = False) -> dict:
-    provider = llm_provider()
-    if not provider:
-        raise AgentError("Set GEMINI_API_KEY or GROQ_API_KEY on the backend", 503)
+def _gemini_models() -> list[str]:
+    configured = (env("GEMINI_MODEL") or "").removeprefix("models/")
+    candidates = [
+        configured,
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+    ]
+    seen: list[str] = []
+    for m in candidates:
+        if m and m not in seen:
+            seen.append(m)
+    return seen
 
-    if provider == "gemini":
-        model = env("GEMINI_MODEL") or "gemini-3.8-flash"
-        payload: dict = {"contents": [{"parts": [{"text": prompt}]}]}
-        if web_search:
-            payload["tools"] = [{"google_search": {}}]
-        if as_json:
-            payload["generationConfig"] = {"responseMimeType": "application/json"}
-        response = _post(
-            "Gemini",
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            LLM_TIMEOUT,
-            headers={"x-goog-api-key": env("GEMINI_API_KEY")},
-            json=payload,
-        )
-        try:
-            candidate = response.json()["candidates"][0]
-            text = "".join(p.get("text", "") for p in candidate["content"]["parts"] if not p.get("thought"))
-            chunks = candidate.get("groundingMetadata", {}).get("groundingChunks", [])
-            sources = [c["web"] for c in chunks if "web" in c]
-        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-            raise AgentError(f"Gemini returned no usable text: {response.text[:500]}")
-    else:
-        model = env("GROQ_MODEL") or "openai/gpt-oss-120b"
-        payload = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+
+def _groq_models() -> list[str]:
+    configured = env("GROQ_MODEL")
+    candidates = [
+        configured,
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+    ]
+    seen: list[str] = []
+    for m in candidates:
+        if m and m not in seen:
+            seen.append(m)
+    return seen
+
+
+def _call_gemini(prompt: str, *, as_json: bool, web_search: bool, errors: list[str]) -> dict | None:
+    api_key = env("GEMINI_API_KEY")
+    if not api_key:
+        return None
+
+    for model in _gemini_models():
+        search_modes = [True, False] if web_search else [False]
+        for use_search in search_modes:
+            payload: dict = {"contents": [{"parts": [{"text": prompt}]}]}
+            if use_search:
+                payload["tools"] = [{"google_search": {}}]
+            if as_json:
+                payload["generationConfig"] = {"responseMimeType": "application/json"}
+
+            response = _post(
+                "Gemini",
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                LLM_TIMEOUT,
+                headers={"x-goog-api-key": api_key},
+                json=payload,
+            )
+            if response.status_code in (400, 404, 429, 500, 503):
+                errors.append(f"gemini/{model}(search={use_search}): HTTP {response.status_code}")
+                continue
+            if not response.is_success:
+                raise AgentError(f"Gemini returned HTTP {response.status_code}: {response.text[:500]}")
+
+            try:
+                data = response.json()
+                candidate = data["candidates"][0]
+                text = "".join(
+                    p.get("text", "") for p in candidate["content"]["parts"] if not p.get("thought")
+                )
+                chunks = candidate.get("groundingMetadata", {}).get("groundingChunks", [])
+                sources = [c["web"] for c in chunks if "web" in c]
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+                errors.append(f"gemini/{model}(search={use_search}): unusable response")
+                continue
+
+            if text and text.strip():
+                return {"provider": "gemini", "model": model, "text": text, "sources": sources}
+            errors.append(f"gemini/{model}(search={use_search}): empty response")
+    return None
+
+
+def _call_groq(prompt: str, *, as_json: bool, errors: list[str]) -> dict | None:
+    api_key = env("GROQ_API_KEY")
+    if not api_key:
+        return None
+
+    for model in _groq_models():
+        payload: dict = {"model": model, "messages": [{"role": "user", "content": prompt}]}
         if as_json:
             payload["response_format"] = {"type": "json_object"}
+
         response = _post(
             "Groq",
             "https://api.groq.com/openai/v1/chat/completions",
             LLM_TIMEOUT,
-            headers={"Authorization": f"Bearer {env('GROQ_API_KEY')}"},
+            headers={"Authorization": f"Bearer {api_key}"},
             json=payload,
         )
+        if response.status_code in (400, 404, 429, 500, 503):
+            errors.append(f"groq/{model}: HTTP {response.status_code}")
+            continue
+        if not response.is_success:
+            raise AgentError(f"Groq returned HTTP {response.status_code}: {response.text[:500]}")
+
         try:
             text = response.json()["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError, ValueError):
-            raise AgentError(f"Groq returned no usable text: {response.text[:500]}")
-        sources = []
+            errors.append(f"groq/{model}: unusable response")
+            continue
 
-    if not text or not text.strip():
-        raise AgentError(f"{provider} returned an empty response")
-    return {"provider": provider, "model": model, "text": text, "sources": sources}
+        if text and text.strip():
+            return {"provider": "groq", "model": model, "text": text, "sources": []}
+        errors.append(f"groq/{model}: empty response")
+    return None
+
+
+def call_llm(prompt: str, *, as_json: bool = False, web_search: bool = False) -> dict:
+    if not llm_provider():
+        raise AgentError("Set GEMINI_API_KEY or GROQ_API_KEY on the backend", 503)
+
+    errors: list[str] = []
+    gemini_result = _call_gemini(prompt, as_json=as_json, web_search=web_search, errors=errors)
+    if gemini_result is not None:
+        return gemini_result
+
+    groq_result = _call_groq(prompt, as_json=as_json, errors=errors)
+    if groq_result is not None:
+        return groq_result
+
+    raise AgentError("All LLM providers failed: " + " | ".join(errors[-6:]), 502)
 
 
 def parse_script(text: str) -> dict:
@@ -119,28 +193,3 @@ def trend_research(topic: str, platform: str) -> dict:
     # Only claim live data when the search actually returned sources.
     result["live_web"] = bool(result["sources"])
     return result
-
-
-def content_script(topic: str, platform: str) -> dict:
-    result = call_llm(f"Write a {platform} content script about: {topic}\n{SCRIPT_SHAPE}", as_json=True)
-    result["script"] = parse_script(result.pop("text"))
-    return result
-
-
-def optimization(platform: str, script: dict, goal: str) -> dict:
-    result = call_llm(
-        f"Improve this {platform} content script. Goal: {goal or 'stronger hook and retention'}.\n"
-        f"Script:\n{json.dumps(script)}\n{SCRIPT_SHAPE} "
-        'Also include "changes" (array of strings saying what you changed and why).',
-        as_json=True,
-    )
-    result["script"] = parse_script(result.pop("text"))
-    return result
-
-
-def send_to_n8n(body: dict) -> dict:
-    url = env("N8N_WEBHOOK_URL")
-    if not url:
-        raise AgentError("Set N8N_WEBHOOK_URL on the backend", 503)
-    response = _post("n8n webhook", url, N8N_TIMEOUT, json=body)
-    return {"http_status": response.status_code, "response": response.text[:2000]}
