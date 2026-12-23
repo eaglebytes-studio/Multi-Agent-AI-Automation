@@ -193,3 +193,39 @@ def trend_research(topic: str, platform: str) -> dict:
     # Only claim live data when the search actually returned sources.
     result["live_web"] = bool(result["sources"])
     return result
+
+
+def content_script(topic: str, platform: str) -> dict:
+    result = call_llm(
+        f"Create a short-form video script about: {topic}\nTarget platform: {platform}\n"
+        f"{SCRIPT_SHAPE}",
+        as_json=True,
+    )
+    script = parse_script(result["text"])
+    result["script"] = script
+    return result
+
+
+def optimization(platform: str, script_json: str, topic: str) -> dict:
+    result = call_llm(
+        f"Optimize this {platform} script for retention, hook strength, and engagement.\n"
+        f"Topic: {topic}\nCurrent script JSON: {script_json}\n{SCRIPT_SHAPE}",
+        as_json=True,
+    )
+    script = parse_script(result["text"])
+    result["script"] = script
+    return result
+
+
+def send_to_n8n(payload: dict) -> dict:
+    webhook_url = env("N8N_WEBHOOK_URL")
+    if not webhook_url:
+        raise AgentError("Set N8N_WEBHOOK_URL on the backend to publish", 503)
+    response = _post("n8n", webhook_url, N8N_TIMEOUT, json=payload)
+    if not response.is_success:
+        raise AgentError(f"n8n returned HTTP {response.status_code}: {response.text[:500]}")
+    try:
+        body = response.json()
+    except ValueError:
+        body = {"raw": response.text[:500]}
+    return {"status": "sent", "http_status": response.status_code, "response": body}
