@@ -48,11 +48,12 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 
 ## API
 
-All `/api/*` routes accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
+All `/api/*` routes and `/pipeline/run` accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Health and database connectivity check |
+| `POST` | `/pipeline/run` | Generate and score a script hook, deduplicate the run, and optionally dispatch to Activepieces |
 | `GET` | `/api/agents` | List agents and whether their required provider or webhook is configured |
 | `POST` | `/api/agents/{agent_name}/run` | Run an agent: `trend-research`, `content-script`, `optimization`, or `n8n-publish` |
 | `GET` | `/api/runs` | List agent runs; supports `limit` and `offset` |
@@ -94,7 +95,7 @@ Copy-Item .env.example .env
 Set at least one LLM provider key and an `API_ACCESS_TOKEN` in `backend/.env`, then start the API:
 
 ```powershell
-uvicorn main:app --reload
+Set-Location backend; python -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 The API is available at `http://localhost:8000`; its interactive documentation is at `http://localhost:8000/docs`. Without `DATABASE_URL`, local development uses `backend/app.db`. To use Neon locally, set `DATABASE_URL` to a PostgreSQL connection string instead.
@@ -137,7 +138,13 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `GEMINI_MODEL` | No | Optional Gemini model override. |
 | `GROQ_MODEL` | No | Optional Groq model override. |
 | `N8N_WEBHOOK_URL` | For publishing | Production webhook URL from the n8n Webhook node. Keep it secret. |
+| `ACTIVEPIECES_WEBHOOK_URL` | No | Optional webhook for `/pipeline/run`; a request's `webhook_url` overrides it. |
+| `ENABLE_YT` | No | Enable `YouTube Shorts` pipeline runs; defaults to `false`. |
+| `ENABLE_IG` | No | Enable `Instagram Reels` pipeline runs; defaults to `false`. |
+| `ENABLE_FB` | No | Enable `Facebook` pipeline runs; defaults to `false`. |
 | `CORS_ORIGINS` | For deployed frontend | Comma-separated allowed frontend origins, including the Vercel deployment URL and optionally `http://localhost:5173`. |
+
+`POST /pipeline/run` requires `topic`, `platform`, and `idempotency_key`; `dry_run` defaults to `true`. Hooks are regenerated up to two times if their rubric score is below 70. Runs are deduplicated by idempotency key and normalized topic hash. An enabled platform can dispatch the run to Activepieces even in dry-run mode; pass `dry_run` through in the workflow to prevent external social publishing.
 
 Generate a token with:
 

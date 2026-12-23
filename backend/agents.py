@@ -195,9 +195,11 @@ def trend_research(topic: str, platform: str) -> dict:
     return result
 
 
-def content_script(topic: str, platform: str) -> dict:
+def content_script(topic: str, platform: str, *, hook_max_words: int | None = None) -> dict:
+    hook_guidance = f"The hook must be non-empty and no more than {hook_max_words} words.\n" if hook_max_words else ""
     result = call_llm(
         f"Create a short-form video script about: {topic}\nTarget platform: {platform}\n"
+        f"{hook_guidance}"
         f"{SCRIPT_SHAPE}",
         as_json=True,
     )
@@ -229,3 +231,13 @@ def send_to_n8n(payload: dict) -> dict:
     except ValueError:
         body = {"raw": response.text[:500]}
     return {"status": "sent", "http_status": response.status_code, "response": body}
+
+
+def send_to_activepieces(payload: dict, webhook_url: str) -> dict:
+    response = _post("Activepieces webhook", webhook_url, N8N_TIMEOUT, json=payload)
+    if not response.is_success:
+        raise AgentError(f"Activepieces webhook returned HTTP {response.status_code}: {response.text[:500]}")
+    try:
+        return response.json()
+    except ValueError:
+        return {"raw": response.text[:2000]}

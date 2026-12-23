@@ -1,17 +1,21 @@
+import hashlib
 import logging
 import os
+import re
 import secrets
 import time
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 
 import agents
-from db import IS_SQLITE, AgentRun, Base, ContentItem, Session, engine
+from db import IS_SQLITE, AgentRun, Base, ContentItem, PipelineRun, Session, engine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("app")
@@ -54,6 +58,85 @@ class RunInput(BaseModel):
     content_item_id: int | None = Field(default=None, ge=1, le=2_147_483_647)
 
 
+class PipelineInput(BaseModel):
+    topic: str = Field(min_length=1, max_length=1000)
+    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook"]
+    dry_run: bool = True
+    idempotency_key: str = Field(min_length=1, max_length=255)
+    webhook_url: str | None = Field(default=None, max_length=2000)
+
+
+HOOK_WORDS = re.compile(r"\b[\w]+(?:['’][\w]+)?\b")
+HOOK_SPECIFICITY = re.compile(
+    r"\b\d+(?:\.\d+)?%?\b|\b(one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"first|second|third|before|after|but|versus|vs|instead|unlike|however|"
+    r"get|gain|save|earn|increase|reduce|double|build|create|achieve|transform|"
+    r"learn|discover|avoid|fix|turn)\b",
+    re.IGNORECASE,
+)
+CLICKBAIT_FILLER = re.compile(
+    r"\b(you won't believe|you will not believe|shocking|mind[- ]blowing|"
+    r"must see|secret they don't want|this one trick|unbelievable|"
+    r"jaw[- ]dropping|game changer|insane)\b",
+    re.IGNORECASE,
+)
+PLATFORM_FLAGS = {
+    "Instagram Reels": "ENABLE_IG",
+    "YouTube Shorts": "ENABLE_YT",
+    "Facebook": "ENABLE_FB",
+}
+PIPELINE_STATUSES = {"pending", "hook_failed", "rendered", "posted", "failed"}
+
+
+def _topic_hash(topic: str) -> str:
+    normalized = " ".join(topic.split()).casefold()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _score_hook(hook: str) -> int:
+    words = HOOK_WORDS.findall(hook)
+    score = 30 if len(words) <= 12 else 15 if len(words) <= 16 else 0
+    if hook.strip() and not re.search(r"\btbd\b|\[insert\]|\btodo\b", hook, re.IGNORECASE):
+        score += 25
+    if HOOK_SPECIFICITY.search(hook):
+        score += 25
+    if not (any(char.isalpha() for char in hook) and hook.isupper()) and not CLICKBAIT_FILLER.search(hook):
+        score += 20
+    return score
+
+
+def _enabled_platform(platform: str) -> bool:
+    return os.getenv(PLATFORM_FLAGS[platform], "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _find_pipeline_duplicate(db, idempotency_key: str, topic_hash: str) -> PipelineRun | None:
+    return db.scalar(select(PipelineRun).where(PipelineRun.idempotency_key == idempotency_key)) or db.scalar(
+        select(PipelineRun).where(PipelineRun.topic_hash == topic_hash)
+    )
+
+
+def _pipeline_response(
+    run: PipelineRun,
+    *,
+    dry_run: bool,
+    retries_used: int,
+    deduplicated: bool,
+    webhook_dispatched: bool,
+) -> dict:
+    return {
+        "run_id": run.id,
+        "idempotency_key": run.idempotency_key,
+        "topic_hash": run.topic_hash,
+        "platform": run.platform,
+        "status": run.status,
+        "hook_score": run.hook_score,
+        "retries_used": retries_used,
+        "dry_run": dry_run,
+        "deduplicated": deduplicated,
+        "webhook_dispatched": webhook_dispatched,
+    }
+
+
 def run_dict(r: AgentRun) -> dict:
     return {
         "id": r.id, "agent_name": r.agent_name, "status": r.status,
@@ -79,6 +162,152 @@ def health():
         log.exception("Health check: database unreachable")
         return JSONResponse({"status": "error", "database": "disconnected"}, status_code=503)
     return {"status": "ok", "database": "connected"}
+
+
+@app.post("/pipeline/run", dependencies=[Depends(require_token)])
+def run_pipeline(data: PipelineInput):
+    topic = " ".join(data.topic.split())
+    if not topic:
+        raise HTTPException(422, "topic is required")
+    idempotency_key = data.idempotency_key.strip()
+    if not idempotency_key:
+        raise HTTPException(422, "idempotency_key is required")
+    topic_hash = _topic_hash(topic)
+
+    with Session() as db:
+        existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+        if existing:
+            return _pipeline_response(
+                existing, dry_run=data.dry_run, retries_used=0,
+                deduplicated=True, webhook_dispatched=False,
+            )
+
+        run = PipelineRun(
+            idempotency_key=idempotency_key,
+            topic_hash=topic_hash,
+            platform=data.platform,
+            status="pending",
+        )
+        db.add(run)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+            if existing:
+                return _pipeline_response(
+                    existing, dry_run=data.dry_run, retries_used=0,
+                    deduplicated=True, webhook_dispatched=False,
+                )
+            raise
+        db.refresh(run)
+        run_id = run.id
+
+    if not _enabled_platform(data.platform):
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            run.status = "failed"
+            db.commit()
+            return _pipeline_response(
+                run, dry_run=data.dry_run, retries_used=0,
+                deduplicated=False, webhook_dispatched=False,
+            )
+
+    retries_used = 0
+    script = None
+    hook_score = 0
+    generation_error = None
+    for attempt in range(3):
+        retries_used = attempt
+        try:
+            result = agents.content_script(topic, data.platform, hook_max_words=12)
+            script = result["script"]
+            hook = script.get("hook")
+            hook = hook if isinstance(hook, str) else ""
+            script["hook"] = hook
+            hook_score = _score_hook(hook)
+            retries_used = attempt
+            if hook_score >= 70:
+                break
+        except agents.AgentError as exc:
+            generation_error = exc
+            break
+        except Exception as exc:
+            log.exception("Pipeline run %s script generation crashed", run_id)
+            generation_error = agents.AgentError(f"Unexpected error: {type(exc).__name__}", 500)
+            break
+
+    if script is None:
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            run.status = "failed"
+            db.commit()
+            body = _pipeline_response(
+                run, dry_run=data.dry_run, retries_used=retries_used,
+                deduplicated=False, webhook_dispatched=False,
+            )
+        return JSONResponse({"detail": str(generation_error), **body}, status_code=generation_error.status)
+
+    title = script["title"][:300]
+    with Session() as db:
+        content = ContentItem(title=title, platform=data.platform, script_json=script)
+        db.add(content)
+        db.flush()
+        content_item_id = content.id
+        run = db.get(PipelineRun, run_id)
+        run.hook_score = hook_score
+        run.status = "pending" if hook_score >= 70 else "hook_failed"
+        db.commit()
+
+    webhook_url = (data.webhook_url or "").strip() or agents.env("ACTIVEPIECES_WEBHOOK_URL")
+    webhook_dispatched = False
+    if webhook_url:
+        payload = {
+            "content_item_id": content_item_id,
+            "idempotency_key": idempotency_key,
+            "topic_hash": topic_hash,
+            "title": title,
+            "platform": data.platform,
+            "status": "pending" if hook_score >= 70 else "hook_failed",
+            "hook_score": hook_score,
+            "dry_run": data.dry_run,
+            "video_url": None,
+            "external_post_id": None,
+            "script": script,
+        }
+        try:
+            webhook_dispatched = True
+            result = agents.send_to_activepieces(payload, webhook_url)
+            if not isinstance(result, dict):
+                result = {}
+            video_url = result.get("video_url")
+            external_post_id = result.get("external_post_id")
+            with Session() as db:
+                run = db.get(PipelineRun, run_id)
+                run.video_url = video_url if isinstance(video_url, str) else None
+                run.external_post_id = external_post_id if isinstance(external_post_id, str) else None
+                if run.status != "hook_failed":
+                    reported_status = result.get("status")
+                    if reported_status in PIPELINE_STATUSES:
+                        run.status = reported_status
+                    elif run.external_post_id:
+                        run.status = "posted"
+                    elif run.video_url:
+                        run.status = "rendered"
+                db.commit()
+        except agents.AgentError as exc:
+            log.error("Pipeline run %s webhook failed: %s", run_id, exc)
+            with Session() as db:
+                run = db.get(PipelineRun, run_id)
+                run.status = "failed"
+                db.commit()
+
+    with Session() as db:
+        run = db.get(PipelineRun, run_id)
+        return _pipeline_response(
+            run, dry_run=data.dry_run, retries_used=retries_used,
+            deduplicated=False, webhook_dispatched=webhook_dispatched,
+        )
 
 
 @api.get("/agents")
