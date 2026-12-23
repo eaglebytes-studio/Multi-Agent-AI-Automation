@@ -1,92 +1,184 @@
-# Eaglebytes: website + web app (Next.js and Node.js)
+# Multi-Agent AI Automation
 
-The website is served by Next.js. The existing Node.js request handler continues to provide the API, authentication, admin, payments, uploads and demo routes.
+A full-stack content automation dashboard for researching trends, generating and improving video scripts, and sending saved content to an n8n workflow. The application uses a FastAPI API, a React dashboard built with Vite, and SQLAlchemy persistence with Neon PostgreSQL for deployment.
 
-**Website pages**
-- `/` Home: interactive matrix hero, scrolling technology strip, what we do, scroll-driven project slider, how it works, "Tell us about your project" form
-- `/services` Seven broad service sections with links to 13 static, search-accessible service pages
-- `/about` Studio story, values, questions
-- `/privacy-policy` Privacy practices and personal-data requests
-- `/terms-of-service` Website, account, subscription and project terms
-- `/portfolio` Filterable project grid (real projects from the database)
-- `/project/<slug>` Project page: images/videos, description, live demo, source-code package enquiries and prompts for existing subscribers
-- `/pricing` Source-code packages (enquiry-only), plus `/login`, `/register` and `/account`
+## Features
 
-**Admin dashboard: `/admin`**
-- Stats, projects (create, edit, publish/draft, delete), image and video upload with progress, project link, source code and prompt
-- Users and subscriptions (grant or revoke access)
-- Enquiries: submissions are saved here when the database is available; if storage fails the form reports that clearly and offers the studio email as an alternative
+- **Trend research (`trend-research`)** — researches a topic for a target platform. Gemini requests Google Search grounding; live sources are reported when returned.
+- **Content scripts (`content-script`)** — generates structured video scripts with a title, hook, scenes, caption, and hashtags, then saves them as content items.
+- **Script optimization (`optimization`)** — improves a saved script for a stated goal or stronger hooks and retention, and records the model's explanation of its changes.
+- **n8n publishing (`n8n-publish`)** — sends a saved content item to a configured n8n webhook using `POST` and marks it as sent after a successful response.
+- **Run tracking and analytics** — records run status, input/output payloads, errors, and latency; the dashboard summarizes runs and saved content.
+- **Bearer-token protection** — protects `/api/*` endpoints when `API_ACCESS_TOKEN` is configured. A token is required when using PostgreSQL.
 
-Local development uses Node's built-in SQLite database and stores uploads in `uploads/`. Render deployment uses Neon PostgreSQL and Neon Object Storage for uploaded media. Vercel runs the same Node request handler as a serverless function and requires persistent PostgreSQL plus S3-compatible media storage.
+Gemini is preferred when both LLM keys are configured; Groq is used otherwise. Configure at least one provider to run the research, script, and optimization agents.
 
-## Run it
-1. Install **Node.js 22.13+**.
-2. Copy `.env.example` to `.env` and set `JWT_SECRET` (run `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`), `ADMIN_EMAIL`, `ADMIN_PASSWORD`.
-3. `npm run dev`, then open http://localhost:3000 and http://localhost:3000/admin
-4. For production, run `npm run build` followed by `npm start`. The Node API listens on loopback at port 3001 by default; Next.js serves the public port.
+## Tech stack
 
-## Home page slider
-The "Featured projects" slider reads published projects from the database every time the page loads:
-- **Images or video**: the first image or video you upload for a project is its slider picture.
-- **Video loading**: portfolio videos show WebP posters first. Homepage cards load a video only on hover; project pages load their selected video when visible. Sources are retained after first initialization, and only one video plays at a time.
-- **Links**: a bundled demo opens from the slide; "Project details" opens the project page. An optional external project URL can also be added in Admin.
-- **Control**: in Admin > Projects tick "Show on the home page slider" and set "Slider order" (lower numbers first). Up to 8 projects show. If none are ticked, the latest 7 are used.
-- If there are no published projects, the slider shows an honest empty state.
+| Area | Technologies |
+| --- | --- |
+| Backend | Python, FastAPI, SQLAlchemy, Pydantic, HTTPX |
+| Database | PostgreSQL on Neon; SQLite is the local development default when `DATABASE_URL` is unset |
+| Frontend | React, Vite |
+| AI providers | Gemini or Groq |
+| Workflow automation | n8n webhook |
+| Deployment | Render (API), Vercel (dashboard) |
 
-## Live project demos
-Project demo content is stored as JSON in `app/demo/content/` and rendered by the Node.js handler at `/demo/<slug>`; its styles, scripts and media remain in `public/demo/<slug>/`. The project API exposes a demo link only when matching converted page data exists. Demo documents receive a restrictive sandbox Content Security Policy: scripts can run for the preview, but the page has an isolated origin and cannot submit forms or connect to external services. Treat imported bundles as untrusted; keep project code and assets inside their own demo folder.
+## Project structure
 
-## Make it yours
-- **Hero and branding**: the homepage uses the interactive matrix hero on a warm cream background. The technology strip below it scrolls continuously and respects reduced-motion preferences. Light and dark Eaglebytes logo variants are in `public/`.
-- **Text, services, contact details**: main page content is in `content/site-pages.json`, services are in `service-pages.json` and `public/site.js` (`SVC`). Contact details appear in `content/site-pages.json` and `public/site.js`.
-- **Service landing pages**: edit `service-pages.json`; Next.js and the Node.js fallback render routes, metadata and sitemap entries directly from this data. Run `npm run validate:service-pages` to validate it. No generated HTML files are needed.
-- **Source-code package prices**: ₹1,599 for one website or ₹4,099 for any three; update the package entries in `public/site.js`.
-- The subscription payment API and `PRICE_MONTHLY`/`PRICE_YEARLY` settings are retained for existing subscriptions, but new subscriptions are not offered on the website.
-
-## Offline video workflow
-- Run `npm run optimize:media -- --input-dir "C:\path\to\source-videos"` with FFmpeg and ffprobe installed. It creates 720p desktop and 480p mobile H.264 MP4s, WebP posters and a manifest under `public/media/optimized/`; it never overwrites source videos.
-- The manifest maps existing media filenames to derivatives without changing Neon rows. The admin editor displays original and optimized sizes when a video has a matching manifest entry. Encoding is local/offline, never performed in the Render request path.
-- Run `npm run prepare:demo-media` after changing demo content. It extracts inline MP4 data from converted JSON, creates WebP posters for local demo MP4s and updates their manifest. Demo video sources are deferred until needed.
-- Review generated files and run `npm run test:seo` before deployment. Existing Neon objects are not migrated or rewritten by either command.
-
-## Payments (Razorpay)
-Add `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` to `.env`. Payments are verified on the server with a signed check before access is granted. `DEMO_PAYMENTS=true` gives free subscriptions for testing: **never enable it in production**. You can also grant access by hand in Admin > Users.
-
-## Going live
-- `render.yaml` configures a free Render web service. Connect the GitHub repository and create the service from the Blueprint.
-- Create a Neon PostgreSQL project in a supported Object Storage region, then create an `eaglebytes-media` bucket with `public_read` access. Neon Free currently includes 5 GB of object storage per project; do not upgrade the Neon project if you require a strictly free deployment.
-- Configure the Render environment with the Neon `DATABASE_URL`, `AWS_ENDPOINT_URL_S3`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `MEDIA_BUCKET`, `MEDIA_PUBLIC_URL`, `ADMIN_EMAIL`, and a strong `ADMIN_PASSWORD`. Render generates `JWT_SECRET`.
-- `MEDIA_PUBLIC_URL` is the Neon public object URL including the bucket name, for example `https://<branch-id>.storage.c-<N>.<region>.aws.neon.tech/eaglebytes-media`. The S3 endpoint and region are shown in Neon Object Storage settings. Keep storage credentials private; only the bucket's public-read objects are exposed.
-- To migrate public portfolio data, configure the same Neon and storage variables in a local `.env`, start the app once to create the database schema, then run `npm run migrate:public`. This transfers only published project fields and their referenced media files from `data.db` and `uploads/`. It does not migrate user accounts, subscriptions, enquiries, private source code, or prompts. Do not commit `.env`, `data.db`, or `uploads/`.
-- Render's free web service can sleep while idle. Neon Free includes limited database and object-storage quotas; monitor usage and do not upgrade the project if you require a strictly free deployment.
-- For local self-hosting, serve behind HTTPS, set `NODE_ENV=production`, and back up `data.db` and `uploads/`.
-- Enquiries are stored in the dashboard, not emailed. Check Admin > Enquiries regularly. If database persistence is unavailable, the form does not show success and offers the email contact as a fallback.
-
-## SEO and performance checks
-- `npm run test:seo` starts an isolated temporary copy of the app and checks robots/sitemap responses, database-outage behavior, privacy-safe SEO request diagnostics, public and private indexing headers, canonical redirects, project metadata, consent-gated analytics, media-manifest mapping, demo lazy sources, compression, cache validators and video byte ranges. It does not write to the configured production database.
-- Consent-gated analytics events are limited to allow-listed interaction labels. They include no form field values and are sent only after optional analytics consent; verify configured GTM triggers and GA4 events separately after deployment.
-- `robots.txt` is served by `server.js` from `public/robots.txt`; `sitemap.xml` is generated by `server.js`. Keep both on the application origin and verify they return HTTP 200 after a Render deploy.
-- Static routes start independently of PostgreSQL initialization. The sitemap keeps published project paths from the last successful query in the current process; on a cold start with the database unavailable, it lists only checked-in public pages and demos rather than inventing project URLs.
-- Public project lists have a checked-in snapshot of published card fields with static demos and verified static video-poster previews where available. When PostgreSQL is unavailable, the project API returns HTTP 503 with an explicit fallback marker; the home and portfolio pages display the saved cards with a notice and link to their available demos. The snapshot contains no source code, prompts, accounts, or enquiries. Refresh it from the local published-project database with `npm run export:public-fallback` when public project details change.
-- Render app logs record structured diagnostics for `/`, `/robots.txt` and `/sitemap.xml`: path, method, status, host category, a user-agent hint and Cloudflare Ray ID when present. The application logger omits client IPs, full user-agent strings, cookies, referrers and query parameters; a user-agent hint alone does not verify a crawler.
-- Public content pages are indexable. `/admin`, `/account`, `/login` and `/register` remain `noindex`/`no-store`; API responses are marked `noindex`. Do not add authentication to public pages or block their rendering assets in robots rules.
-- Configure the optional `INDEXNOW_KEY` Render environment variable to enable the key-file endpoint and project create/update/delete URL notifications. Leave it unset to disable IndexNow.
-- `vercel.json` routes the existing API and isolated demos to the Node serverless function; the Next.js app serves website pages. Vercel deployments require `DATABASE_URL`, the six `AWS_*`/media variables listed in `.env.example`, and `PRIVATE_MEDIA_BUCKET`; set `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `GTM_ID`, `SEED_DEMO=false`, and any payment or IndexNow variables used by the live site in Vercel's Environment Variables. `VERCEL` is set by the platform. Never copy secrets into GitHub or this file.
-- Connect Vercel to GitHub for deployments rather than uploading the project with the CLI on Hobby: the checked-in public assets total 136.58 MiB, above Vercel's 100 MB Hobby CLI source-upload limit. The largest individual public asset is 16.25 MiB.
-- Reuse the current Neon database and public media bucket to preserve live projects and media. Configure `PRIVATE_MEDIA_BUCKET` as a separate non-public bucket for subscriber ZIP archives. Configure both storage buckets' CORS to allow `PUT` from the production and Vercel preview origins with the `Content-Type` request header; admin uploads use short-lived signed URLs to avoid Vercel's request-body limit. Existing archives stored in PostgreSQL remain downloadable.
-- Deploy to a Vercel preview URL first and verify login, project and admin APIs, media uploads, subscriber ZIP downloads, contact submissions, the generated sitemap, and demo pages. Do not change the production DNS/domain until those checks pass. Keep the Render service available until Vercel is verified and the domain is serving correctly.
-- `ASSET_INVENTORY.csv` records local public assets, the exact production video-object sizes, and generated desktop/mobile/poster sizes. Production PageSpeed results remain separate from local browser measurements until these changes are approved and deployed.
-
-## Layout
+```text
+.
+├── backend/
+│   ├── agents.py          # Gemini/Groq agent calls and n8n integration
+│   ├── db.py              # SQLAlchemy models, engine, and sessions
+│   ├── main.py            # FastAPI routes, authentication, and CORS
+│   ├── requirements.txt
+│   ├── test_main.py       # API and integration tests
+│   └── .env.example       # Backend environment template
+├── frontend/
+│   ├── src/
+│   │   ├── App.jsx        # Dashboard
+│   │   ├── main.jsx
+│   │   └── styles.css
+│   ├── .env.example       # Frontend environment template
+│   ├── package.json
+│   └── vite.config.js
+└── render.yaml            # Render Blueprint for the API
 ```
-app/[[...slug]]/page.jsx          Next.js routing and SEO for content/site-pages.json
-content/site-pages.json           React-rendered content for the main website
-app/demo/content/*.json           Converted demo page content rendered by Node.js
-server.js                         Node API, auth, uploads, payments and demo routes
-scripts/start-next.js             Starts Next.js and the loopback Node API together
-public/site.js, home.js, lib.js   shared navigation/footer/page logic, home slider and form, helpers
-public/site.css, style.css        website styles, app and admin styles
-public/matrix-hero.css, matrix-hero.js  interactive homepage hero
-public/demo/<slug>/               isolated project demo assets
-data.db, uploads/                 created on first run
+
+## API
+
+All `/api/*` routes accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Health and database connectivity check |
+| `GET` | `/api/agents` | List agents and whether their required provider or webhook is configured |
+| `POST` | `/api/agents/{agent_name}/run` | Run an agent: `trend-research`, `content-script`, `optimization`, or `n8n-publish` |
+| `GET` | `/api/runs` | List agent runs; supports `limit` and `offset` |
+| `GET` | `/api/content` | List saved content items; supports `limit` |
+| `GET` | `/api/dashboard/stats` | Return run and content summary metrics |
+
+Example request for research or script generation:
+
+```json
+{
+  "topic": "beginner home gardening",
+  "platform": "Instagram Reels"
+}
 ```
+
+Optimization and publishing runs require a saved content item's ID. Optimization also accepts an optional `topic` value as its improvement goal:
+
+```json
+{
+  "content_item_id": 12,
+  "topic": "Make the opening more compelling"
+}
+```
+
+## Local development
+
+### Backend
+
+Python 3.10+ is recommended. From the repository root, create and activate a virtual environment, then install the backend dependencies:
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+```
+
+Set at least one LLM provider key and an `API_ACCESS_TOKEN` in `backend/.env`, then start the API:
+
+```powershell
+uvicorn main:app --reload
+```
+
+The API is available at `http://localhost:8000`; its interactive documentation is at `http://localhost:8000/docs`. Without `DATABASE_URL`, local development uses `backend/app.db`. To use Neon locally, set `DATABASE_URL` to a PostgreSQL connection string instead.
+
+### Frontend
+
+In another terminal:
+
+```powershell
+cd frontend
+npm ci
+Copy-Item .env.example .env
+npm run dev
+```
+
+Open the Vite URL printed in the terminal (by default `http://localhost:5173`). Set `VITE_API_BASE_URL` to the backend origin; it defaults to `http://localhost:8000` during Vite development. Enter the configured API access token in the dashboard to connect to a token-protected backend.
+
+To create a production frontend bundle, run `npm run build` from `frontend/`; Vite writes it to `frontend/dist`.
+
+### Tests
+
+Run the backend API and integration tests from `backend/`:
+
+```powershell
+python test_main.py
+```
+
+The test script uses a temporary SQLite database by default and stubs outbound provider and webhook requests. If `TEST_DATABASE_URL` is set, the tests use that database and drop the application's tables; never point it at a production or shared database.
+
+## Environment variables
+
+### Backend (`backend/.env`)
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `DATABASE_URL` | In production | PostgreSQL connection string from Neon. If omitted outside Render, the backend uses local SQLite. |
+| `API_ACCESS_TOKEN` | In production / with PostgreSQL | Bearer token that protects all `/api/*` endpoints. Use a long, unique random value. |
+| `GEMINI_API_KEY` | One provider key required | Gemini API key. Gemini is selected when both provider keys are set and enables Google Search grounding for trend research. |
+| `GROQ_API_KEY` | One provider key required | Groq API key, used when Gemini is not configured. |
+| `GEMINI_MODEL` | No | Optional Gemini model override. |
+| `GROQ_MODEL` | No | Optional Groq model override. |
+| `N8N_WEBHOOK_URL` | For publishing | Production webhook URL from the n8n Webhook node. Keep it secret. |
+| `CORS_ORIGINS` | For deployed frontend | Comma-separated allowed frontend origins, including the Vercel deployment URL and optionally `http://localhost:5173`. |
+
+Generate a token with:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+### Frontend (`frontend/.env`)
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `VITE_API_BASE_URL` | For production builds | Backend base URL, without a trailing slash (for example, the Render service URL). Locally, Vite defaults to `http://localhost:8000`. |
+
+Only put public configuration such as the API base URL in frontend variables. Never put API tokens, provider keys, or the n8n webhook URL in the frontend.
+
+## Deployment
+
+### 1. Create a Neon database
+
+Create a PostgreSQL project in Neon and copy its connection string. Keep the connection string private. Configure it as `DATABASE_URL` for the Render backend. The backend creates its tables on startup.
+
+### 2. Deploy the API to Render
+
+Connect the repository to Render and create a Blueprint from `render.yaml`. The Blueprint configures the `backend/` root, installs `backend/requirements.txt`, starts Uvicorn, and checks `/health`.
+
+In the Render service environment, set:
+
+- `DATABASE_URL` to the Neon connection string.
+- `GEMINI_API_KEY` and/or `GROQ_API_KEY`.
+- `N8N_WEBHOOK_URL` if publishing through n8n.
+- `API_ACCESS_TOKEN` to a strong random token.
+- `CORS_ORIGINS` to the exact Vercel frontend origin(s), comma-separated.
+
+The Blueprint also declares the supported environment variables and generates an API access token. After deployment, verify `https://<render-service>.onrender.com/health` returns a healthy response.
+
+### 3. Deploy the dashboard to Vercel
+
+Import the repository into Vercel and set the project root directory to `frontend`. Use the Vite defaults: build command `npm run build` and output directory `dist`. Set the `VITE_API_BASE_URL` environment variable to the Render API origin, then deploy or redeploy so the variable is included in the frontend build.
+
+Ensure Render's `CORS_ORIGINS` includes the deployed Vercel origin. Open the dashboard and enter the backend `API_ACCESS_TOKEN` to connect.
+
+### 4. Configure n8n (optional)
+
+Create an n8n Webhook node that accepts `POST`, activate the workflow, and set its production webhook URL as the Render `N8N_WEBHOOK_URL`. Use the dashboard's **Send to n8n** agent with a saved content item to test delivery.
