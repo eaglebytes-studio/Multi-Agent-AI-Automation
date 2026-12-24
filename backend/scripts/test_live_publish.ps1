@@ -39,6 +39,13 @@ else {
         $mediaUri.Scheme -ne "https") {
         throw "MediaUrl must be an absolute public HTTPS URL when -DryRun:`$false."
     }
+    $placeholderPattern = '(?i)(YOUR[-_]|ACTUAL[-_]PUBLIC|your-cloud|[<>]|(?:^|[./-])(?:example|invalid|test)(?:[./-]|$)|placeholder|replace[-_ ]?me|test-only|sample(?:[./_-]|\b))'
+    if ($MediaUrl.Trim() -match $placeholderPattern) {
+        throw "Provide a real, directly reachable HTTPS .mp4 URL without placeholder text or domains; no pipeline request was sent."
+    }
+    if ($mediaUri.AbsolutePath -notmatch '(?i)\.mp4$') {
+        throw "MediaUrl must be a direct HTTPS .mp4 URL; no pipeline request was sent."
+    }
 }
 
 if ([string]::IsNullOrWhiteSpace($IdempotencyKey)) {

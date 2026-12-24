@@ -247,7 +247,7 @@ Run the helper from the repository root with a topic and platform. It prompts fo
 .\backend\scripts\test_live_publish.ps1 -Platform "Instagram Reels" -Topic "Fresh herbs in a sunny window"
 ```
 
-To intentionally use live mode later, pass `-DryRun:$false` and a publicly accessible HTTPS `-MediaUrl`; that can result in an Activepieces webhook request and publishing if its branch is enabled. Repeated normalized topics are deduplicated even when the idempotency key is new.
+To intentionally use live mode later, pass `-DryRun:$false` and a real, directly reachable HTTPS `.mp4` `-MediaUrl`; the helper rejects obvious placeholder strings/domains before making a request. This can result in an Activepieces webhook request and publishing if its branch is enabled. Repeated normalized topics are deduplicated even when the idempotency key is new.
 
 `-AllowUnconfiguredWebhook` is an explicit troubleshooting override for the preflight only. It defaults to off; when enabled it may submit a pipeline run despite the diagnostic reporting no webhook, which can create another skipped run. It does not configure the webhook.
 

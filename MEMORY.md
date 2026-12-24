@@ -40,13 +40,14 @@
 - [x] `backend/scripts/test_live_publish.ps1` provides a secure-token helper, a default no-media dry-run, and explicit live-mode webhook preflight with opt-in bypass.
 
 ## 5. Current Task & Exact State
-- **Codebase status:** Code-complete / frozen. No further code changes are planned; the only remaining work is the manual Render configuration and approved live test listed below.
+- **Codebase status:** Code-complete / frozen. No further code changes are planned; only the real-media end-to-end Instagram publish check remains.
 - **Last verified deployment:** Per the live verification for commit `b25f5c3`, authenticated `GET /api/agents` reports all four agents (`trend-research`, `content-script`, `optimization`, `n8n-publish`) as `configured: true`; `platform_flags` reports `ENABLE_IG=true`, `ENABLE_YT=true`, and `ENABLE_FB=true`.
-- **Latest reported live checks:** On commit `65430ae`, authenticated `GET /api/agents` returned `webhook_configured=false`. `run_id=12` had `hook_score=100`, `dispatch_status=skipped`, `webhook_dispatched=false`, and `dispatch_reason="ACTIVEPIECES_WEBHOOK_URL is not configured."` Earlier `run_id=10` had the same reason; `run_id=11` was reported without response details. These reports indicate the live process did not see a usable Activepieces URL; no attempt was made here to contact Activepieces.
+- **Latest reported live bridge state:** Render now has `ACTIVEPIECES_WEBHOOK_URL` configured; authenticated `GET /api/agents` reports `webhook_configured=true`, with `ENABLE_IG`, `ENABLE_YT`, and `ENABLE_FB` all true. `run_id=13`, `run_id=14`, and `run_id=15` each returned `dispatch_status=sent` and `webhook_dispatched=true`. These confirm delivery to the Activepieces webhook; a real Instagram media publish is still pending.
+- **Earlier blocked runs:** On commit `65430ae`, `GET /api/agents` returned `webhook_configured=false`; `run_id=12` had `hook_score=100`, `dispatch_status=skipped`, `webhook_dispatched=false`, and `dispatch_reason="ACTIVEPIECES_WEBHOOK_URL is not configured."` Earlier `run_id=10` had the same reason; `run_id=11` was reported without response details.
 - **Webhook configuration finding:** `/pipeline/run` uses a non-empty request `webhook_url` first, otherwise `agents.env("ACTIVEPIECES_WEBHOOK_URL")`. The shared `agents.env` helper strips leading/trailing whitespace. There is no `N8N_WEBHOOK_URL` fallback for pipeline dispatch; that variable is used by the separate n8n-publish agent. `render.yaml` declares `ACTIVEPIECES_WEBHOOK_URL` with `sync: false`, not as an empty/hardcoded value, so Blueprint sync does not supply or overwrite its dashboard value.
 - **Render Blueprint audit:** `render.yaml` contains one `ACTIVEPIECES_WEBHOOK_URL` entry with `sync: false`; it is neither empty nor hardcoded. The Blueprint service name is `multi-agent-api`, with `rootDir: backend`, `uvicorn main:app`, and `/health` health check. It contains no service ID; the Render hostname's `-vkeu` suffix alone does not establish a service mismatch. No whitespace or quoting transformation is configured for this value. The deployment's false diagnostic means the running process did not receive a non-empty value; the Blueprint declaration leaves the dashboard value user-managed.
-- **Frozen helper behavior:** In explicit live mode, the helper prints the `/api/agents` target URI and `platform_flags` when webhook preflight is false, then blocks before `POST /pipeline/run` by default. `-AllowUnconfiguredWebhook` is default-off and exists only for controlled troubleshooting.
-- **No live actions:** No Render environment variables were changed, no deployment occurred, and no Activepieces request or `dry_run=false` request was made for this wrap-up.
+- **Frozen helper behavior:** In explicit live mode, the helper prints the `/api/agents` target URI and `platform_flags` when webhook preflight is false, then blocks before `POST /pipeline/run` by default. `-AllowUnconfiguredWebhook` is default-off and exists only for controlled troubleshooting. Live mode now also rejects common placeholder text/domains and requires the URL path to end in `.mp4` before making a request.
+- **No live actions in this task:** No Activepieces request, `dry_run=false` request, or platform publish was made here.
 - **Research scope:** Existing trend research can use Gemini Google Search grounding and cites grounded sources when returned, but it does not discover/rank viral videos from social platforms.
 - **Activepieces state:** The rotated Facebook Pages connection is authorized and replaced the old connection in the draft. The older Facebook Page ID `1363211850213764` is not in the rotated connection's Page list. Router branches still have no verified publishing actions; Instagram Page selection is unverified; YouTube's current action is not a video-upload action. Workflow remains unpublished, publishing steps remain skipped, and no workflow test/post was made.
 - **Platform-flag configuration:** `backend/main.py` maps Instagram Reels/YouTube Shorts/Facebook to `ENABLE_IG`/`ENABLE_YT`/`ENABLE_FB`; `_enabled_platform` treats only trimmed, case-insensitive `1`, `true`, `yes`, or `on` as enabled, with missing/other values false. `render.yaml` now sets all three flags true; local `.env.example` keeps all false. These Blueprint values are intentional source-of-truth settings and can supersede conflicting dashboard edits on sync. Authenticated `GET /api/agents` exposes the booleans without secrets; `/health` remains a public database check. This repository change does not itself deploy to Render.
@@ -105,11 +106,11 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 - The final Activepieces payload schema above is unchanged; auto-rendered media populates the existing flat `media_url`/`video_url` fields and retains the nested `script`.
 
 ## Uncommitted Changes
-- `README.md` — Documents the preflight diagnostic and optional troubleshooting override.
-- `MEMORY.md` — Records the frozen codebase status and sole remaining Render action.
-- `backend/scripts/test_live_publish.ps1` — No uncommitted diff was present at the start of this wrap-up; the committed helper already contains the live-mode preflight and optional override.
+- `backend/scripts/test_live_publish.ps1` — Rejects obvious placeholder URLs and requires a direct HTTPS `.mp4` path in explicit live mode.
+- `README.md` — Documents live media URL validation.
+- `MEMORY.md` — Records the successful Render-to-Activepieces runs and final real-media check.
 - **Prior Render result:** The fixed-key smoke request returned HTTP 200 but was deduplicated to `run_id=1` (`render-smoke-ig-001`, `hook_score=0`, `status=failed`); that result did not validate script generation.
-- **Current test status:** `Set-Location backend; py -3 test_main.py` passed (`OK sqlite pysqlite`); the PowerShell parser accepted `test_live_publish.ps1`; `git diff --check` passed. No Activepieces request, `dry_run=false` run, or live post was made here.
+- **Current test status:** `Set-Location backend; py -3 test_main.py` passed (`OK sqlite pysqlite`); PowerShell syntax parse and placeholder/direct-`.mp4` validation checks passed; `git diff --check` passed. No Activepieces request, `dry_run=false` run, or live post was made here.
 
 ## 6. Decisions & Rules (Do Not Break)
 - Keep existing FastAPI routes and database behavior compatible.
@@ -120,5 +121,4 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 - Do not store credentials or tokens in this file.
 
 ## 7. Next Steps
-1. In Render Dashboard, set `ACTIVEPIECES_WEBHOOK_URL` under the `multi-agent-api` service's **Environment** settings, then redeploy.
-2. After redeployment reports `webhook_configured=true`, intentionally run `backend/scripts/test_live_publish.ps1` with a real public HTTPS `.mp4` and `-DryRun:$false`. This may dispatch to Activepieces and publish; do not run it until the workflow and destination are ready.
+1. Provide a real, directly reachable HTTPS `.mp4` URL and intentionally run `backend/scripts/test_live_publish.ps1` for `Instagram Reels` with `-DryRun:$false`. The run can publish; it has not been executed here.
