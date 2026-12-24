@@ -3,11 +3,17 @@ import os
 import tempfile
 
 os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL") or f"sqlite:///{tempfile.mkdtemp()}/test.db"
-for key in ("GEMINI_API_KEY", "GROQ_API_KEY", "N8N_WEBHOOK_URL"):
+for key in (
+    "GEMINI_API_KEY", "GROQ_API_KEY", "N8N_WEBHOOK_URL", "YOUTUBE_API_KEY",
+    "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
+    "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY",
+):
     os.environ[key] = ""
 os.environ["API_ACCESS_TOKEN"] = "t"
 
 import json
+from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 from fastapi.testclient import TestClient
@@ -15,11 +21,100 @@ from sqlalchemy import inspect
 
 import agents
 import db
+import discovery
 import main
+import media_pipeline
 
-SCRIPT = {"title": "T", "hook": "H", "scenes": [{"visual": "v", "voiceover": "o"}], "caption": "c", "hashtags": []}
+VOICEOVER = (
+    "Start with the surprising result, then show how a small change makes it possible. "
+    "Use a clear vertical shot and explain each step in plain language. Point out the common "
+    "mistake that slows beginners down, then demonstrate the better approach with close-up "
+    "B-roll. Keep captions short so viewers can follow without sound. Show the finished result, "
+    "share one practical takeaway, and invite viewers to try it today. End on the same image "
+    "and phrase as the opening, so the video loops naturally. Save this guide and share your "
+    "result in the comments."
+)
+SCRIPT = {
+    "title": "Simple Garden Trick",
+    "hook": "Save 20% with this simple garden trick",
+    "voiceover": VOICEOVER,
+    "scenes": [{
+        "visual": "Vertical 9:16 close-up B-roll of seedlings",
+        "voiceover": VOICEOVER,
+        "on_screen_caption": "Try this garden trick",
+    }],
+    "caption": "A simple garden tip",
+    "description": "A practical gardening tip.",
+    "hashtags": ["#gardening", "#plants", "#beginner"],
+    "pinned_comment": "What will you grow?",
+}
 AUTH = {"Authorization": "Bearer t"}
 db.Base.metadata.drop_all(db.engine)
+
+ranked = discovery.rank_video_details([
+    {
+        "id": "fast",
+        "snippet": {
+            "title": "Fast example",
+            "channelTitle": "Channel",
+            "publishedAt": "2026-03-10T07:00:00Z",
+        },
+        "statistics": {"viewCount": "1000", "likeCount": "100", "commentCount": "10"},
+        "contentDetails": {"duration": "PT59S"},
+    },
+    {
+        "id": "too-long",
+        "snippet": {"publishedAt": "2026-03-10T07:00:00Z"},
+        "statistics": {"viewCount": "999999"},
+        "contentDetails": {"duration": "PT61S"},
+    },
+    {
+        "id": "too-old",
+        "snippet": {"publishedAt": "2026-03-01T07:00:00Z"},
+        "statistics": {"viewCount": "999999"},
+        "contentDetails": {"duration": "PT20S"},
+    },
+], topic="gardening", now=datetime(2026, 3, 10, 12, tzinfo=timezone.utc))
+assert len(ranked) == 1 and ranked[0]["video_id"] == "fast"
+assert ranked[0]["velocity_score"] == 222
+assert ranked[0]["url"] == "https://www.youtube.com/shorts/fast"
+
+real_discover = discovery.discover_youtube_shorts
+real_call_llm = agents.call_llm
+assert agents.video_discovery_context("gardening")["source"] == "unavailable"
+discovery.discover_youtube_shorts = lambda topic: (_ for _ in ()).throw(
+    discovery.DiscoveryError("YouTube quota reached")
+)
+os.environ["GEMINI_API_KEY"] = ""
+assert agents.video_discovery_context("gardening")["source"] == "unavailable"
+os.environ["GEMINI_API_KEY"] = "test-key"
+grounding_calls = []
+agents.call_llm = lambda prompt, **kwargs: (
+    grounding_calls.append(kwargs)
+    or {
+        "text": "Fast hook, quick demonstration, close-up visual.",
+        "sources": [{"title": "Example Short", "uri": "https://www.youtube.com/shorts/abc123"}],
+    }
+)
+grounded_context = agents.video_discovery_context("gardening")
+assert grounded_context["source"] == "gemini_grounding"
+assert grounded_context["videos"][0]["video_id"] == "abc123"
+assert grounding_calls == [{"web_search": True}]
+discovery.discover_youtube_shorts = real_discover
+agents.call_llm = real_call_llm
+os.environ["GEMINI_API_KEY"] = ""
+
+dry_media = media_pipeline.get_renderer().render({"scenes": [{}]})
+assert dry_media["status"] == "ready_for_media" and dry_media["media_url"] is None
+assert dry_media["dry_run"] is True
+ffmpeg_command = media_pipeline.build_ffmpeg_command(
+    [Path("scene.png")],
+    Path("voice.wav"),
+    Path("captions.srt"),
+    Path("short.mp4"),
+)
+assert "1080:1920" in " ".join(ffmpeg_command)
+assert "subtitles=" in " ".join(ffmpeg_command)
 
 
 def reply(status, payload):
@@ -46,8 +141,31 @@ with TestClient(main.app) as client:
     assert main._score_hook("Save 20% with this simple garden trick") == 100
     assert main._score_hook("Save 20 percent today by growing fresh herbs indoors in one small sunny kitchen garden") == 85
     assert main._score_hook("TBD") < 70
+    normalized = agents.parse_script(json.dumps({
+        **SCRIPT,
+        "title": "A surprisingly detailed gardening title that is much too long",
+        "hook": "One two three four five six seven eight nine ten eleven twelve thirteen",
+        "voiceover": VOICEOVER + " " + VOICEOVER,
+        "hashtags": ["gardening"],
+    }))
+    assert len(normalized["title"]) < 40
+    assert len(normalized["hook"].split()) <= 12
+    assert len(normalized["voiceover"].split()) == 110
+    assert normalized["hook_duration_seconds"] == 3
+    assert all("9:16" in scene["visual"] for scene in normalized["scenes"])
+    assert all(scene["on_screen_caption"] for scene in normalized["scenes"])
+    assert 4 <= len(normalized["hashtags"]) <= 6 and normalized["hashtags"][0] == "#Shorts"
+    assert normalized["description"] and normalized["pinned_comment"]
+    try:
+        agents.parse_script('{"title":"Missing scenes"}')
+        raise AssertionError("parse_script accepted a script with no scenes")
+    except agents.AgentError:
+        pass
     assert client.get("/api/runs").status_code == 401
     assert client.get("/api/runs", headers=AUTH).json() == []
+    os.environ["API_ACCESS_TOKEN"] = "  t \r\n"
+    assert client.get("/api/runs", headers=AUTH).status_code == 200
+    os.environ["API_ACCESS_TOKEN"] = "t"
     assert client.get("/api/dashboard/stats", headers=AUTH).json()["success_rate"] is None
     assert run("nope", topic="x").status_code == 404
     assert run("content-script").status_code == 422
@@ -88,6 +206,8 @@ with TestClient(main.app) as client:
 
     preflight = client.options("/api/runs", headers={"Origin": "https://frontend-livc.vercel.app", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"})
     assert preflight.headers["access-control-allow-origin"] == "https://frontend-livc.vercel.app"
+    preflight = client.options("/api/runs", headers={"Origin": "https://multi-agent-ai-automation.vercel.app", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"})
+    assert preflight.headers["access-control-allow-origin"] == "https://multi-agent-ai-automation.vercel.app"
 
     pipeline_path = "/pipeline/run"
     disabled = client.post(pipeline_path, json={
@@ -106,7 +226,12 @@ with TestClient(main.app) as client:
 
     os.environ["ENABLE_IG"] = "true"
     os.environ["ACTIVEPIECES_WEBHOOK_URL"] = "https://pieces.invalid/hook"
-    generated = {"title": "T", "hook": "Save 20% with this simple garden trick", "scenes": [{"visual": "v"}], "caption": "c", "hashtags": []}
+    generated = {
+        **SCRIPT,
+        "title": "T",
+        "hook": "Save 20% with this simple garden trick",
+        "scenes": [{"visual": "v", "voiceover": VOICEOVER, "on_screen_caption": "Try this tip"}],
+    }
     real_content_script = agents.content_script
     webhook_payloads = []
     agents.content_script = lambda topic, platform, **kwargs: {"script": generated}
@@ -118,14 +243,22 @@ with TestClient(main.app) as client:
     agents.httpx.post = webhook_reply
     result = client.post(pipeline_path, json={
         "topic": "Home gardening", "platform": "Instagram Reels", "idempotency_key": "garden-1",
+        "media_url": "https://media.example/garden.mp4", "publish_at": "2026-12-25T10:00:00+05:30",
     }, headers=AUTH).json()
     assert result["status"] == "rendered" and result["hook_score"] >= 70
     assert result["dry_run"] is True and result["webhook_dispatched"] is True
+    assert result["dispatch_status"] == "sent" and result["dispatch_reason"] is None
     assert webhook_payloads[0]["dry_run"] is True
     assert set(webhook_payloads[0]) == {
-        "content_item_id", "idempotency_key", "topic_hash", "title", "platform", "status",
-        "hook_score", "dry_run", "video_url", "external_post_id", "script",
+        "content_item_id", "idempotency_key", "topic_hash", "title", "description", "hashtags",
+        "media_url", "platform", "publish_at", "pinned_comment", "status", "hook_score",
+        "dry_run", "video_url", "external_post_id", "script",
     }
+    assert webhook_payloads[0]["media_url"] == "https://media.example/garden.mp4"
+    assert webhook_payloads[0]["publish_at"] == "2026-12-25T04:30:00Z"
+    assert webhook_payloads[0]["title"] == webhook_payloads[0]["script"]["title"]
+    assert webhook_payloads[0]["description"] == webhook_payloads[0]["script"]["description"]
+    assert webhook_payloads[0]["hashtags"] == webhook_payloads[0]["script"]["hashtags"]
     assert client.post(pipeline_path, json={
         "topic": "home   gardening", "platform": "Instagram Reels", "idempotency_key": "garden-2",
     }, headers=AUTH).json()["deduplicated"] is True
@@ -133,17 +266,67 @@ with TestClient(main.app) as client:
         "topic": "Different topic", "platform": "Instagram Reels", "idempotency_key": "garden-1",
     }, headers=AUTH).json()["deduplicated"] is True
 
-    generated = {"title": "T", "hook": "TBD", "scenes": [{"visual": "v"}], "caption": "c", "hashtags": []}
+    before_missing_media = len(webhook_payloads)
+    missing_media = client.post(pipeline_path, json={
+        "topic": "A script without media", "platform": "Instagram Reels", "idempotency_key": "no-media",
+        "media_url": "   ",
+    }, headers=AUTH).json()
+    assert missing_media["status"] == "pending"
+    assert missing_media["dispatch_status"] == "ready_for_media"
+    assert missing_media["webhook_dispatched"] is False
+    assert len(webhook_payloads) == before_missing_media
+    assert client.get("/api/content", headers=AUTH).json()[0]["script_json"]["voiceover"]
+
+    unconfigured_render = client.post(pipeline_path, json={
+        "topic": "Unconfigured auto render", "platform": "Instagram Reels",
+        "idempotency_key": "auto-render-unconfigured", "auto_render": True,
+    }, headers=AUTH).json()
+    assert unconfigured_render["dispatch_status"] == "ready_for_media"
+    assert len(webhook_payloads) == before_missing_media
+
+    real_is_configured = media_pipeline.is_configured
+    real_render_script = media_pipeline.render_script
+    media_pipeline.is_configured = lambda: True
+    media_pipeline.render_script = lambda script: {
+        "status": "rendered",
+        "media_url": "https://media.example/auto-rendered.mp4",
+        "reason": None,
+        "dry_run": False,
+    }
+    auto_render = client.post(pipeline_path, json={
+        "topic": "Auto render gardening idea", "platform": "Instagram Reels",
+        "idempotency_key": "auto-render", "auto_render": True,
+    }, headers=AUTH)
+    assert auto_render.status_code == 200
+    auto_run = auto_render.json()
+    assert auto_run["dispatch_status"] == "rendering"
+    auto_status = client.get(f"/pipeline/runs/{auto_run['run_id']}", headers=AUTH).json()
+    assert auto_status["media_url"] == "https://media.example/video.mp4"
+    assert auto_status["dispatch_status"] == "sent"
+    assert auto_status["dispatch_reason"] is None
+    assert webhook_payloads[-1]["media_url"] == "https://media.example/auto-rendered.mp4"
+    assert set(webhook_payloads[-1]) == set(webhook_payloads[0])
+    media_pipeline.is_configured = real_is_configured
+    media_pipeline.render_script = real_render_script
+
+    generated = {
+        **SCRIPT,
+        "title": "T",
+        "hook": "TBD",
+        "scenes": [{"visual": "v", "voiceover": VOICEOVER, "on_screen_caption": "Try this tip"}],
+    }
     call_count = []
     agents.content_script = lambda topic, platform, **kwargs: (call_count.append(1) or {"script": generated})
     hook_failed = client.post(pipeline_path, json={
         "topic": "A topic with an unusable hook", "platform": "Instagram Reels",
-        "idempotency_key": "hook-failed", "dry_run": False,
+        "idempotency_key": "hook-failed", "dry_run": False, "auto_render": True,
     }, headers=AUTH).json()
     assert hook_failed["status"] == "hook_failed" and hook_failed["hook_score"] < 70
     assert hook_failed["retries_used"] == 2 and len(call_count) == 3
-    assert hook_failed["webhook_dispatched"] is True
-    assert webhook_payloads[-1]["status"] == "hook_failed"
+    assert hook_failed["webhook_dispatched"] is False
+    assert hook_failed["dispatch_status"] == "skipped"
+    assert "below the required threshold" in hook_failed["dispatch_reason"]
+    assert len(webhook_payloads) == before_missing_media + 1
 
     agents.content_script = real_content_script
     agents.httpx.post = real_post

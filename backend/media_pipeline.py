@@ -1,0 +1,264 @@
+"""Opt-in adapters for speech, vertical scene images, FFmpeg assembly, and public upload."""
+import math
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Protocol
+
+import httpx
+
+MEDIA_TIMEOUT = httpx.Timeout(120, connect=15)
+REQUIRED_ENV = (
+    "MEDIA_TTS_URL",
+    "MEDIA_TTS_API_KEY",
+    "MEDIA_VISUAL_URL",
+    "MEDIA_VISUAL_API_KEY",
+    "MEDIA_UPLOAD_URL",
+    "MEDIA_UPLOAD_API_KEY",
+)
+
+
+class MediaPipelineError(Exception):
+    """Raised when a configured media provider fails or returns unusable data."""
+
+
+class RenderResult(Protocol):
+    status: str
+    media_url: str | None
+    reason: str | None
+
+
+class MediaRenderer(Protocol):
+    def render(self, script: dict) -> dict: ...
+
+
+def is_configured() -> bool:
+    return all(os.getenv(name, "").strip() for name in REQUIRED_ENV)
+
+
+def _headers(api_key: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {api_key}"}
+
+
+def _download(url: str, destination: Path) -> None:
+    if not url.startswith("https://"):
+        raise MediaPipelineError("Media provider returned a non-HTTPS asset URL")
+    try:
+        response = httpx.get(url, timeout=MEDIA_TIMEOUT)
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise MediaPipelineError(f"Media asset download failed ({type(exc).__name__})") from exc
+    destination.write_bytes(response.content)
+
+
+def _post_asset(
+    endpoint: str,
+    api_key: str,
+    payload: dict,
+    destination: Path,
+    *,
+    url_field: str,
+) -> None:
+    try:
+        response = httpx.post(
+            endpoint,
+            headers=_headers(api_key),
+            json=payload,
+            timeout=MEDIA_TIMEOUT,
+        )
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise MediaPipelineError(f"Media provider request failed ({type(exc).__name__})") from exc
+
+    content_type = response.headers.get("content-type", "").lower()
+    if "application/json" in content_type:
+        try:
+            asset_url = response.json()[url_field]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise MediaPipelineError(f"Media provider response omitted {url_field}") from exc
+        if not isinstance(asset_url, str):
+            raise MediaPipelineError(f"Media provider response has invalid {url_field}")
+        _download(asset_url, destination)
+    elif response.content:
+        destination.write_bytes(response.content)
+    else:
+        raise MediaPipelineError("Media provider returned an empty asset")
+
+
+def _timestamp(seconds: float) -> str:
+    whole_ms = max(0, round(seconds * 1000))
+    hours, remainder = divmod(whole_ms, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    whole_seconds, milliseconds = divmod(remainder, 1000)
+    return f"{hours:02}:{minutes:02}:{whole_seconds:02},{milliseconds:03}"
+
+
+def write_captions(script: dict, path: Path, scene_duration: float) -> None:
+    entries = []
+    for index, scene in enumerate(script.get("scenes", []), 1):
+        caption = " ".join(str(scene.get("on_screen_caption", "")).split())
+        if not caption:
+            continue
+        start = (index - 1) * scene_duration
+        end = index * scene_duration
+        entries.append(f"{index}\n{_timestamp(start)} --> {_timestamp(end)}\n{caption}\n")
+    path.write_text("\n".join(entries), encoding="utf-8")
+
+
+def _filter_path(path: Path) -> str:
+    return str(path.resolve()).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+
+
+def build_ffmpeg_command(
+    image_paths: list[Path],
+    audio_path: Path,
+    captions_path: Path,
+    output_path: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    scene_duration: float = 6,
+) -> list[str]:
+    if not image_paths:
+        raise ValueError("At least one scene image is required")
+    command = [ffmpeg_bin, "-y"]
+    for image_path in image_paths:
+        command.extend(["-loop", "1", "-framerate", "30", "-t", str(scene_duration), "-i", str(image_path)])
+    audio_index = len(image_paths)
+    command.extend(["-i", str(audio_path)])
+
+    filters = []
+    for index in range(len(image_paths)):
+        filters.append(
+            f"[{index}:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+            f"crop=1080:1920,setsar=1,fps=30,trim=duration={scene_duration},"
+            f"setpts=PTS-STARTPTS[v{index}]"
+        )
+    inputs = "".join(f"[v{index}]" for index in range(len(image_paths)))
+    filters.append(f"{inputs}concat=n={len(image_paths)}:v=1:a=0[base]")
+    subtitle_style = (
+        "FontName=Arial,FontSize=50,Bold=1,PrimaryColour=&H00FFFFFF&,"
+        "OutlineColour=&H00000000&,BorderStyle=1,Outline=4,Shadow=1,"
+        "Alignment=2,MarginV=420"
+    )
+    filters.append(
+        f"[base]subtitles='{_filter_path(captions_path)}':"
+        f"force_style='{subtitle_style}'[video]"
+    )
+    command.extend([
+        "-filter_complex", ";".join(filters),
+        "-map", "[video]",
+        "-map", f"{audio_index}:a:0",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-pix_fmt", "yuv420p",
+        "-c:a", "aac",
+        "-shortest",
+        "-movflags", "+faststart",
+        "-s", "1080x1920",
+        str(output_path),
+    ])
+    return command
+
+
+class DryRunRenderer:
+    def render(self, script: dict) -> dict:
+        return {
+            "status": "ready_for_media",
+            "media_url": None,
+            "reason": "Media providers are not fully configured; no rendering or upload was attempted.",
+            "dry_run": True,
+            "scene_count": len(script.get("scenes", [])),
+        }
+
+
+class ConfiguredMediaRenderer:
+    def render(self, script: dict) -> dict:
+        tts_url = os.environ["MEDIA_TTS_URL"].strip()
+        tts_key = os.environ["MEDIA_TTS_API_KEY"].strip()
+        visual_url = os.environ["MEDIA_VISUAL_URL"].strip()
+        visual_key = os.environ["MEDIA_VISUAL_API_KEY"].strip()
+        upload_url = os.environ["MEDIA_UPLOAD_URL"].strip()
+        upload_key = os.environ["MEDIA_UPLOAD_API_KEY"].strip()
+        ffmpeg_bin = os.getenv("FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg"
+
+        with tempfile.TemporaryDirectory(prefix="shorts-media-") as workdir:
+            folder = Path(workdir)
+            audio_path = folder / "voiceover.wav"
+            _post_asset(
+                tts_url,
+                tts_key,
+                {"text": script["voiceover"], "format": "wav"},
+                audio_path,
+                url_field="audio_url",
+            )
+
+            scenes = script["scenes"]
+            image_paths = []
+            for index, scene in enumerate(scenes, 1):
+                image_path = folder / f"scene-{index:02}.png"
+                _post_asset(
+                    visual_url,
+                    visual_key,
+                    {
+                        "prompt": scene["visual"],
+                        "aspect_ratio": "9:16",
+                        "format": "png",
+                    },
+                    image_path,
+                    url_field="image_url",
+                )
+                image_paths.append(image_path)
+
+            target_duration = max(6 * len(scenes), math.ceil(len(script["voiceover"].split()) / 2.5))
+            scene_duration = target_duration / len(scenes)
+            captions_path = folder / "captions.srt"
+            write_captions(script, captions_path, scene_duration)
+            output_path = folder / "short.mp4"
+            command = build_ffmpeg_command(
+                image_paths,
+                audio_path,
+                captions_path,
+                output_path,
+                ffmpeg_bin=ffmpeg_bin,
+                scene_duration=scene_duration,
+            )
+            try:
+                subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise MediaPipelineError(f"FFmpeg assembly failed ({type(exc).__name__})") from exc
+
+            try:
+                with output_path.open("rb") as media_file:
+                    response = httpx.post(
+                        upload_url,
+                        headers=_headers(upload_key),
+                        files={"file": (f"{script['title']}.mp4", media_file, "video/mp4")},
+                        data={"title": script["title"], "content_type": "video/mp4"},
+                        timeout=MEDIA_TIMEOUT,
+                    )
+                    response.raise_for_status()
+                    upload_result = response.json()
+            except (OSError, httpx.HTTPError, ValueError) as exc:
+                raise MediaPipelineError(f"Media upload failed ({type(exc).__name__})") from exc
+
+            media_url = upload_result.get("media_url") or upload_result.get("url")
+            if not isinstance(media_url, str) or not media_url.startswith("https://"):
+                raise MediaPipelineError("Media upload provider must return a public HTTPS media_url")
+            return {
+                "status": "rendered",
+                "media_url": media_url,
+                "reason": None,
+                "dry_run": False,
+                "width": 1080,
+                "height": 1920,
+            }
+
+
+def get_renderer() -> MediaRenderer:
+    return ConfiguredMediaRenderer() if is_configured() else DryRunRenderer()
+
+
+def render_script(script: dict) -> dict:
+    """Use configured HTTP adapters or safely leave the generated script ready for media."""
+    return get_renderer().render(script)

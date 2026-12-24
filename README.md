@@ -5,11 +5,13 @@ A full-stack content automation dashboard for researching trends, generating and
 ## Features
 
 - **Trend research (`trend-research`)** — researches a topic for a target platform. Gemini requests Google Search grounding; live sources are reported when returned.
+- **Viral Shorts discovery** — when `YOUTUBE_API_KEY` is configured, finds recent YouTube videos, filters to 60 seconds or less, and ranks by views/hour adjusted for engagement. If the key is missing or the API is unavailable/quota-limited, discovery falls back to Gemini Search grounding when Gemini is configured.
 - **Content scripts (`content-script`)** — generates structured video scripts with a title, hook, scenes, caption, and hashtags, then saves them as content items.
 - **Script optimization (`optimization`)** — improves a saved script for a stated goal or stronger hooks and retention, and records the model's explanation of its changes.
 - **n8n publishing (`n8n-publish`)** — sends a saved content item to a configured n8n webhook using `POST` and marks it as sent after a successful response.
 - **Run tracking and analytics** — records run status, input/output payloads, errors, and latency; the dashboard summarizes runs and saved content.
 - **Bearer-token protection** — protects `/api/*` endpoints when `API_ACCESS_TOKEN` is configured. A token is required when using PostgreSQL.
+- **Optional faceless-media renderer** — `auto_render: true` opts into background TTS, per-scene 9:16 images, FFmpeg assembly, and upload. Without all provider settings, the pipeline remains in `ready_for_media` and makes no media-provider calls.
 
 Gemini is preferred when both LLM keys are configured; Groq is used otherwise. Configure at least one provider to run the research, script, and optimization agents.
 
@@ -31,6 +33,8 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 ├── backend/
 │   ├── agents.py          # Gemini/Groq agent calls and n8n integration
 │   ├── db.py              # SQLAlchemy models, engine, and sessions
+│   ├── discovery.py       # YouTube Shorts discovery, filtering, and velocity ranking
+│   ├── media_pipeline.py  # Optional speech/image/FFmpeg/upload adapters
 │   ├── main.py            # FastAPI routes, authentication, and CORS
 │   ├── requirements.txt
 │   ├── test_main.py       # API and integration tests
@@ -48,12 +52,13 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 
 ## API
 
-All `/api/*` routes and `/pipeline/run` accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
+All `/api/*` routes and `/pipeline/*` routes accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Health and database connectivity check |
 | `POST` | `/pipeline/run` | Generate and score a script hook, deduplicate the run, and optionally dispatch to Activepieces |
+| `GET` | `/pipeline/runs/{run_id}` | Read the status and media URL of an asynchronous render |
 | `GET` | `/api/agents` | List agents and whether their required provider or webhook is configured |
 | `POST` | `/api/agents/{agent_name}/run` | Run an agent: `trend-research`, `content-script`, `optimization`, or `n8n-publish` |
 | `GET` | `/api/runs` | List agent runs; supports `limit` and `offset` |
@@ -137,14 +142,90 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `GROQ_API_KEY` | One provider key required | Groq API key, used when Gemini is not configured. |
 | `GEMINI_MODEL` | No | Optional Gemini model override. |
 | `GROQ_MODEL` | No | Optional Groq model override. |
+| `YOUTUBE_API_KEY` | No | YouTube Data API v3 key for recent Shorts discovery and engagement-velocity ranking. If unset or unavailable, Gemini grounding is used when configured. |
 | `N8N_WEBHOOK_URL` | For publishing | Production webhook URL from the n8n Webhook node. Keep it secret. |
 | `ACTIVEPIECES_WEBHOOK_URL` | No | Optional webhook for `/pipeline/run`; a request's `webhook_url` overrides it. |
 | `ENABLE_YT` | No | Enable `YouTube Shorts` pipeline runs; defaults to `false`. |
 | `ENABLE_IG` | No | Enable `Instagram Reels` pipeline runs; defaults to `false`. |
 | `ENABLE_FB` | No | Enable `Facebook` pipeline runs; defaults to `false`. |
+| `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` | No | TTS adapter endpoint and bearer key. |
+| `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |
+| `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` | No | Media upload endpoint and bearer key. Must return a public HTTPS URL. |
+| `FFMPEG_BIN` | No | FFmpeg executable path; defaults to `ffmpeg`. |
 | `CORS_ORIGINS` | For deployed frontend | Comma-separated allowed frontend origins, including the Vercel deployment URL and optionally `http://localhost:5173`. |
 
-`POST /pipeline/run` requires `topic`, `platform`, and `idempotency_key`; `dry_run` defaults to `true`. Hooks are regenerated up to two times if their rubric score is below 70. Runs are deduplicated by idempotency key and normalized topic hash. An enabled platform can dispatch the run to Activepieces even in dry-run mode; pass `dry_run` through in the workflow to prevent external social publishing.
+`POST /pipeline/run` requires `topic`, `platform`, and `idempotency_key`; `dry_run` defaults to `true`. `media_url` and `publish_at` are optional. Hooks are regenerated up to two times if their rubric score is below 70. Runs are deduplicated by idempotency key and normalized topic hash. A low-scoring hook is never dispatched. When media is missing and `auto_render` is false (the default), the script and SEO package are still generated and the response reports `dispatch_status: "ready_for_media"`. Set `auto_render: true` to queue rendering only when every media provider is configured; it returns `dispatch_status: "rendering"` and can be polled at `/pipeline/runs/{run_id}`. An explicit `media_url` bypasses rendering. Dispatch also requires the platform's `ENABLE_*` flag and an Activepieces webhook URL. `dry_run` is passed through to the workflow; the workflow must check it before any external publishing.
+
+Example pipeline request:
+
+```json
+{
+  "topic": "beginner home gardening",
+  "platform": "Instagram Reels",
+  "idempotency_key": "gardening-reels-2026-01",
+  "media_url": "https://media.example/gardening.mp4",
+  "publish_at": "2026-01-15T10:00:00-05:00",
+  "dry_run": true,
+  "auto_render": false
+}
+```
+
+Viral discovery is advisory: ranked reference metadata and, when available, Gemini-grounded pattern notes are passed to script generation. The prompt requires an original concept and wording rather than copying titles, dialogue, scene text, or claims.
+
+### Optional media renderer
+
+Rendering is disabled unless `auto_render` is true on a pipeline request and all adapter URLs and API keys below are configured. The HTTP adapters are intentionally swappable:
+
+- TTS endpoint: `POST` JSON `{"text":"...","format":"wav"}`; return raw audio bytes or JSON with an HTTPS `audio_url`.
+- Visual endpoint: `POST` JSON `{"prompt":"...","aspect_ratio":"9:16","format":"png"}` per scene; return raw image bytes or JSON with an HTTPS `image_url`.
+- Upload endpoint: `POST` multipart file with `title` and `content_type`; return JSON containing a public HTTPS `media_url` or `url`.
+
+The renderer builds a 1080x1920 FFmpeg composition with centered high-contrast captions in a lower safe-zone. `FFMPEG_BIN` selects the executable. Rendering runs as an in-process FastAPI background task, not a durable job queue; use a persistent worker/queue for deployments that must survive service restarts during a render. If media providers are not all configured, no rendering or upload calls are made and the response remains `ready_for_media`.
+
+Generated scripts include a roughly three-second hook (at most 12 words), an 80–110-word loopable voiceover, 9:16 B-roll prompts, on-screen captions, an SEO title under 40 characters, a description, `#Shorts` plus 3–5 additional hashtags, and a pinned comment. Normalization warnings are returned in `script.normalization_warnings` when safe defaults or truncation were needed.
+
+When dispatch is eligible, the Activepieces Catch Webhook receives this JSON (UTC timestamps use ISO 8601 with `Z`; absent `publish_at` is `null`):
+
+```json
+{
+  "content_item_id": 42,
+  "idempotency_key": "client-run-001",
+  "topic_hash": "sha256-hex-digest",
+  "title": "Simple Garden Trick",
+  "description": "A practical gardening tip.",
+  "hashtags": ["#Shorts", "#gardening", "#plants", "#beginner"],
+  "media_url": "https://media.example/video.mp4",
+  "platform": "YouTube Shorts",
+  "publish_at": "2026-12-25T04:30:00Z",
+  "pinned_comment": "What will you grow?",
+  "status": "pending",
+  "hook_score": 100,
+  "dry_run": true,
+  "video_url": "https://media.example/video.mp4",
+  "external_post_id": null,
+  "script": {
+    "title": "Simple Garden Trick",
+    "hook": "Save 20% with this simple garden trick",
+    "hook_duration_seconds": 3,
+    "voiceover": "An 80-110 word loopable narration.",
+    "scenes": [
+      {
+        "visual": "Vertical 9:16 B-roll prompt",
+        "voiceover": "Scene narration",
+        "on_screen_caption": "Readable short caption",
+        "aspect_ratio": "9:16"
+      }
+    ],
+    "description": "A practical gardening tip.",
+    "hashtags": ["#Shorts", "#gardening", "#plants", "#beginner"],
+    "pinned_comment": "What will you grow?",
+    "caption": "A practical gardening tip.",
+    "normalization_warnings": []
+  }
+}
+```
+
+The top-level fields `title`, `description`, `hashtags`, `media_url`, `platform`, and `publish_at` are the flat publishing contract. Existing run identifiers, status fields, video URL alias, and nested `script` remain available for backward compatibility.
 
 Generate a token with:
 
@@ -174,6 +255,8 @@ In the Render service environment, set:
 
 - `DATABASE_URL` to the Neon connection string.
 - `GEMINI_API_KEY` and/or `GROQ_API_KEY`.
+- `YOUTUBE_API_KEY` for YouTube Data API discovery (optional; Gemini grounding remains the fallback).
+- All six `MEDIA_*_URL` and `MEDIA_*_API_KEY` values plus an installed FFmpeg executable only if enabling `auto_render`.
 - `N8N_WEBHOOK_URL` if publishing through n8n.
 - `API_ACCESS_TOKEN` to a strong random token.
 - `CORS_ORIGINS` to the exact Vercel frontend origin(s), comma-separated.

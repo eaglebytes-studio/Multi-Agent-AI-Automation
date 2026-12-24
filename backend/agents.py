@@ -1,16 +1,26 @@
 ﻿"""Real outbound calls: Gemini or Groq for the three agents, n8n for automation."""
 import json
+import logging
 import os
+import re
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+import discovery
+
 LLM_TIMEOUT = httpx.Timeout(90, connect=10)
 N8N_TIMEOUT = httpx.Timeout(30, connect=10)
+log = logging.getLogger("agents")
 
 SCRIPT_SHAPE = (
-    'Reply with one JSON object only, with keys: "title" (string), "hook" (string), '
-    '"scenes" (array of {"visual": string, "voiceover": string}), "caption" (string), '
-    '"hashtags" (array of strings).'
+    'Reply with one JSON object only. Include "title" (SEO title under 40 characters), '
+    '"hook" (spoken hook that takes about 3 seconds and is no more than 12 words), '
+    '"voiceover" (80-110 words, written as a loopable short-form narration), '
+    '"scenes" (array of objects with "visual" (specific vertical 9:16 B-roll prompt), '
+    '"voiceover" (scene narration), and "on_screen_caption" (brief readable text)), '
+    '"description", "hashtags" (include #Shorts plus 3-5 relevant hashtags), '
+    '"pinned_comment", and "caption".'
 )
 
 
@@ -171,40 +181,258 @@ def parse_script(text: str) -> dict:
         script = json.loads(text)
     except ValueError:
         raise AgentError("The model did not return valid JSON")
-    if not (
-        isinstance(script, dict)
-        and isinstance(script.get("title"), str)
-        and script["title"].strip()
-        and isinstance(script.get("scenes"), list)
-        and script["scenes"]
-    ):
+    if not isinstance(script, dict) or not isinstance(script.get("scenes"), list) or not script["scenes"]:
         raise AgentError("The model's JSON is missing a title or scenes")
+
+    warnings: list[str] = []
+    title = script.get("title")
+    if not isinstance(title, str) or not title.strip():
+        title = "Quick Short-Form Video"
+        warnings.append("title_defaulted")
+    title = " ".join(title.split())
+    if len(title) >= 40:
+        title = title[:39].rstrip()
+        warnings.append("title_truncated")
+    script["title"] = title
+
+    hook = script.get("hook")
+    if not isinstance(hook, str) or not hook.strip():
+        hook = f"{title}: see the difference."
+        warnings.append("hook_defaulted")
+    hook = " ".join(hook.split())
+    hook_words = hook.split()
+    if len(hook_words) > 12:
+        hook = " ".join(hook_words[:12])
+        warnings.append("hook_truncated")
+    script["hook"] = hook
+    script["hook_duration_seconds"] = 3
+
+    voiceover = script.get("voiceover")
+    if not isinstance(voiceover, str) or not voiceover.strip():
+        voiceover = " ".join(
+            str(scene.get("voiceover", "")).strip()
+            for scene in script["scenes"]
+            if isinstance(scene, dict) and isinstance(scene.get("voiceover"), str)
+        )
+    voiceover = " ".join(voiceover.split())
+    word_count = len(voiceover.split())
+    if word_count < 80:
+        voiceover = (
+            f"Start with {title}. Show the idea in a clear vertical shot, then demonstrate one practical "
+            "step viewers can try today. Keep the scene bright and simple, with readable captions near "
+            "the center. Explain why the result matters, point out one common mistake, and show the "
+            "improved outcome. Use close-up B-roll to make each action easy to follow. End by returning "
+            "to the opening image and repeating its key phrase, creating a smooth loop. Save this guide "
+            "and share your result in the comments."
+        )
+        warnings.append("voiceover_defaulted")
+    elif word_count > 110:
+        voiceover = " ".join(voiceover.split()[:110])
+        warnings.append("voiceover_truncated")
+    script["voiceover"] = voiceover
+
+    normalized_scenes = []
+    for scene in script["scenes"]:
+        if not isinstance(scene, dict):
+            scene = {}
+        visual = scene.get("visual")
+        if not isinstance(visual, str) or not visual.strip():
+            visual = f"Vertical 9:16 B-roll showing the key idea: {title}."
+            warnings.append("visual_defaulted")
+        visual = " ".join(visual.split())
+        if not re.search(r"\b9\s*:\s*16\b", visual):
+            visual = f"Vertical 9:16 B-roll: {visual}"
+
+        scene_voiceover = scene.get("voiceover")
+        if not isinstance(scene_voiceover, str) or not scene_voiceover.strip():
+            scene_voiceover = voiceover
+        scene_voiceover = " ".join(scene_voiceover.split())
+
+        caption = scene.get("on_screen_caption")
+        if not isinstance(caption, str) or not caption.strip():
+            caption = " ".join(scene_voiceover.split()[:8]) or hook
+            warnings.append("on_screen_caption_defaulted")
+        caption = " ".join(caption.split())
+        if len(caption.split()) > 8:
+            caption = " ".join(caption.split()[:8])
+            warnings.append("on_screen_caption_truncated")
+
+        normalized_scenes.append({
+            **scene,
+            "visual": visual,
+            "voiceover": scene_voiceover,
+            "on_screen_caption": caption,
+            "aspect_ratio": "9:16",
+        })
+    script["scenes"] = normalized_scenes
+
+    description = script.get("description")
+    if not isinstance(description, str) or not description.strip():
+        description = script.get("caption")
+    if not isinstance(description, str) or not description.strip():
+        description = f"A quick, practical short-form video about {title}."
+        warnings.append("description_defaulted")
+    script["description"] = " ".join(description.split())
+    script["caption"] = " ".join(str(script.get("caption") or script["description"]).split())
+
+    raw_hashtags = script.get("hashtags")
+    hashtags = []
+    if isinstance(raw_hashtags, list):
+        for tag in raw_hashtags:
+            if isinstance(tag, str) and tag.strip():
+                normalized = tag.strip()
+                if not normalized.startswith("#"):
+                    normalized = f"#{normalized}"
+                if normalized.lower() != "#shorts" and normalized.lower() not in {
+                    item.lower() for item in hashtags
+                }:
+                    hashtags.append(normalized[:40])
+    hashtags = hashtags[:5]
+    for default_tag in ("#CreatorTips", "#QuickLearn", "#VideoTips"):
+        if len(hashtags) >= 3:
+            break
+        if default_tag.lower() not in {item.lower() for item in hashtags}:
+            hashtags.append(default_tag)
+    script["hashtags"] = ["#Shorts", *hashtags]
+
+    pinned_comment = script.get("pinned_comment")
+    if not isinstance(pinned_comment, str) or not pinned_comment.strip():
+        pinned_comment = "Which tip will you try first? Tell me below."
+        warnings.append("pinned_comment_defaulted")
+    script["pinned_comment"] = " ".join(pinned_comment.split())
+    script["normalization_warnings"] = warnings
     return script
 
 
+def _grounded_video_items(sources: list[dict], topic: str) -> list[dict]:
+    videos = []
+    seen = set()
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        url = source.get("uri") or source.get("url")
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urlparse(url)
+            hostname = (parsed.hostname or "").lower()
+        except ValueError:
+            continue
+        video_id = ""
+        if hostname == "youtu.be":
+            video_id = parsed.path.strip("/").split("/")[0]
+        elif hostname == "youtube.com" or hostname.endswith(".youtube.com"):
+            path_parts = [part for part in parsed.path.split("/") if part]
+            video_id = (parse_qs(parsed.query).get("v") or [""])[0]
+            if not video_id and len(path_parts) > 1 and path_parts[0] == "shorts":
+                video_id = path_parts[1]
+        if not re.fullmatch(r"[A-Za-z0-9_-]{6,}", video_id) or video_id in seen:
+            continue
+        seen.add(video_id)
+        videos.append({
+            "video_id": video_id,
+            "title": str(source.get("title", "")).strip(),
+            "url": f"https://www.youtube.com/shorts/{video_id}",
+            "channel_title": "",
+            "views": 0,
+            "published_at": None,
+            "views_per_hour": 0.0,
+            "engagement_ratio": 0.0,
+            "velocity_score": 0.0,
+            "angle_summary": (
+                f"Use the reference only to study broad pacing and hook structure; make an original "
+                f"concept for {topic!r} without reusing its wording."
+            ),
+        })
+    return videos
+
+
+def video_discovery_context(topic: str) -> dict:
+    try:
+        return {
+            "source": "youtube_data_api_v3",
+            "videos": discovery.discover_youtube_shorts(topic),
+            "grounded_summary": "",
+        }
+    except discovery.DiscoveryError as exc:
+        log.info("YouTube Shorts discovery unavailable: %s", exc)
+    except Exception:
+        log.exception("Unexpected error during YouTube Shorts discovery")
+
+    if not env("GEMINI_API_KEY"):
+        return {"source": "unavailable", "videos": [], "grounded_summary": ""}
+
+    try:
+        fallback = call_llm(
+            f"Find recent YouTube Shorts about: {topic}\n"
+            "Use Google Search grounding. Identify only video links that appear to be Shorts. "
+            "Summarize high-level hook, pacing, and visual patterns; do not reproduce dialogue "
+            "or copy titles.",
+            web_search=True,
+        )
+    except AgentError as exc:
+        log.warning("Gemini-grounded Shorts fallback failed: %s", exc)
+        return {"source": "unavailable", "videos": [], "grounded_summary": ""}
+    except Exception:
+        log.exception("Unexpected error during Gemini-grounded Shorts fallback")
+        return {"source": "unavailable", "videos": [], "grounded_summary": ""}
+
+    sources = fallback.get("sources", [])
+    if not isinstance(sources, list):
+        sources = []
+    grounded_summary = fallback.get("text", "")
+    if not isinstance(grounded_summary, str):
+        grounded_summary = ""
+    return {
+        "source": "gemini_grounding",
+        "videos": _grounded_video_items(sources, topic),
+        "grounded_summary": grounded_summary,
+    }
+
+
 def trend_research(topic: str, platform: str) -> dict:
+    video_context = video_discovery_context(topic)
     searched = llm_provider() == "gemini"
     result = call_llm(
         f"Research current content trends about: {topic}\nTarget platform: {platform}\n"
         "List up to 6 trends, each with why it matters and one content angle. "
+        "When possible, include recent Shorts examples and discuss structure rather than copying wording. "
         "Do not invent statistics.",
         web_search=searched,
     )
-    # Only claim live data when the search actually returned sources.
     result["live_web"] = bool(result["sources"])
+    result["viral_videos"] = video_context["videos"]
+    result["video_discovery_source"] = video_context["source"]
+    result["grounded_video_summary"] = video_context["grounded_summary"]
     return result
 
 
-def content_script(topic: str, platform: str, *, hook_max_words: int | None = None) -> dict:
+def content_script(
+    topic: str,
+    platform: str,
+    *,
+    hook_max_words: int | None = None,
+    video_context: dict | None = None,
+) -> dict:
     hook_guidance = f"The hook must be non-empty and no more than {hook_max_words} words.\n" if hook_max_words else ""
+    video_context = video_context or video_discovery_context(topic)
+    references = json.dumps(video_context.get("videos", [])[:5], ensure_ascii=False)
+    grounded_summary = video_context.get("grounded_summary", "")
     result = call_llm(
-        f"Create a short-form video script about: {topic}\nTarget platform: {platform}\n"
+        f"Create a faceless vertical short-form video package about: {topic}\nTarget platform: {platform}\n"
+        "Use a curiosity-led hook that can be spoken in about 3 seconds. Keep all visual prompts "
+        "suitable for 9:16 framing and loop the final narration back to its opening. "
+        "Use reference videos only to learn high-level hook structure and pacing. Do not copy titles, "
+        "dialogue, scene text, exact shot sequences, or claims; invent a distinct concept and wording.\n"
+        f"Ranked reference metadata: {references}\n"
+        f"Grounded pattern notes: {grounded_summary}\n"
         f"{hook_guidance}"
         f"{SCRIPT_SHAPE}",
         as_json=True,
     )
     script = parse_script(result["text"])
     result["script"] = script
+    result["video_discovery"] = video_context
     return result
 
 

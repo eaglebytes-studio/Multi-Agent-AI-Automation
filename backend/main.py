@@ -5,23 +5,25 @@ import re
 import secrets
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 
 import agents
+import media_pipeline
 from db import IS_SQLITE, AgentRun, Base, ContentItem, PipelineRun, Session, engine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("app")
 
 AGENTS = ("trend-research", "content-script", "optimization", "n8n-publish")
-DEFAULT_ORIGINS = "https://frontend-livc.vercel.app,http://localhost:5173"
+DEFAULT_ORIGINS = "https://multi-agent-ai-automation.vercel.app,https://frontend-livc.vercel.app,http://localhost:5173"
 
 
 @asynccontextmanager
@@ -40,12 +42,12 @@ app.add_middleware(
 
 
 def require_token(authorization: str = Header(default="")):
-    token = os.getenv("API_ACCESS_TOKEN", "")
+    token = os.getenv("API_ACCESS_TOKEN", "").strip()
     if not token:
         if IS_SQLITE:  # local development
             return
         raise HTTPException(503, "Set API_ACCESS_TOKEN on the backend")
-    if not secrets.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
+    if not secrets.compare_digest(authorization.encode("utf-8"), f"Bearer {token}".encode("utf-8")):
         raise HTTPException(401, "Missing or wrong access token")
 
 
@@ -64,6 +66,14 @@ class PipelineInput(BaseModel):
     dry_run: bool = True
     idempotency_key: str = Field(min_length=1, max_length=255)
     webhook_url: str | None = Field(default=None, max_length=2000)
+    media_url: str | None = Field(default=None, max_length=2000)
+    publish_at: datetime | None = None
+    auto_render: bool = False
+
+    @field_validator("media_url", "webhook_url", mode="before")
+    @classmethod
+    def strip_optional_urls(cls, value):
+        return value.strip() or None if isinstance(value, str) else value
 
 
 HOOK_WORDS = re.compile(r"\b[\w]+(?:['’][\w]+)?\b")
@@ -85,7 +95,7 @@ PLATFORM_FLAGS = {
     "YouTube Shorts": "ENABLE_YT",
     "Facebook": "ENABLE_FB",
 }
-PIPELINE_STATUSES = {"pending", "hook_failed", "rendered", "posted", "failed"}
+PIPELINE_STATUSES = {"pending", "rendering", "hook_failed", "rendered", "dispatched", "posted", "failed"}
 
 
 def _topic_hash(topic: str) -> str:
@@ -122,6 +132,8 @@ def _pipeline_response(
     retries_used: int,
     deduplicated: bool,
     webhook_dispatched: bool,
+    dispatch_status: str = "skipped",
+    dispatch_reason: str | None = None,
 ) -> dict:
     return {
         "run_id": run.id,
@@ -134,7 +146,132 @@ def _pipeline_response(
         "dry_run": dry_run,
         "deduplicated": deduplicated,
         "webhook_dispatched": webhook_dispatched,
+        "dispatch_status": dispatch_status,
+        "dispatch_reason": dispatch_reason,
     }
+
+
+def _activepieces_payload(
+    *,
+    content_item_id: int,
+    idempotency_key: str,
+    topic_hash: str,
+    platform: str,
+    script: dict,
+    media_url: str,
+    publish_at: datetime | None,
+    dry_run: bool,
+    hook_score: int,
+) -> dict:
+    title = script["title"][:300]
+    return {
+        "content_item_id": content_item_id,
+        "idempotency_key": idempotency_key,
+        "topic_hash": topic_hash,
+        "title": title,
+        "description": script["description"],
+        "hashtags": script["hashtags"],
+        "media_url": media_url,
+        "platform": platform,
+        "publish_at": _iso_utc(publish_at),
+        "pinned_comment": script["pinned_comment"],
+        "status": "pending" if hook_score >= 70 else "hook_failed",
+        "hook_score": hook_score,
+        "dry_run": dry_run,
+        "video_url": media_url,
+        "external_post_id": None,
+        "script": script,
+    }
+
+
+def _render_pipeline_background(
+    *,
+    run_id: int,
+    content_item_id: int,
+    idempotency_key: str,
+    topic_hash: str,
+    platform: str,
+    script: dict,
+    publish_at: datetime | None,
+    dry_run: bool,
+    hook_score: int,
+    webhook_url: str,
+) -> None:
+    try:
+        rendered = media_pipeline.render_script(script)
+    except media_pipeline.MediaPipelineError as exc:
+        log.error("Pipeline run %s media rendering failed: %s", run_id, exc)
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            if run:
+                run.status = "failed"
+                db.commit()
+        return
+    except Exception:
+        log.exception("Pipeline run %s media renderer crashed", run_id)
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            if run:
+                run.status = "failed"
+                db.commit()
+        return
+    media_url = rendered.get("media_url")
+    if not isinstance(media_url, str) or not media_url.startswith("https://"):
+        log.warning("Pipeline run %s renderer did not return a public HTTPS media URL", run_id)
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            if run:
+                run.status = "pending"
+                db.commit()
+        return
+
+    payload = _activepieces_payload(
+        content_item_id=content_item_id,
+        idempotency_key=idempotency_key,
+        topic_hash=topic_hash,
+        platform=platform,
+        script=script,
+        media_url=media_url,
+        publish_at=publish_at,
+        dry_run=dry_run,
+        hook_score=hook_score,
+    )
+    try:
+        result = agents.send_to_activepieces(payload, webhook_url) if webhook_url else {}
+        if not isinstance(result, dict):
+            result = {}
+        video_url = result.get("video_url")
+        external_post_id = result.get("external_post_id")
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            if not run:
+                return
+            run.video_url = video_url if isinstance(video_url, str) else media_url
+            run.external_post_id = external_post_id if isinstance(external_post_id, str) else None
+            reported_status = result.get("status")
+            if reported_status in {"posted", "failed", "hook_failed"}:
+                run.status = reported_status
+            elif webhook_url:
+                run.status = "dispatched"
+            else:
+                run.status = "rendered"
+            db.commit()
+    except agents.AgentError as exc:
+        log.error("Pipeline run %s webhook failed: %s", run_id, exc)
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            if run:
+                run.video_url = media_url
+                run.status = "failed"
+                db.commit()
+
+
+def _iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def run_dict(r: AgentRun) -> dict:
@@ -165,7 +302,7 @@ def health():
 
 
 @app.post("/pipeline/run", dependencies=[Depends(require_token)])
-def run_pipeline(data: PipelineInput):
+def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
     topic = " ".join(data.topic.split())
     if not topic:
         raise HTTPException(422, "topic is required")
@@ -180,6 +317,8 @@ def run_pipeline(data: PipelineInput):
             return _pipeline_response(
                 existing, dry_run=data.dry_run, retries_used=0,
                 deduplicated=True, webhook_dispatched=False,
+                dispatch_status="deduplicated",
+                dispatch_reason="An existing run matched the idempotency key or normalized topic.",
             )
 
         run = PipelineRun(
@@ -198,6 +337,8 @@ def run_pipeline(data: PipelineInput):
                 return _pipeline_response(
                     existing, dry_run=data.dry_run, retries_used=0,
                     deduplicated=True, webhook_dispatched=False,
+                    dispatch_status="deduplicated",
+                    dispatch_reason="An existing run matched the idempotency key or normalized topic.",
                 )
             raise
         db.refresh(run)
@@ -211,8 +352,11 @@ def run_pipeline(data: PipelineInput):
             return _pipeline_response(
                 run, dry_run=data.dry_run, retries_used=0,
                 deduplicated=False, webhook_dispatched=False,
+                dispatch_status="skipped",
+                dispatch_reason=f"{PLATFORM_FLAGS[data.platform]} is disabled.",
             )
 
+    video_context = agents.video_discovery_context(topic)
     retries_used = 0
     script = None
     hook_score = 0
@@ -220,7 +364,12 @@ def run_pipeline(data: PipelineInput):
     for attempt in range(3):
         retries_used = attempt
         try:
-            result = agents.content_script(topic, data.platform, hook_max_words=12)
+            result = agents.content_script(
+                topic,
+                data.platform,
+                hook_max_words=12,
+                video_context=video_context,
+            )
             script = result["script"]
             hook = script.get("hook")
             hook = hook if isinstance(hook, str) else ""
@@ -245,6 +394,8 @@ def run_pipeline(data: PipelineInput):
             body = _pipeline_response(
                 run, dry_run=data.dry_run, retries_used=retries_used,
                 deduplicated=False, webhook_dispatched=False,
+                dispatch_status="skipped",
+                dispatch_reason="Script generation failed; no Activepieces dispatch was attempted.",
             )
         return JSONResponse({"detail": str(generation_error), **body}, status_code=generation_error.status)
 
@@ -261,20 +412,55 @@ def run_pipeline(data: PipelineInput):
 
     webhook_url = (data.webhook_url or "").strip() or agents.env("ACTIVEPIECES_WEBHOOK_URL")
     webhook_dispatched = False
-    if webhook_url:
-        payload = {
-            "content_item_id": content_item_id,
-            "idempotency_key": idempotency_key,
-            "topic_hash": topic_hash,
-            "title": title,
-            "platform": data.platform,
-            "status": "pending" if hook_score >= 70 else "hook_failed",
-            "hook_score": hook_score,
-            "dry_run": data.dry_run,
-            "video_url": None,
-            "external_post_id": None,
-            "script": script,
-        }
+    dispatch_status = "skipped"
+    dispatch_reason = None
+    if hook_score < 70:
+        dispatch_reason = f"Hook score {hook_score} is below the required threshold of 70."
+        log.warning("Pipeline run %s not dispatched: %s", run_id, dispatch_reason)
+    elif not data.media_url and data.auto_render and media_pipeline.is_configured():
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            run.status = "rendering"
+            db.commit()
+        background_tasks.add_task(
+            _render_pipeline_background,
+            run_id=run_id,
+            content_item_id=content_item_id,
+            idempotency_key=idempotency_key,
+            topic_hash=topic_hash,
+            platform=data.platform,
+            script=script,
+            publish_at=data.publish_at,
+            dry_run=data.dry_run,
+            hook_score=hook_score,
+            webhook_url=webhook_url,
+        )
+        dispatch_status = "rendering"
+        dispatch_reason = "Media rendering was queued; poll /pipeline/runs/{run_id} for the result."
+    elif not data.media_url:
+        if data.auto_render:
+            dry_result = media_pipeline.DryRunRenderer().render(script)
+            dispatch_status = dry_result["status"]
+            dispatch_reason = dry_result["reason"]
+        else:
+            dispatch_status = "ready_for_media"
+            dispatch_reason = "The script and SEO package are ready; media_url is required before dispatch."
+        log.info("Pipeline run %s ready for media; Activepieces dispatch skipped", run_id)
+    elif not webhook_url:
+        dispatch_reason = "ACTIVEPIECES_WEBHOOK_URL is not configured."
+        log.info("Pipeline run %s not dispatched: %s", run_id, dispatch_reason)
+    else:
+        payload = _activepieces_payload(
+            content_item_id=content_item_id,
+            idempotency_key=idempotency_key,
+            topic_hash=topic_hash,
+            platform=data.platform,
+            script=script,
+            media_url=data.media_url,
+            publish_at=data.publish_at,
+            dry_run=data.dry_run,
+            hook_score=hook_score,
+        )
         try:
             webhook_dispatched = True
             result = agents.send_to_activepieces(payload, webhook_url)
@@ -295,7 +481,11 @@ def run_pipeline(data: PipelineInput):
                     elif run.video_url:
                         run.status = "rendered"
                 db.commit()
+            dispatch_status = "sent"
+            dispatch_reason = None
         except agents.AgentError as exc:
+            dispatch_status = "failed"
+            dispatch_reason = str(exc)
             log.error("Pipeline run %s webhook failed: %s", run_id, exc)
             with Session() as db:
                 run = db.get(PipelineRun, run_id)
@@ -307,7 +497,43 @@ def run_pipeline(data: PipelineInput):
         return _pipeline_response(
             run, dry_run=data.dry_run, retries_used=retries_used,
             deduplicated=False, webhook_dispatched=webhook_dispatched,
+            dispatch_status=dispatch_status,
+            dispatch_reason=dispatch_reason,
         )
+
+
+@app.get("/pipeline/runs/{run_id}", dependencies=[Depends(require_token)])
+def get_pipeline_run(run_id: int):
+    with Session() as db:
+        run = db.get(PipelineRun, run_id)
+        if not run:
+            raise HTTPException(404, "Pipeline run not found")
+        return {
+            "run_id": run.id,
+            "idempotency_key": run.idempotency_key,
+            "topic_hash": run.topic_hash,
+            "platform": run.platform,
+            "status": run.status,
+            "hook_score": run.hook_score,
+            "media_url": run.video_url,
+            "dispatch_status": (
+                "failed" if run.status == "failed"
+                else "skipped" if run.status == "hook_failed"
+                else "sent" if run.status in {"dispatched", "posted"} or run.external_post_id
+                else "rendered" if run.status == "rendered" and run.video_url
+                else "ready_for_media" if run.status == "pending"
+                else run.status
+            ),
+            "dispatch_reason": (
+                "Rendering or webhook delivery failed; see backend logs."
+                if run.status == "failed"
+                else "Media rendering is in progress."
+                if run.status == "rendering"
+                else "No public media URL is available."
+                if run.status == "pending"
+                else None
+            ),
+        }
 
 
 @api.get("/agents")
