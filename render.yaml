@@ -37,6 +37,18 @@ services:
         sync: false
       - key: MEDIA_VISUAL_API_KEY
         sync: false
+      - key: VIDEO_GEN_URL
+        sync: false
+      - key: VIDEO_GEN_API_KEY
+        sync: false
+      - key: CLOUDINARY_URL
+        sync: false
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
       - key: MEDIA_UPLOAD_URL
         sync: false
       - key: MEDIA_UPLOAD_API_KEY

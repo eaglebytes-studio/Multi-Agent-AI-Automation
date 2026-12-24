@@ -3,10 +3,12 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,7 +19,9 @@ from sqlalchemy.exc import IntegrityError
 
 import agents
 import media_pipeline
-from db import IS_SQLITE, AgentRun, Base, ContentItem, PipelineRun, Session, engine
+import production_pipeline
+import storage_pipeline
+from db import IS_SQLITE, AgentRun, Base, ContentItem, PipelineRun, ProductionJob, Session, engine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("app")
@@ -74,6 +78,19 @@ class PipelineInput(BaseModel):
     @classmethod
     def strip_optional_urls(cls, value):
         return value.strip() or None if isinstance(value, str) else value
+
+
+class AutoProduceInput(BaseModel):
+    niche: str = Field(min_length=1, max_length=1000)
+    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook"]
+    dry_run: bool = True
+    idempotency_key: str | None = Field(default=None, max_length=255)
+    publish_at: datetime | None = None
+
+    @field_validator("niche", "idempotency_key", mode="before")
+    @classmethod
+    def strip_auto_produce_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
 
 
 HOOK_WORDS = re.compile(r"\b[\w]+(?:['’][\w]+)?\b")
@@ -149,6 +166,254 @@ def _pipeline_response(
         "dispatch_status": dispatch_status,
         "dispatch_reason": dispatch_reason,
     }
+
+
+def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> dict:
+    return {
+        "job_id": job.id,
+        "idempotency_key": job.idempotency_key,
+        "niche": job.niche,
+        "platform": job.platform,
+        "dry_run": job.dry_run,
+        "status": job.status,
+        "selected_topic": job.selected_topic,
+        "angle_summary": job.angle_summary,
+        "script": job.script_json,
+        "media_url": job.media_url,
+        "pipeline_run_id": job.pipeline_run_id,
+        "publish_at": _iso_utc(job.publish_at),
+        "result": job.result_json,
+        "error": job.error_message,
+        "created_at": _iso_utc(job.created_at),
+        "updated_at": _iso_utc(job.updated_at),
+        "deduplicated": deduplicated,
+    }
+
+
+def _update_production_job(job_id: int, **values) -> None:
+    with Session() as db:
+        job = db.get(ProductionJob, job_id)
+        if not job:
+            log.error("Production job %s disappeared before update", job_id)
+            return
+        for key, value in values.items():
+            setattr(job, key, value)
+        db.commit()
+
+
+def _ffmpeg_available() -> bool:
+    configured = os.getenv("FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg"
+    if os.path.isfile(configured):
+        return True
+    return shutil.which(configured) is not None
+
+
+def _handoff_produced_video(
+    *,
+    job_id: int,
+    idempotency_key: str,
+    platform: str,
+    publish_at: datetime | None,
+    production: dict,
+) -> dict:
+    if not _enabled_platform(platform):
+        return {"dispatch_status": "skipped", "dispatch_reason": f"{PLATFORM_FLAGS[platform]} is disabled."}
+    webhook_url = agents.env("ACTIVEPIECES_WEBHOOK_URL")
+    if not webhook_url:
+        return {"dispatch_status": "skipped", "dispatch_reason": "ACTIVEPIECES_WEBHOOK_URL is not configured."}
+
+    topic = production["selected_topic"]
+    topic_hash = _topic_hash(topic)
+    existing_result = None
+    existing_run_id = None
+    with Session() as db:
+        existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+        if existing:
+            existing_run_id = existing.id
+            existing_result = _pipeline_response(
+                existing,
+                dry_run=False,
+                retries_used=production["retries_used"],
+                deduplicated=True,
+                webhook_dispatched=False,
+                dispatch_status="deduplicated",
+                dispatch_reason="An existing run matched the idempotency key or normalized topic.",
+            )
+        else:
+            content = ContentItem(
+                title=production["script"]["title"][:300],
+                platform=platform,
+                script_json=production["script"],
+            )
+            run = PipelineRun(
+                idempotency_key=idempotency_key,
+                topic_hash=topic_hash,
+                platform=platform,
+                hook_score=production["hook_score"],
+                status="pending" if production["hook_score"] >= 70 else "hook_failed",
+            )
+            db.add(content)
+            db.add(run)
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+                if not existing:
+                    raise
+                existing_run_id = existing.id
+                existing_result = _pipeline_response(
+                    existing,
+                    dry_run=False,
+                    retries_used=production["retries_used"],
+                    deduplicated=True,
+                    webhook_dispatched=False,
+                    dispatch_status="deduplicated",
+                    dispatch_reason="An existing run matched the idempotency key or normalized topic.",
+                )
+            if existing_result is None:
+                db.refresh(content)
+                db.refresh(run)
+                content_item_id = content.id
+                run_id = run.id
+    if existing_result is not None:
+        _update_production_job(job_id, pipeline_run_id=existing_run_id)
+        return existing_result
+    _update_production_job(job_id, pipeline_run_id=run_id)
+
+    if production["hook_score"] < 70:
+        return _pipeline_response(
+            run,
+            dry_run=False,
+            retries_used=production["retries_used"],
+            deduplicated=False,
+            webhook_dispatched=False,
+            dispatch_status="skipped",
+            dispatch_reason=f"Hook score {production['hook_score']} is below the required threshold of 70.",
+        )
+
+    payload = _activepieces_payload(
+        content_item_id=content_item_id,
+        idempotency_key=idempotency_key,
+        topic_hash=topic_hash,
+        platform=platform,
+        script=production["script"],
+        media_url=production["media_url"],
+        publish_at=publish_at,
+        dry_run=False,
+        hook_score=production["hook_score"],
+    )
+    try:
+        response = agents.send_to_activepieces(payload, webhook_url)
+        response = response if isinstance(response, dict) else {}
+        external_post_id = response.get("external_post_id")
+        video_url = response.get("video_url")
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            run.video_url = video_url if isinstance(video_url, str) else production["media_url"]
+            run.external_post_id = external_post_id if isinstance(external_post_id, str) else None
+            reported_status = response.get("status")
+            if reported_status in PIPELINE_STATUSES:
+                run.status = reported_status
+            elif run.external_post_id:
+                run.status = "posted"
+            else:
+                run.status = "dispatched"
+            db.commit()
+        return _pipeline_response(
+            run,
+            dry_run=False,
+            retries_used=production["retries_used"],
+            deduplicated=False,
+            webhook_dispatched=True,
+            dispatch_status="sent",
+        )
+    except agents.AgentError as exc:
+        log.error("Auto-production job %s Activepieces handoff failed: %s", job_id, exc)
+        with Session() as db:
+            run = db.get(PipelineRun, run_id)
+            run.video_url = production["media_url"]
+            run.status = "failed"
+            db.commit()
+        return _pipeline_response(
+            run,
+            dry_run=False,
+            retries_used=production["retries_used"],
+            deduplicated=False,
+            webhook_dispatched=False,
+            dispatch_status="failed",
+            dispatch_reason=str(exc),
+        )
+
+
+def _run_production_job(job_id: int) -> None:
+    with Session() as db:
+        job = db.get(ProductionJob, job_id)
+        if not job:
+            log.error("Production job %s was not found", job_id)
+            return
+        niche = job.niche
+        platform = job.platform
+        dry_run = job.dry_run
+        idempotency_key = job.idempotency_key
+        publish_at = job.publish_at
+
+    try:
+        production = production_pipeline.run_production(
+            niche,
+            platform,
+            dry_run=dry_run,
+            on_stage=lambda status: _update_production_job(job_id, status=status),
+            hook_scorer=_score_hook,
+        )
+        result = {
+            "selected_topic": production["selected_topic"],
+            "angle_summary": production["angle_summary"],
+            "hook_score": production["hook_score"],
+            "retries_used": production["retries_used"],
+            "media": production["media"],
+            "media_url": production["media_url"],
+        }
+        handoff = (
+            {
+                "dispatch_status": "skipped",
+                "dispatch_reason": "Dry-run is enabled; no pipeline run or Activepieces request was created.",
+            }
+            if dry_run
+            else _handoff_produced_video(
+                job_id=job_id,
+                idempotency_key=idempotency_key,
+                platform=platform,
+                publish_at=publish_at,
+                production=production,
+            )
+        )
+        result["handoff"] = handoff
+        _update_production_job(
+            job_id,
+            status="completed",
+            selected_topic=production["selected_topic"],
+            angle_summary=production["angle_summary"],
+            script_json=production["script"],
+            media_url=production["media_url"],
+            result_json=result,
+            error_message=None,
+        )
+    except production_pipeline.HookValidationError as exc:
+        log.warning("Production job %s failed hook validation: %s", job_id, exc)
+        _update_production_job(
+            job_id,
+            status="hook_failed",
+            result_json={"hook_score": exc.hook_score, "retries_used": exc.retries_used},
+            error_message=str(exc),
+        )
+    except Exception as exc:
+        log.exception("Production job %s failed", job_id)
+        _update_production_job(
+            job_id,
+            status="failed",
+            error_message=f"Production failed ({type(exc).__name__}): {exc}",
+        )
 
 
 def _activepieces_payload(
@@ -274,6 +539,14 @@ def _iso_utc(value: datetime | None) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _naive_utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def run_dict(r: AgentRun) -> dict:
     return {
         "id": r.id, "agent_name": r.agent_name, "status": r.status,
@@ -299,6 +572,69 @@ def health():
         log.exception("Health check: database unreachable")
         return JSONResponse({"status": "error", "database": "disconnected"}, status_code=503)
     return {"status": "ok", "database": "connected"}
+
+
+@app.post("/pipeline/auto-produce", dependencies=[Depends(require_token)])
+def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
+    niche = " ".join(data.niche.split())
+    if not niche:
+        raise HTTPException(422, "niche is required")
+    idempotency_key = data.idempotency_key
+    if idempotency_key is not None and not idempotency_key:
+        raise HTTPException(422, "idempotency_key must not be empty")
+    idempotency_key = idempotency_key or f"auto-{uuid4().hex}"
+
+    if not data.dry_run:
+        if not _enabled_platform(data.platform):
+            raise HTTPException(503, f"{PLATFORM_FLAGS[data.platform]} is disabled.")
+        if not agents.env("ACTIVEPIECES_WEBHOOK_URL"):
+            raise HTTPException(503, "ACTIVEPIECES_WEBHOOK_URL is not configured.")
+        if not media_pipeline.is_configured():
+            raise HTTPException(503, "Configure TTS, a video or visual provider, and public storage.")
+        if not _ffmpeg_available():
+            raise HTTPException(503, "FFmpeg is not available on the backend.")
+
+    with Session() as db:
+        existing = db.scalar(
+            select(ProductionJob).where(ProductionJob.idempotency_key == idempotency_key)
+        )
+        if existing:
+            return {"job": _production_job_dict(existing, deduplicated=True)}
+        job = ProductionJob(
+            idempotency_key=idempotency_key,
+            niche=niche,
+            platform=data.platform,
+            dry_run=data.dry_run,
+            status="queued",
+            publish_at=_naive_utc(data.publish_at),
+        )
+        db.add(job)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            existing = db.scalar(
+                select(ProductionJob).where(ProductionJob.idempotency_key == idempotency_key)
+            )
+            if existing:
+                return {"job": _production_job_dict(existing, deduplicated=True)}
+            raise
+        db.refresh(job)
+        job_id = job.id
+
+    background_tasks.add_task(_run_production_job, job_id)
+    with Session() as db:
+        job = db.get(ProductionJob, job_id)
+        return {"job": _production_job_dict(job)}
+
+
+@app.get("/pipeline/auto-produce/{job_id}", dependencies=[Depends(require_token)])
+def get_auto_production_job(job_id: int):
+    with Session() as db:
+        job = db.get(ProductionJob, job_id)
+        if not job:
+            raise HTTPException(404, "Auto-production job not found")
+        return {"job": _production_job_dict(job)}
 
 
 @app.post("/pipeline/run", dependencies=[Depends(require_token)])
@@ -550,6 +886,31 @@ def list_agents():
             for platform, flag in PLATFORM_FLAGS.items()
         },
         "webhook_configured": bool(agents.env("ACTIVEPIECES_WEBHOOK_URL")),
+    }
+
+
+@api.get("/production-status")
+def production_status():
+    return {
+        "research_configured": bool(agents.llm_provider()),
+        "storage_configured": storage_pipeline.is_configured(),
+        "cloudinary_configured": storage_pipeline.is_cloudinary_configured(),
+        "legacy_upload_configured": storage_pipeline.is_legacy_upload_configured(),
+        "tts_configured": media_pipeline.tts_is_configured(),
+        "visuals_configured": media_pipeline.visuals_are_configured(),
+        "video_gen_configured": media_pipeline.video_gen_is_configured(),
+        "ffmpeg_configured": _ffmpeg_available(),
+        "webhook_configured": bool(agents.env("ACTIVEPIECES_WEBHOOK_URL")),
+        "platform_flags": {
+            flag: _enabled_platform(platform)
+            for platform, flag in PLATFORM_FLAGS.items()
+        },
+        "production_configured": (
+            bool(agents.llm_provider())
+            and media_pipeline.is_configured()
+            and _ffmpeg_available()
+            and bool(agents.env("ACTIVEPIECES_WEBHOOK_URL"))
+        ),
     }
 
 

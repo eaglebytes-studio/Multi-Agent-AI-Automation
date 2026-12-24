@@ -61,7 +61,10 @@ All `/api/*` routes and `/pipeline/*` routes accept `Authorization: Bearer <API_
 | `GET` | `/health` | Health and database connectivity check |
 | `POST` | `/pipeline/run` | Generate and score a script hook, deduplicate the run, and optionally dispatch to Activepieces |
 | `GET` | `/pipeline/runs/{run_id}` | Read the status and media URL of an asynchronous render |
+| `POST` | `/pipeline/auto-produce` | Persist and run the research-to-video production job (dry-run by default) |
+| `GET` | `/pipeline/auto-produce/{job_id}` | Poll an auto-production job |
 | `GET` | `/api/agents` | List agents/provider configuration and read-only `ENABLE_*` platform flag booleans |
+| `GET` | `/api/production-status` | Readiness booleans for research, media, storage, FFmpeg, webhook, and platform adapters |
 | `POST` | `/api/agents/{agent_name}/run` | Run an agent: `trend-research`, `content-script`, `optimization`, or `n8n-publish` |
 | `GET` | `/api/runs` | List agent runs; supports `limit` and `offset` |
 | `GET` | `/api/content` | List saved content items; supports `limit` |
@@ -152,7 +155,9 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `ENABLE_FB` | No | Enable `Facebook` pipeline runs; Render Blueprint sets this to `true`, while the local `.env.example` defaults to `false`. |
 | `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` | No | TTS adapter endpoint and bearer key. |
 | `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |
-| `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` | No | Media upload endpoint and bearer key. Must return a public HTTPS URL. |
+| `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` | No | Optional generic scene-video API; when configured, returns raw MP4 bytes or JSON containing an HTTPS `video_url`. |
+| `CLOUDINARY_URL` or `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | No | Preferred public MP4 storage adapter. |
+| `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` | No | Legacy media upload endpoint and bearer key; must return a public HTTPS URL. |
 | `FFMPEG_BIN` | No | FFmpeg executable path; defaults to `ffmpeg`. |
 | `CORS_ORIGINS` | For deployed frontend | Comma-separated allowed frontend origins, including the Vercel deployment URL and optionally `http://localhost:5173`. |
 
@@ -174,15 +179,33 @@ Example pipeline request:
 
 Viral discovery is advisory: ranked reference metadata and, when available, Gemini-grounded pattern notes are passed to script generation. The prompt requires an original concept and wording rather than copying titles, dialogue, scene text, or claims.
 
+### End-to-end auto-production
+
+`POST /pipeline/auto-produce` accepts `niche`, `platform`, optional `idempotency_key` and `publish_at`, and `dry_run` (default `true`). It persists a job before scheduling research, script/storyboard generation, media assembly, storage upload, and—only for live mode—the existing Activepieces pipeline handoff. Poll the returned job ID at `GET /pipeline/auto-produce/{job_id}`. `GET /api/production-status` reports configuration readiness without returning credentials.
+
+Dry-run is deliberately side-effect-free: it uses mock research and script providers, simulates render/upload with a non-publishable `https://dry-run.invalid/...mp4` URL, and does not create a `pipeline_runs` record or call Activepieces. Live mode must be explicitly requested with `dry_run: false`; before queuing it requires the selected platform flag, the Activepieces webhook, configured TTS plus visuals or video generation, a public-storage adapter, and FFmpeg. Live mode may publish through Activepieces. Persisted job data survives process restarts, but execution uses in-process FastAPI `BackgroundTasks` and can be interrupted by a restart; use a durable worker queue for restart-safe execution.
+
+Example safe request:
+
+```json
+{
+  "niche": "beginner home gardening",
+  "platform": "Instagram Reels",
+  "idempotency_key": "gardening-auto-demo-001",
+  "dry_run": true
+}
+```
+
 ### Optional media renderer
 
-Rendering is disabled unless `auto_render` is true on a pipeline request and all adapter URLs and API keys below are configured. The HTTP adapters are intentionally swappable:
+For the backwards-compatible `/pipeline/run` endpoint, rendering remains opt-in via `auto_render`; its existing explicit `media_url` request flow is unchanged. The new `/pipeline/auto-produce` endpoint uses the same HTTP media adapters and storage providers:
 
 - TTS endpoint: `POST` JSON `{"text":"...","format":"wav"}`; return raw audio bytes or JSON with an HTTPS `audio_url`.
 - Visual endpoint: `POST` JSON `{"prompt":"...","aspect_ratio":"9:16","format":"png"}` per scene; return raw image bytes or JSON with an HTTPS `image_url`.
-- Upload endpoint: `POST` multipart file with `title` and `content_type`; return JSON containing a public HTTPS `media_url` or `url`.
+- Optional generic video endpoint (`VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY`): `POST` per-scene JSON with the visual prompt, 9:16 aspect ratio, MP4 format, and duration; return raw video bytes or JSON with an HTTPS `video_url`.
+- Cloudinary uploads use `CLOUDINARY_URL` or the explicit cloud-name/key/secret triplet and must return a direct public HTTPS `.mp4`. The legacy `MEDIA_UPLOAD_URL` endpoint accepts a multipart file and must return a public HTTPS `media_url` or `url`.
 
-The renderer builds a 1080x1920 FFmpeg composition with centered high-contrast captions in a lower safe-zone. `FFMPEG_BIN` selects the executable. Rendering runs as an in-process FastAPI background task, not a durable job queue; use a persistent worker/queue for deployments that must survive service restarts during a render. If media providers are not all configured, no rendering or upload calls are made and the response remains `ready_for_media`.
+The renderer builds a 1080x1920 H.264 FFmpeg composition with centered high-contrast captions in a lower safe-zone and a 30–45 second target duration. `FFMPEG_BIN` selects the executable. `render.yaml` declares optional credential values as `sync: false`; configure them in Render's environment instead of committing secrets.
 
 Generated scripts include a roughly three-second hook (at most 12 words), an 80–110-word loopable voiceover, 9:16 B-roll prompts, on-screen captions, an SEO title under 40 characters, a description, `#Shorts` plus 3–5 additional hashtags, and a pinned comment. Normalization warnings are returned in `script.normalization_warnings` when safe defaults or truncation were needed.
 
@@ -280,7 +303,7 @@ In the Render service environment, set:
 - `DATABASE_URL` to the Neon connection string.
 - `GEMINI_API_KEY` and/or `GROQ_API_KEY`.
 - `YOUTUBE_API_KEY` for YouTube Data API discovery (optional; Gemini grounding remains the fallback).
-- All six `MEDIA_*_URL` and `MEDIA_*_API_KEY` values plus an installed FFmpeg executable only if enabling `auto_render`.
+- `MEDIA_TTS_*`, either `MEDIA_VISUAL_*` or `VIDEO_GEN_*`, and Cloudinary credentials (or the legacy `MEDIA_UPLOAD_*` pair), plus an installed FFmpeg executable, only if enabling live auto-production/rendering.
 - `N8N_WEBHOOK_URL` if publishing through n8n.
 - `API_ACCESS_TOKEN` to a strong random token.
 - `CORS_ORIGINS` to the exact Vercel frontend origin(s), comma-separated.

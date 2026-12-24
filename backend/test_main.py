@@ -6,7 +6,8 @@ os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL") or f"sqlite:///{temp
 for key in (
     "GEMINI_API_KEY", "GROQ_API_KEY", "N8N_WEBHOOK_URL", "ACTIVEPIECES_WEBHOOK_URL", "YOUTUBE_API_KEY",
     "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
-    "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY",
+    "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
+    "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
 ):
     os.environ[key] = ""
 os.environ["API_ACCESS_TOKEN"] = "t"
@@ -27,6 +28,14 @@ import db
 import discovery
 import main
 import media_pipeline
+import production_pipeline
+import storage_pipeline
+
+try:
+    production_pipeline._validate_public_mp4_url("https://cdn.example.test/not-a-video.mov")
+    raise AssertionError("auto-production accepted a non-MP4 media URL")
+except production_pipeline.ProductionError:
+    pass
 
 VOICEOVER = (
     "Start with the surprising result, then show how a small change makes it possible. "
@@ -135,6 +144,7 @@ with TestClient(main.app) as client:
         "id", "idempotency_key", "topic_hash", "platform", "hook_score", "video_url",
         "status", "external_post_id", "views_24h", "created_at",
     ]
+    assert "production_jobs" in inspect(db.engine).get_table_names()
     unique_columns = {
         name
         for constraint in inspect(db.engine).get_unique_constraints("pipeline_runs")
@@ -175,6 +185,8 @@ with TestClient(main.app) as client:
         "ENABLE_FB": False,
     }
     assert agent_config["webhook_configured"] is False
+    assert client.get("/api/production-status", headers=AUTH).json()["storage_configured"] is False
+    assert client.get("/api/production-status").status_code == 401
 
     os.environ["N8N_WEBHOOK_URL"] = "https://n8n.invalid/secret-path"
     assert client.get("/api/agents", headers=AUTH).json()["webhook_configured"] is False
@@ -356,5 +368,98 @@ with TestClient(main.app) as client:
     agents.httpx.post = real_post
     os.environ["ACTIVEPIECES_WEBHOOK_URL"] = ""
     os.environ["ENABLE_IG"] = "false"
+
+    class MockCloudinaryUploader:
+        def upload(self, file_path, title, *, dry_run=False):
+            assert dry_run is True
+            production_mocks["uploads"] += 1
+            production_mocks["upload_title"] = title
+            return "https://cdn.example.test/mock-production.mp4"
+
+    production_mocks = {"renders": 0, "uploads": 0}
+    mock_uploader = MockCloudinaryUploader()
+    real_get_uploader = storage_pipeline.get_uploader
+    real_dry_run_render = production_pipeline.DryRunMediaProducer.render_and_upload
+    real_send_to_activepieces = agents.send_to_activepieces
+
+    def mock_render(self, script, uploader):
+        production_mocks["renders"] += 1
+        return {
+            "status": "mock_rendered",
+            "media_url": uploader.upload(Path("mock-production.mp4"), script["title"], dry_run=True),
+            "duration_seconds": 32,
+        }
+
+    storage_pipeline.get_uploader = lambda *, dry_run=False: mock_uploader
+    production_pipeline.DryRunMediaProducer.render_and_upload = mock_render
+    agents.send_to_activepieces = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("Strict dry-run must not call Activepieces")
+    )
+    with db.Session() as session:
+        pipeline_count_before_dry_run = session.query(db.PipelineRun).count()
+    production_response = client.post("/pipeline/auto-produce", json={
+        "niche": "beginner home gardening",
+        "platform": "Instagram Reels",
+        "idempotency_key": "safe-auto-production-1",
+        "publish_at": "2026-12-25T10:00:00+05:30",
+    }, headers=AUTH)
+    assert production_response.status_code == 200
+    production_job_id = production_response.json()["job"]["job_id"]
+    assert production_response.json()["job"]["dry_run"] is True
+    assert client.get("/pipeline/auto-produce/999999", headers=AUTH).status_code == 404
+    assert client.get("/pipeline/auto-produce/999999").status_code == 401
+    completed_job = client.get(
+        f"/pipeline/auto-produce/{production_job_id}", headers=AUTH
+    ).json()["job"]
+    assert completed_job["status"] == "completed", completed_job
+    assert completed_job["media_url"] == "https://cdn.example.test/mock-production.mp4"
+    assert completed_job["result"]["handoff"]["dispatch_status"] == "skipped"
+    assert "Dry-run is enabled" in completed_job["result"]["handoff"]["dispatch_reason"]
+    assert completed_job["script"]["description"] and completed_job["script"]["hashtags"]
+    assert completed_job["result"]["hook_score"] >= 70
+    assert completed_job["result"]["retries_used"] == 0
+    assert completed_job["publish_at"] == "2026-12-25T04:30:00Z"
+    duplicate_job = client.post("/pipeline/auto-produce", json={
+        "niche": "a different niche is ignored by idempotency",
+        "platform": "Instagram Reels",
+        "idempotency_key": "safe-auto-production-1",
+    }, headers=AUTH).json()["job"]
+    assert duplicate_job["job_id"] == production_job_id and duplicate_job["deduplicated"] is True
+    assert production_mocks["renders"] == 1 and production_mocks["uploads"] == 1
+    assert production_mocks["upload_title"] == completed_job["script"]["title"]
+    with db.Session() as session:
+        assert session.query(db.PipelineRun).count() == pipeline_count_before_dry_run
+
+    class BadHookScriptProvider:
+        def __init__(self):
+            self.calls = 0
+
+        def create_script(self, topic, platform, research):
+            self.calls += 1
+            return agents.parse_script(json.dumps({**SCRIPT, "hook": "TBD"}))
+
+    class UnexpectedRenderer:
+        def render_and_upload(self, script, uploader):
+            raise AssertionError("Media production must stop after failed hook validation")
+
+    bad_hook_provider = BadHookScriptProvider()
+    try:
+        production_pipeline.run_production(
+            "test niche",
+            "Instagram Reels",
+            dry_run=True,
+            hook_scorer=main._score_hook,
+            research_provider=production_pipeline.MockResearchProvider(),
+            script_provider=bad_hook_provider,
+            media_producer=UnexpectedRenderer(),
+            uploader=mock_uploader,
+        )
+        raise AssertionError("Production accepted a hook below the required score")
+    except production_pipeline.HookValidationError as exc:
+        assert exc.hook_score < 70 and exc.retries_used == 2
+    assert bad_hook_provider.calls == 3
+    storage_pipeline.get_uploader = real_get_uploader
+    production_pipeline.DryRunMediaProducer.render_and_upload = real_dry_run_render
+    agents.send_to_activepieces = real_send_to_activepieces
 
 print("OK", db.engine.dialect.name, db.engine.dialect.driver)

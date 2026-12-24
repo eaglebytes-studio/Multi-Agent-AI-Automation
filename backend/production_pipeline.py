@@ -1,0 +1,210 @@
+"""Provider-driven research, script, media, and upload orchestration."""
+import json
+import tempfile
+from pathlib import Path
+from typing import Callable, Protocol
+from urllib.parse import urlparse
+
+import agents
+import media_pipeline
+import storage_pipeline
+
+
+class ProductionError(Exception):
+    """Raised when an upstream production provider returns unusable data."""
+
+
+class HookValidationError(ProductionError):
+    def __init__(self, hook_score: int, retries_used: int):
+        super().__init__("The generated hook did not meet the minimum quality score")
+        self.hook_score = hook_score
+        self.retries_used = retries_used
+
+
+class ResearchProvider(Protocol):
+    def research(self, niche: str, platform: str) -> dict: ...
+
+
+class ScriptProvider(Protocol):
+    def create_script(self, topic: str, platform: str, research: dict) -> dict: ...
+
+
+class MediaProducer(Protocol):
+    def render_and_upload(self, script: dict, uploader) -> dict: ...
+
+
+class LiveResearchProvider:
+    def research(self, niche: str, platform: str) -> dict:
+        result = agents.call_llm(
+            "Research current short-form video trends for this niche and return one distinct, "
+            "timely topic and angle suitable for an original 30-45 second vertical video.\n"
+            f"Niche: {niche}\nTarget platform: {platform}\n"
+            'Return JSON with "selected_topic" and "angle_summary". Do not invent statistics or '
+            "copy titles, dialogue, or scene sequences.",
+            as_json=True,
+            web_search=agents.llm_provider() == "gemini",
+        )
+        try:
+            data = json.loads(result["text"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProductionError("Trend research returned invalid JSON") from exc
+        if not isinstance(data, dict):
+            raise ProductionError("Trend research must return a JSON object")
+        topic = data.get("selected_topic")
+        angle = data.get("angle_summary")
+        if not isinstance(topic, str) or not topic.strip() or not isinstance(angle, str) or not angle.strip():
+            raise ProductionError("Trend research must include selected_topic and angle_summary")
+        return {
+            "selected_topic": topic.strip(),
+            "angle_summary": angle.strip(),
+            "video_context": agents.video_discovery_context(topic.strip()),
+        }
+
+
+class MockResearchProvider:
+    def research(self, niche: str, platform: str) -> dict:
+        return {
+            "selected_topic": f"{niche.strip()} in three useful steps",
+            "angle_summary": (
+                "A practical, original explainer that turns the niche into three clear actions "
+                "without claiming live trend data."
+            ),
+            "video_context": {
+                "source": "dry_run_mock",
+                "videos": [],
+                "grounded_summary": "Mock context only; no external research request was made.",
+            },
+        }
+
+
+class LiveScriptProvider:
+    def create_script(self, topic: str, platform: str, research: dict) -> dict:
+        video_context = dict(research.get("video_context") or {})
+        existing_summary = video_context.get("grounded_summary", "")
+        video_context["grounded_summary"] = (
+            f"{existing_summary}\nResearch angle: {research['angle_summary']}"
+        )
+        return agents.content_script(
+            topic,
+            platform,
+            hook_max_words=12,
+            video_context=video_context,
+        )["script"]
+
+
+class MockScriptProvider:
+    def create_script(self, topic: str, platform: str, research: dict) -> dict:
+        script = {
+            "title": f"{topic[:30]} Guide",
+            "hook": "Try this simple three-step approach.",
+            "voiceover": (
+                f"Start with {topic}. First, choose one small result you want to achieve and remove "
+                "anything that distracts from it. Next, break the process into three visible steps. "
+                "Show each step in a clean close-up, and add a short caption that explains the action. "
+                "Then test the result once before repeating the process. A common mistake is trying "
+                "to change everything at the same time. Keep the useful parts, adjust one detail, and "
+                "compare what happened. This makes progress easier to understand and repeat. Save this "
+                "guide, try the first step today, and share which change worked best. Start with one "
+                "small result, then build from there."
+            ),
+            "scenes": [
+                {
+                    "visual": f"Vertical 9:16 close-up establishing shot about {topic}",
+                    "on_screen_caption": "Start with one clear goal",
+                },
+                {
+                    "visual": f"Vertical 9:16 practical demonstration of the key steps for {topic}",
+                    "on_screen_caption": "Break it into three steps",
+                },
+                {
+                    "visual": f"Vertical 9:16 result comparison and recap about {topic}",
+                    "on_screen_caption": "Test, adjust, and repeat",
+                },
+            ],
+            "description": f"A practical short-form guide to {topic}.",
+            "caption": f"Try these simple steps for {topic}.",
+            "hashtags": ["#Shorts", "#CreatorTips", "#QuickLearn", "#VideoTips"],
+            "pinned_comment": "Which step will you try first?",
+        }
+        return agents.parse_script(json.dumps(script))
+
+
+class DryRunMediaProducer:
+    def render_and_upload(self, script: dict, uploader) -> dict:
+        with tempfile.TemporaryDirectory(prefix="production-dry-run-") as workdir:
+            video_path = Path(workdir) / "dry-run.mp4"
+            video_path.write_bytes(b"dry-run placeholder; no video was rendered")
+            return {
+                "status": "simulated",
+                "media_url": uploader.upload(video_path, script["title"], dry_run=True),
+                "duration_seconds": 30,
+            }
+
+
+class ConfiguredMediaProducer:
+    def render_and_upload(self, script: dict, uploader) -> dict:
+        renderer = media_pipeline.ConfiguredMediaRenderer()
+        return renderer.render_with_uploader(script, uploader)
+
+
+def _validate_public_mp4_url(value: object) -> str:
+    if not isinstance(value, str):
+        raise ProductionError("Storage provider did not return a media URL")
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or not parsed.netloc or not parsed.path.lower().endswith(".mp4"):
+        raise ProductionError("Production requires a direct public HTTPS .mp4 URL")
+    return value
+
+
+def run_production(
+    niche: str,
+    platform: str,
+    *,
+    dry_run: bool,
+    on_stage: Callable[[str], None] | None = None,
+    hook_scorer: Callable[[str], int] | None = None,
+    research_provider: ResearchProvider | None = None,
+    script_provider: ScriptProvider | None = None,
+    media_producer: MediaProducer | None = None,
+    uploader=None,
+) -> dict:
+    def stage(name: str) -> None:
+        if on_stage is not None:
+            on_stage(name)
+
+    if research_provider is None:
+        research_provider = MockResearchProvider() if dry_run else LiveResearchProvider()
+    if script_provider is None:
+        script_provider = MockScriptProvider() if dry_run else LiveScriptProvider()
+    if media_producer is None:
+        media_producer = DryRunMediaProducer() if dry_run else ConfiguredMediaProducer()
+    if uploader is None:
+        uploader = storage_pipeline.get_uploader(dry_run=dry_run)
+
+    stage("researching")
+    research = research_provider.research(niche, platform)
+    selected_topic = research["selected_topic"]
+    stage("scripting")
+    retries_used = 0
+    hook_score = 100
+    for attempt in range(3):
+        script = script_provider.create_script(selected_topic, platform, research)
+        hook = script.get("hook")
+        hook_score = hook_scorer(hook if isinstance(hook, str) else "") if hook_scorer else 100
+        retries_used = attempt
+        if hook_score >= 70:
+            break
+    else:
+        raise HookValidationError(hook_score, retries_used)
+    stage("rendering" if not dry_run else "simulating_media")
+    media = media_producer.render_and_upload(script, uploader)
+    media_url = _validate_public_mp4_url(media.get("media_url"))
+    return {
+        "selected_topic": selected_topic,
+        "angle_summary": research["angle_summary"],
+        "script": script,
+        "hook_score": hook_score,
+        "retries_used": retries_used,
+        "media": media,
+        "media_url": media_url,
+    }

@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
-from sqlalchemy import JSON, DateTime, Integer, String, Text, create_engine, text
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, create_engine, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 load_dotenv()
@@ -76,3 +76,24 @@ class PipelineRun(Base):
     external_post_id: Mapped[str | None] = mapped_column(Text)
     views_24h: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     created_at: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("CURRENT_TIMESTAMP"))
+
+
+class ProductionJob(Base):
+    __tablename__ = "production_jobs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    niche: Mapped[str] = mapped_column(Text, nullable=False)
+    platform: Mapped[str] = mapped_column(String(40), nullable=False)
+    dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", server_default=text("'queued'"))
+    selected_topic: Mapped[str | None] = mapped_column(Text)
+    angle_summary: Mapped[str | None] = mapped_column(Text)
+    script_json: Mapped[dict | None] = mapped_column(JSON)
+    media_url: Mapped[str | None] = mapped_column(Text)
+    pipeline_run_id: Mapped[int | None] = mapped_column(Integer)
+    publish_at: Mapped[datetime | None] = mapped_column(DateTime)
+    result_json: Mapped[dict | None] = mapped_column(JSON)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)

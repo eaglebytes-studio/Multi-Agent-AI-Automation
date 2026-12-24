@@ -8,15 +8,26 @@ from typing import Protocol
 
 import httpx
 
+import storage_pipeline
+
 MEDIA_TIMEOUT = httpx.Timeout(120, connect=15)
-REQUIRED_ENV = (
+TTS_REQUIRED_ENV = (
     "MEDIA_TTS_URL",
     "MEDIA_TTS_API_KEY",
+)
+VISUAL_REQUIRED_ENV = (
     "MEDIA_VISUAL_URL",
     "MEDIA_VISUAL_API_KEY",
+)
+VIDEO_GEN_REQUIRED_ENV = (
+    "VIDEO_GEN_URL",
+    "VIDEO_GEN_API_KEY",
+)
+LEGACY_UPLOAD_REQUIRED_ENV = (
     "MEDIA_UPLOAD_URL",
     "MEDIA_UPLOAD_API_KEY",
 )
+REQUIRED_ENV = (*TTS_REQUIRED_ENV, *VISUAL_REQUIRED_ENV, *LEGACY_UPLOAD_REQUIRED_ENV)
 
 
 class MediaPipelineError(Exception):
@@ -33,8 +44,28 @@ class MediaRenderer(Protocol):
     def render(self, script: dict) -> dict: ...
 
 
+def _has_env(names: tuple[str, ...]) -> bool:
+    return all(os.getenv(name, "").strip() for name in names)
+
+
+def tts_is_configured() -> bool:
+    return _has_env(TTS_REQUIRED_ENV)
+
+
+def visuals_are_configured() -> bool:
+    return _has_env(VISUAL_REQUIRED_ENV)
+
+
+def video_gen_is_configured() -> bool:
+    return _has_env(VIDEO_GEN_REQUIRED_ENV)
+
+
 def is_configured() -> bool:
-    return all(os.getenv(name, "").strip() for name in REQUIRED_ENV)
+    return (
+        tts_is_configured()
+        and (visuals_are_configured() or video_gen_is_configured())
+        and storage_pipeline.is_configured()
+    )
 
 
 def _headers(api_key: str) -> dict[str, str]:
@@ -123,7 +154,10 @@ def build_ffmpeg_command(
         raise ValueError("At least one scene image is required")
     command = [ffmpeg_bin, "-y"]
     for image_path in image_paths:
-        command.extend(["-loop", "1", "-framerate", "30", "-t", str(scene_duration), "-i", str(image_path)])
+        if image_path.suffix.lower() in {".mp4", ".mov", ".webm"}:
+            command.extend(["-stream_loop", "-1", "-i", str(image_path)])
+        else:
+            command.extend(["-loop", "1", "-framerate", "30", "-t", str(scene_duration), "-i", str(image_path)])
     audio_index = len(image_paths)
     command.extend(["-i", str(audio_path)])
 
@@ -174,12 +208,16 @@ class DryRunRenderer:
 
 class ConfiguredMediaRenderer:
     def render(self, script: dict) -> dict:
+        return self.render_with_uploader(script, storage_pipeline.get_uploader())
+
+    def render_with_uploader(self, script: dict, uploader, *, dry_run: bool = False) -> dict:
         tts_url = os.environ["MEDIA_TTS_URL"].strip()
         tts_key = os.environ["MEDIA_TTS_API_KEY"].strip()
-        visual_url = os.environ["MEDIA_VISUAL_URL"].strip()
-        visual_key = os.environ["MEDIA_VISUAL_API_KEY"].strip()
-        upload_url = os.environ["MEDIA_UPLOAD_URL"].strip()
-        upload_key = os.environ["MEDIA_UPLOAD_API_KEY"].strip()
+        use_video_gen = video_gen_is_configured()
+        visual_url = os.getenv("MEDIA_VISUAL_URL", "").strip()
+        visual_key = os.getenv("MEDIA_VISUAL_API_KEY", "").strip()
+        video_gen_url = os.getenv("VIDEO_GEN_URL", "").strip()
+        video_gen_key = os.getenv("VIDEO_GEN_API_KEY", "").strip()
         ffmpeg_bin = os.getenv("FFMPEG_BIN", "ffmpeg").strip() or "ffmpeg"
 
         with tempfile.TemporaryDirectory(prefix="shorts-media-") as workdir:
@@ -194,24 +232,26 @@ class ConfiguredMediaRenderer:
             )
 
             scenes = script["scenes"]
+            target_duration = min(45, max(30, math.ceil(len(script["voiceover"].split()) / 2.5)))
+            scene_duration = target_duration / len(scenes)
             image_paths = []
             for index, scene in enumerate(scenes, 1):
-                image_path = folder / f"scene-{index:02}.png"
+                extension = ".mp4" if use_video_gen else ".png"
+                image_path = folder / f"scene-{index:02}{extension}"
                 _post_asset(
-                    visual_url,
-                    visual_key,
+                    video_gen_url if use_video_gen else visual_url,
+                    video_gen_key if use_video_gen else visual_key,
                     {
                         "prompt": scene["visual"],
                         "aspect_ratio": "9:16",
-                        "format": "png",
+                        "format": "mp4" if use_video_gen else "png",
+                        "duration_seconds": scene_duration,
                     },
                     image_path,
-                    url_field="image_url",
+                    url_field="video_url" if use_video_gen else "image_url",
                 )
                 image_paths.append(image_path)
 
-            target_duration = max(6 * len(scenes), math.ceil(len(script["voiceover"].split()) / 2.5))
-            scene_duration = target_duration / len(scenes)
             captions_path = folder / "captions.srt"
             write_captions(script, captions_path, scene_duration)
             output_path = folder / "short.mp4"
@@ -228,30 +268,17 @@ class ConfiguredMediaRenderer:
             except (OSError, subprocess.SubprocessError) as exc:
                 raise MediaPipelineError(f"FFmpeg assembly failed ({type(exc).__name__})") from exc
 
-            try:
-                with output_path.open("rb") as media_file:
-                    response = httpx.post(
-                        upload_url,
-                        headers=_headers(upload_key),
-                        files={"file": (f"{script['title']}.mp4", media_file, "video/mp4")},
-                        data={"title": script["title"], "content_type": "video/mp4"},
-                        timeout=MEDIA_TIMEOUT,
-                    )
-                    response.raise_for_status()
-                    upload_result = response.json()
-            except (OSError, httpx.HTTPError, ValueError) as exc:
-                raise MediaPipelineError(f"Media upload failed ({type(exc).__name__})") from exc
-
-            media_url = upload_result.get("media_url") or upload_result.get("url")
+            media_url = uploader.upload(output_path, script["title"], dry_run=dry_run)
             if not isinstance(media_url, str) or not media_url.startswith("https://"):
                 raise MediaPipelineError("Media upload provider must return a public HTTPS media_url")
             return {
                 "status": "rendered",
                 "media_url": media_url,
                 "reason": None,
-                "dry_run": False,
+                "dry_run": dry_run,
                 "width": 1080,
                 "height": 1920,
+                "duration_seconds": target_duration,
             }
 
 

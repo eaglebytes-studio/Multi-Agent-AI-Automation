@@ -20,7 +20,9 @@
 ## 3. Folder Structure & Key Files
 - `backend/agents.py` — LLM and outbound integration logic.
 - `backend/discovery.py` — YouTube Shorts discovery, duration/date filtering, and velocity ranking.
-- `backend/media_pipeline.py` — Opt-in TTS, per-scene image, FFmpeg, and upload adapters.
+- `backend/media_pipeline.py` — Opt-in TTS, per-scene image/video, FFmpeg, and upload adapters.
+- `backend/production_pipeline.py` — Pluggable live/mock research, script, rendering, storage, and production orchestration.
+- `backend/storage_pipeline.py` — Cloudinary and legacy public-media upload adapters.
 - `backend/db.py` — SQLAlchemy models and database configuration.
 - `backend/main.py` — FastAPI routes, authentication, CORS, health check, and pipeline endpoint.
 - `backend/test_main.py` — API/integration test script.
@@ -34,13 +36,15 @@
 - [x] YouTube Shorts discovery with recent-window/60-second filtering and views-per-hour/engagement ranking; Gemini grounding fallback on missing key, quota, or discovery errors.
 - [x] Optional `auto_render` background path with swappable HTTP TTS/visual/upload adapters and a 1080x1920 FFmpeg command builder. Rendering is disabled unless opted in and all media endpoints/keys are configured; explicit `media_url` bypasses rendering.
 - [x] Authenticated `GET /pipeline/runs/{run_id}` for async render status and resulting media URL.
+- [x] Persisted `/pipeline/auto-produce` jobs with polling, dry-run mock providers, hook scoring/retries, FFmpeg production, Cloudinary upload, and gated Activepieces handoff.
+- [x] Authenticated `GET /api/production-status` reports adapter readiness booleans without exposing credentials.
 - [x] Authenticated `GET /api/agents` exposes boolean `platform_flags` and `webhook_configured` alongside agent configuration.
 - [x] Activepieces draft has a Router with `dry_run == false` and platform conditions for Facebook, Instagram Reels, and YouTube Shorts.
 - [x] Existing Facebook, Instagram, and YouTube publishing steps are skipped; workflow remains unpublished.
 - [x] `backend/scripts/test_live_publish.ps1` provides a secure-token helper, a default no-media dry-run, and explicit live-mode webhook preflight with opt-in bypass.
 
 ## 5. Current Task & Exact State
-- **Codebase status:** Code-complete / frozen. No further code changes are planned; only the real-media end-to-end Instagram publish check remains.
+- **Codebase status:** End-to-end auto-production is implemented locally. The added changes are not deployed; all verification is offline.
 - **Last verified deployment:** Per the live verification for commit `b25f5c3`, authenticated `GET /api/agents` reports all four agents (`trend-research`, `content-script`, `optimization`, `n8n-publish`) as `configured: true`; `platform_flags` reports `ENABLE_IG=true`, `ENABLE_YT=true`, and `ENABLE_FB=true`.
 - **Latest reported live bridge state:** Render now has `ACTIVEPIECES_WEBHOOK_URL` configured; authenticated `GET /api/agents` reports `webhook_configured=true`, with `ENABLE_IG`, `ENABLE_YT`, and `ENABLE_FB` all true. `run_id=13`, `run_id=14`, and `run_id=15` each returned `dispatch_status=sent` and `webhook_dispatched=true`. These confirm delivery to the Activepieces webhook; a real Instagram media publish is still pending.
 - **Earlier blocked runs:** On commit `65430ae`, `GET /api/agents` returned `webhook_configured=false`; `run_id=12` had `hook_score=100`, `dispatch_status=skipped`, `webhook_dispatched=false`, and `dispatch_reason="ACTIVEPIECES_WEBHOOK_URL is not configured."` Earlier `run_id=10` had the same reason; `run_id=11` was reported without response details.
@@ -48,12 +52,16 @@
 - **Render Blueprint audit:** `render.yaml` contains one `ACTIVEPIECES_WEBHOOK_URL` entry with `sync: false`; it is neither empty nor hardcoded. The Blueprint service name is `multi-agent-api`, with `rootDir: backend`, `uvicorn main:app`, and `/health` health check. It contains no service ID; the Render hostname's `-vkeu` suffix alone does not establish a service mismatch. No whitespace or quoting transformation is configured for this value. The deployment's false diagnostic means the running process did not receive a non-empty value; the Blueprint declaration leaves the dashboard value user-managed.
 - **Frozen helper behavior:** In explicit live mode, the helper prints the `/api/agents` target URI and `platform_flags` when webhook preflight is false, then blocks before `POST /pipeline/run` by default. `-AllowUnconfiguredWebhook` is default-off and exists only for controlled troubleshooting. Live mode now also rejects common placeholder text/domains and requires the URL path to end in `.mp4` before making a request.
 - **No live actions in this task:** No Activepieces request, `dry_run=false` request, or platform publish was made here.
+- **Auto-production architecture:** `/pipeline/auto-produce` persists a `ProductionJob`, then uses FastAPI `BackgroundTasks` to run a provider-driven research -> script/storyboard -> media -> storage pipeline. Jobs can be polled at `/pipeline/auto-produce/{job_id}`. `GET /api/production-status` reports research, TTS, visual/video, storage, FFmpeg, webhook, and platform readiness without revealing secrets.
+- **Strict auto-production dry-run:** `dry_run` defaults to true and selects mock research/script providers plus simulated rendering and upload. It returns a non-publishable `https://dry-run.invalid/...mp4` URL and does not call LLM/search/TTS/video/storage services, create a `pipeline_runs` record, or contact Activepieces. Live mode is rejected before queueing unless the platform is enabled, Activepieces is configured, TTS and visual/video adapters are configured, public storage is configured, and FFmpeg is available.
+- **Media/storage adapters:** Cloudinary is the preferred uploader (`CLOUDINARY_URL` or `CLOUDINARY_CLOUD_NAME` + `CLOUDINARY_API_KEY` + `CLOUDINARY_API_SECRET`); the existing `MEDIA_UPLOAD_URL` adapter remains supported. `VIDEO_GEN_URL` + `VIDEO_GEN_API_KEY` can supply scene clips in place of scene stills. The final auto-production URL must be a direct public HTTPS `.mp4`. Optional Render credentials use `sync: false`; no secrets are stored in the repository.
+- **Restart limitation:** Job records persist in SQLite/PostgreSQL, but execution uses in-process FastAPI `BackgroundTasks`; a service restart can interrupt active production. A durable worker queue is required if jobs must survive restarts.
 - **Research scope:** Existing trend research can use Gemini Google Search grounding and cites grounded sources when returned, but it does not discover/rank viral videos from social platforms.
 - **Activepieces state:** The rotated Facebook Pages connection is authorized and replaced the old connection in the draft. The older Facebook Page ID `1363211850213764` is not in the rotated connection's Page list. Router branches still have no verified publishing actions; Instagram Page selection is unverified; YouTube's current action is not a video-upload action. Workflow remains unpublished, publishing steps remain skipped, and no workflow test/post was made.
 - **Platform-flag configuration:** `backend/main.py` maps Instagram Reels/YouTube Shorts/Facebook to `ENABLE_IG`/`ENABLE_YT`/`ENABLE_FB`; `_enabled_platform` treats only trimmed, case-insensitive `1`, `true`, `yes`, or `on` as enabled, with missing/other values false. `render.yaml` now sets all three flags true; local `.env.example` keeps all false. These Blueprint values are intentional source-of-truth settings and can supersede conflicting dashboard edits on sync. Authenticated `GET /api/agents` exposes the booleans without secrets; `/health` remains a public database check. This repository change does not itself deploy to Render.
 - **Publish readiness audit:** `API_ACCESS_TOKEN` is required by `require_token` for `/pipeline/run`; Render's Blueprint generates it. `ACTIVEPIECES_WEBHOOK_URL` is an optional Blueprint secret (`sync: false`) but is required for server-side webhook dispatch unless a request-specific `webhook_url` is supplied. Platform dispatch requires its matching enabled flag. YouTube discovery's `YOUTUBE_API_KEY` is not a publishing prerequisite.
 - **Dispatch safety:** A hook score below 70, missing media, a disabled platform, or a missing webhook URL prevents the backend webhook call. However, FastAPI does not gate webhook calls on `dry_run`; it forwards the boolean. The Activepieces Router's `dry_run == false` filter must remain enabled to prevent real platform actions. The new helper refuses a media URL in its default dry-run mode, which ensures that helper run cannot call Activepieces; intentional live mode requires `-DryRun:$false` and an HTTPS media URL.
-- **Optional rendering:** `auto_render` defaults false. Enabling it requires `MEDIA_TTS_URL`, `MEDIA_TTS_API_KEY`, `MEDIA_VISUAL_URL`, `MEDIA_VISUAL_API_KEY`, `MEDIA_UPLOAD_URL`, and `MEDIA_UPLOAD_API_KEY`, plus an installed FFmpeg executable. `FFMPEG_BIN` is optional and defaults to `ffmpeg`. Missing media providers leave the run `ready_for_media`; YouTube discovery/Gemini credentials are separate from publishing.
+- **Optional rendering:** `/pipeline/run` keeps `auto_render=false` by default and its explicit `media_url` behavior is unchanged. For auto-production, live media requires `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY`, either `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` or `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY`, Cloudinary or the legacy `MEDIA_UPLOAD_*` adapter, and installed FFmpeg. `FFMPEG_BIN` defaults to `ffmpeg`. The new auto-production dry-run does not require these providers.
 - **Credential note:** A legacy Facebook Page field briefly exposed its stored access token in a UI snapshot during inspection. The draft field was rewritten to contain only the Page ID. Do not reuse the exposed token; revoke/reconnect the affected Facebook connection if that old token is still active. Never put secrets in this file or chat.
 - **Credential status:** Meta App Secret rotation is complete. Never put secrets in this file or chat.
 
@@ -106,19 +114,20 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 - The final Activepieces payload schema above is unchanged; auto-rendered media populates the existing flat `media_url`/`video_url` fields and retains the nested `script`.
 
 ## Uncommitted Changes
-- `backend/scripts/test_live_publish.ps1` — Rejects obvious placeholder URLs and requires a direct HTTPS `.mp4` path in explicit live mode.
-- `README.md` — Documents live media URL validation.
-- `MEMORY.md` — Records the successful Render-to-Activepieces runs and final real-media check.
-- **Prior Render result:** The fixed-key smoke request returned HTTP 200 but was deduplicated to `run_id=1` (`render-smoke-ig-001`, `hook_score=0`, `status=failed`); that result did not validate script generation.
-- **Current test status:** `Set-Location backend; py -3 test_main.py` passed (`OK sqlite pysqlite`); PowerShell syntax parse and placeholder/direct-`.mp4` validation checks passed; `git diff --check` passed. No Activepieces request, `dry_run=false` run, or live post was made here.
+- `backend/main.py`, `backend/db.py`, `backend/media_pipeline.py`, `backend/production_pipeline.py`, `backend/storage_pipeline.py`, `backend/test_main.py`, `backend/.env.example`, `render.yaml`, `README.md`, and `MEMORY.md` — Add and document the end-to-end auto-production path and verification.
+- **Current verification:** `Set-Location backend; py -3 test_main.py` passed (`OK sqlite pysqlite`). Coverage includes dry-run job persistence, mocked render/Cloudinary upload, hook retry limits, direct HTTPS `.mp4` validation, idempotency, and no Activepieces dispatch. `git diff --check` passed; `production_pipeline.py` has no trailing whitespace.
+- **No deployment or live action:** No Activepieces request, paid provider request, `dry_run=false` auto-production run, Render change, commit, or push was performed for this feature.
 
 ## 6. Decisions & Rules (Do Not Break)
 - Keep existing FastAPI routes and database behavior compatible.
 - Keep `dry_run` defaulting to true and require a non-empty media URL before dispatch. Render Blueprint now enables all three platform flags; local `.env.example` still defaults all flags false. The Activepieces workflow remains unpublished and must enforce its dry-run guard.
 - Ensure the Activepieces workflow enforces the dry-run guard.
 - Do not unskip, test, or publish workflow actions until account access, real media, and upload mappings are verified and the user approves.
-- Treat the codebase as frozen; only perform the final manual Render webhook configuration and explicitly approved live test.
+- Keep `/pipeline/run` backwards-compatible for explicit `media_url` calls; auto-production is a separate upstream endpoint.
+- Keep auto-production dry-run strictly side-effect-free and live publishing behind explicit `dry_run: false` plus all adapter/webhook/platform preflights.
+- Do not deploy, call Activepieces, use paid providers, run live auto-production, commit, or push without explicit user approval.
 - Do not store credentials or tokens in this file.
 
 ## 7. Next Steps
-1. Provide a real, directly reachable HTTPS `.mp4` URL and intentionally run `backend/scripts/test_live_publish.ps1` for `Instagram Reels` with `-DryRun:$false`. The run can publish; it has not been executed here.
+1. Review and explicitly approve deploying the auto-production code before configuring new optional Render provider credentials.
+2. Keep the existing Activepieces Router `dry_run == false` guard enabled; only run a live auto-production request after the user explicitly approves it.
