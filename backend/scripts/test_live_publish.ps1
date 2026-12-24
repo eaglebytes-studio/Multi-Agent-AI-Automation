@@ -11,6 +11,7 @@ param(
     [string]$IdempotencyKey,
     [string]$MediaUrl,
     [bool]$DryRun = $true,
+    [switch]$AllowUnconfiguredWebhook,
     [string]$BaseUrl = "https://multi-agent-api-vkeu.onrender.com"
 )
 
@@ -60,6 +61,7 @@ if (-not [Uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$baseUri) -or
     throw "BaseUrl must be an absolute HTTP or HTTPS URL."
 }
 $requestUri = "$BaseUrl/pipeline/run"
+$agentsUri = "$BaseUrl/api/agents"
 
 $payload = [ordered]@{
     topic = $Topic.Trim()
@@ -91,14 +93,26 @@ try {
         $preflightInProgress = $true
         $agentConfig = Invoke-RestMethod `
             -Method Get `
-            -Uri "$BaseUrl/api/agents" `
+            -Uri $agentsUri `
             -Headers $headers `
             -TimeoutSec 30
         $preflightInProgress = $false
 
-        if ($null -eq $agentConfig -or $agentConfig.webhook_configured -ne $true) {
-            Write-Host "Live preflight blocked: GET /api/agents did not report webhook_configured=true. No POST /pipeline/run was sent; no new run was created." -ForegroundColor Yellow
-            return
+        $webhookConfigured = ($null -ne $agentConfig) -and ($agentConfig.webhook_configured -eq $true)
+        if ($null -ne $agentConfig -and $null -ne $agentConfig.platform_flags) {
+            $platformFlags = ConvertTo-Json -InputObject $agentConfig.platform_flags -Compress -Depth 4
+        }
+        else {
+            $platformFlags = "<missing>"
+        }
+
+        if (-not $webhookConfigured) {
+            Write-Host "Preflight GET ${agentsUri}: webhook_configured=false; platform_flags=$platformFlags" -ForegroundColor Yellow
+            if (-not $AllowUnconfiguredWebhook) {
+                Write-Host "Live preflight blocked. No POST /pipeline/run was sent; no new run was created." -ForegroundColor Yellow
+                return
+            }
+            Write-Warning "AllowUnconfiguredWebhook was set; continuing despite the failed webhook preflight."
         }
     }
 
