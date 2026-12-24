@@ -147,9 +147,9 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `YOUTUBE_API_KEY` | No | YouTube Data API v3 key for recent Shorts discovery and engagement-velocity ranking. If unset or unavailable, Gemini grounding is used when configured. |
 | `N8N_WEBHOOK_URL` | For publishing | Production webhook URL from the n8n Webhook node. Keep it secret. |
 | `ACTIVEPIECES_WEBHOOK_URL` | No | Optional webhook for `/pipeline/run`; a request's `webhook_url` overrides it. |
-| `ENABLE_YT` | No | Enable `YouTube Shorts` pipeline runs; defaults to `false`. |
+| `ENABLE_YT` | No | Enable `YouTube Shorts` pipeline runs; Render Blueprint sets this to `true`, while the local `.env.example` defaults to `false`. |
 | `ENABLE_IG` | No | Enable `Instagram Reels` pipeline runs; Render Blueprint sets this to `true`, while the local `.env.example` defaults to `false`. |
-| `ENABLE_FB` | No | Enable `Facebook` pipeline runs; defaults to `false`. |
+| `ENABLE_FB` | No | Enable `Facebook` pipeline runs; Render Blueprint sets this to `true`, while the local `.env.example` defaults to `false`. |
 | `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` | No | TTS adapter endpoint and bearer key. |
 | `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |
 | `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` | No | Media upload endpoint and bearer key. Must return a public HTTPS URL. |

@@ -24,11 +24,11 @@ services:
       - key: ACTIVEPIECES_WEBHOOK_URL
         sync: false
       - key: ENABLE_YT
-        value: "false"
+        value: "true"
       - key: ENABLE_IG
         value: "true"
       - key: ENABLE_FB
-        value: "false"
+        value: "true"
       - key: MEDIA_TTS_URL
         sync: false
       - key: MEDIA_TTS_API_KEY
