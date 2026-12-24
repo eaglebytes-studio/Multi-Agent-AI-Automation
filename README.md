@@ -54,7 +54,7 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 
 All `/api/*` routes and `/pipeline/*` routes accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
 
-`GET /api/agents` returns `{"agents":[...],"platform_flags":{"ENABLE_IG":true,"ENABLE_YT":false,"ENABLE_FB":false}}`; the booleans reflect the running process environment and disclose no secret values.
+`GET /api/agents` returns `{"agents":[...],"platform_flags":{"ENABLE_IG":true,"ENABLE_YT":true,"ENABLE_FB":true}}` on the currently verified Render deployment; the booleans reflect the running process environment and disclose no secret values.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
@@ -228,6 +228,26 @@ When dispatch is eligible, the Activepieces Catch Webhook receives this JSON (UT
 ```
 
 The top-level fields `title`, `description`, `hashtags`, `media_url`, `platform`, and `publish_at` are the flat publishing contract. Existing run identifiers, status fields, video URL alias, and nested `script` remain available for backward compatibility.
+
+### Activepieces Router mapping and safety
+
+Keep the Router's `dry_run == false` condition enabled on every platform branch, in addition to matching the exact `platform` value:
+
+| Branch | Map these payload fields |
+| --- | --- |
+| YouTube Shorts | `title`, `description`, `hashtags`, `media_url`, `publish_at` |
+| Instagram Reels | `media_url`, `description` as the caption, `hashtags` |
+| Facebook Pages | `media_url`, `description`, `title` |
+
+FastAPI passes `dry_run` through to Activepieces; it does not use that flag to suppress an otherwise eligible webhook call. FastAPI does skip the webhook when `media_url` is missing, and this helper's default dry-run mode omits `media_url` for that reason. The Activepieces Router guard remains essential for any caller that sends media with `dry_run: true`.
+
+Run the helper from the repository root with a topic and platform. It prompts for `API_ACCESS_TOKEN` using hidden input, generates an idempotency key if omitted, and defaults to dry-run without media:
+
+```powershell
+.\backend\scripts\test_live_publish.ps1 -Platform "Instagram Reels" -Topic "Fresh herbs in a sunny window"
+```
+
+To intentionally use live mode later, pass `-DryRun:$false` and a publicly accessible HTTPS `-MediaUrl`; that can result in an Activepieces webhook request and publishing if its branch is enabled. Repeated normalized topics are deduplicated even when the idempotency key is new.
 
 Generate a token with:
 
