@@ -34,18 +34,19 @@
 - [x] YouTube Shorts discovery with recent-window/60-second filtering and views-per-hour/engagement ranking; Gemini grounding fallback on missing key, quota, or discovery errors.
 - [x] Optional `auto_render` background path with swappable HTTP TTS/visual/upload adapters and a 1080x1920 FFmpeg command builder. Rendering is disabled unless opted in and all media endpoints/keys are configured; explicit `media_url` bypasses rendering.
 - [x] Authenticated `GET /pipeline/runs/{run_id}` for async render status and resulting media URL.
-- [x] Authenticated `GET /api/agents` exposes boolean `platform_flags` alongside agent configuration.
+- [x] Authenticated `GET /api/agents` exposes boolean `platform_flags` and `webhook_configured` alongside agent configuration.
 - [x] Activepieces draft has a Router with `dry_run == false` and platform conditions for Facebook, Instagram Reels, and YouTube Shorts.
 - [x] Existing Facebook, Instagram, and YouTube publishing steps are skipped; workflow remains unpublished.
-- [x] `backend/scripts/test_live_publish.ps1` provides a secure-token, fail-closed dry-run helper and a parameterized intentional live mode.
+- [x] `backend/scripts/test_live_publish.ps1` provides a secure-token helper, a default no-media dry-run, and explicit live-mode webhook preflight with opt-in bypass.
 
 ## 5. Current Task & Exact State
-- **Working on:** Diagnosing why a live pipeline run skipped Activepieces and exposing a safe webhook-configuration diagnostic.
+- **Codebase status:** Code-complete / frozen. No further code changes are planned; the only remaining work is the manual Render configuration and approved live test listed below.
 - **Last verified deployment:** Per the live verification for commit `b25f5c3`, authenticated `GET /api/agents` reports all four agents (`trend-research`, `content-script`, `optimization`, `n8n-publish`) as `configured: true`; `platform_flags` reports `ENABLE_IG=true`, `ENABLE_YT=true`, and `ENABLE_FB=true`.
-- **Latest reported live checks:** For commit `65430ae`, authenticated `GET /api/agents` still returned `webhook_configured=false`. `run_id=12` had `hook_score=100`, `dispatch_status=skipped`, `webhook_dispatched=false`, and `dispatch_reason="ACTIVEPIECES_WEBHOOK_URL is not configured."` Earlier `run_id=10` had the same reason; `run_id=11` was reported without response details. These reports indicate the live process did not see a usable Activepieces URL; no attempt was made here to contact Activepieces.
+- **Latest reported live checks:** On commit `65430ae`, authenticated `GET /api/agents` returned `webhook_configured=false`. `run_id=12` had `hook_score=100`, `dispatch_status=skipped`, `webhook_dispatched=false`, and `dispatch_reason="ACTIVEPIECES_WEBHOOK_URL is not configured."` Earlier `run_id=10` had the same reason; `run_id=11` was reported without response details. These reports indicate the live process did not see a usable Activepieces URL; no attempt was made here to contact Activepieces.
 - **Webhook configuration finding:** `/pipeline/run` uses a non-empty request `webhook_url` first, otherwise `agents.env("ACTIVEPIECES_WEBHOOK_URL")`. The shared `agents.env` helper strips leading/trailing whitespace. There is no `N8N_WEBHOOK_URL` fallback for pipeline dispatch; that variable is used by the separate n8n-publish agent. `render.yaml` declares `ACTIVEPIECES_WEBHOOK_URL` with `sync: false`, not as an empty/hardcoded value, so Blueprint sync does not supply or overwrite its dashboard value.
 - **Render Blueprint audit:** `render.yaml` contains one `ACTIVEPIECES_WEBHOOK_URL` entry with `sync: false`; it is neither empty nor hardcoded. The Blueprint service name is `multi-agent-api`, with `rootDir: backend`, `uvicorn main:app`, and `/health` health check. It contains no service ID; the Render hostname's `-vkeu` suffix alone does not establish a service mismatch. No whitespace or quoting transformation is configured for this value. The deployment's false diagnostic means the running process did not receive a non-empty value; the Blueprint declaration leaves the dashboard value user-managed.
-- **Last code changes for this task:** The live-mode helper prints the `/api/agents` target URI and `platform_flags` when webhook preflight is false, and blocks by default before `POST /pipeline/run`. Added `-AllowUnconfiguredWebhook` (default off) as an explicit troubleshooting override. No Render environment variables were changed, and there was no deployment, Activepieces request, or `dry_run=false` request.
+- **Frozen helper behavior:** In explicit live mode, the helper prints the `/api/agents` target URI and `platform_flags` when webhook preflight is false, then blocks before `POST /pipeline/run` by default. `-AllowUnconfiguredWebhook` is default-off and exists only for controlled troubleshooting.
+- **No live actions:** No Render environment variables were changed, no deployment occurred, and no Activepieces request or `dry_run=false` request was made for this wrap-up.
 - **Research scope:** Existing trend research can use Gemini Google Search grounding and cites grounded sources when returned, but it does not discover/rank viral videos from social platforms.
 - **Activepieces state:** The rotated Facebook Pages connection is authorized and replaced the old connection in the draft. The older Facebook Page ID `1363211850213764` is not in the rotated connection's Page list. Router branches still have no verified publishing actions; Instagram Page selection is unverified; YouTube's current action is not a video-upload action. Workflow remains unpublished, publishing steps remain skipped, and no workflow test/post was made.
 - **Platform-flag configuration:** `backend/main.py` maps Instagram Reels/YouTube Shorts/Facebook to `ENABLE_IG`/`ENABLE_YT`/`ENABLE_FB`; `_enabled_platform` treats only trimmed, case-insensitive `1`, `true`, `yes`, or `on` as enabled, with missing/other values false. `render.yaml` now sets all three flags true; local `.env.example` keeps all false. These Blueprint values are intentional source-of-truth settings and can supersede conflicting dashboard edits on sync. Authenticated `GET /api/agents` exposes the booleans without secrets; `/health` remains a public database check. This repository change does not itself deploy to Render.
@@ -104,9 +105,9 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 - The final Activepieces payload schema above is unchanged; auto-rendered media populates the existing flat `media_url`/`video_url` fields and retains the nested `script`.
 
 ## Uncommitted Changes
-- `backend/scripts/test_live_publish.ps1` — Checks `webhook_configured` before the pipeline POST in explicit live mode.
 - `README.md` — Documents the preflight diagnostic and optional troubleshooting override.
-- `MEMORY.md` — Records commit `65430ae`, runs 10–12, the configuration audit, and validation status.
+- `MEMORY.md` — Records the frozen codebase status and sole remaining Render action.
+- `backend/scripts/test_live_publish.ps1` — No uncommitted diff was present at the start of this wrap-up; the committed helper already contains the live-mode preflight and optional override.
 - **Prior Render result:** The fixed-key smoke request returned HTTP 200 but was deduplicated to `run_id=1` (`render-smoke-ig-001`, `hook_score=0`, `status=failed`); that result did not validate script generation.
 - **Current test status:** `Set-Location backend; py -3 test_main.py` passed (`OK sqlite pysqlite`); the PowerShell parser accepted `test_live_publish.ps1`; `git diff --check` passed. No Activepieces request, `dry_run=false` run, or live post was made here.
 
@@ -115,14 +116,9 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 - Keep `dry_run` defaulting to true and require a non-empty media URL before dispatch. Render Blueprint now enables all three platform flags; local `.env.example` still defaults all flags false. The Activepieces workflow remains unpublished and must enforce its dry-run guard.
 - Ensure the Activepieces workflow enforces the dry-run guard.
 - Do not unskip, test, or publish workflow actions until account access, real media, and upload mappings are verified and the user approves.
+- Treat the codebase as frozen; only perform the final manual Render webhook configuration and explicitly approved live test.
 - Do not store credentials or tokens in this file.
 
 ## 7. Next Steps
-1. Revoke/reconnect the Facebook connection if needed because the old saved Page token was surfaced in a UI snapshot; keep secrets out of chat.
-2. Verify intended Page access and connect/select an Instagram Page if required.
-3. Configure `YOUTUBE_API_KEY` and/or Gemini for live discovery; keep the API key private.
-4. Configure all media adapter URLs/keys and install FFmpeg only if enabling `auto_render`; otherwise continue supplying a public `media_url`.
-5. Move the correct publishing action into each matching Activepieces Router branch; replace placeholders and use a real video-upload action for YouTube.
-6. Configure `ACTIVEPIECES_WEBHOOK_URL` on Render if needed. Keep the Activepieces `dry_run == false` branch filter enabled and the publishing workflow unpublished until action mappings are verified and the user explicitly approves.
-7. Use the helper's default no-media dry-run for API verification; do not use `-DryRun:$false` or real media until explicitly approved.
-8. Before live publishing, verify the platform-specific field mappings and credentials in Activepieces; no webhook request was made for this task.
+1. In Render Dashboard, set `ACTIVEPIECES_WEBHOOK_URL` under the `multi-agent-api` service's **Environment** settings, then redeploy.
+2. After redeployment reports `webhook_configured=true`, intentionally run `backend/scripts/test_live_publish.ps1` with a real public HTTPS `.mp4` and `-DryRun:$false`. This may dispatch to Activepieces and publish; do not run it until the workflow and destination are ready.

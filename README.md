@@ -241,13 +241,15 @@ Keep the Router's `dry_run == false` condition enabled on every platform branch,
 
 FastAPI passes `dry_run` through to Activepieces; it does not use that flag to suppress an otherwise eligible webhook call. FastAPI does skip the webhook when `media_url` is missing, and this helper's default dry-run mode omits `media_url` for that reason. The Activepieces Router guard remains essential for any caller that sends media with `dry_run: true`.
 
-Run the helper from the repository root with a topic and platform. It prompts for `API_ACCESS_TOKEN` using hidden input, generates an idempotency key if omitted, and defaults to dry-run without media:
+Run the helper from the repository root with a topic and platform. It prompts for `API_ACCESS_TOKEN` using hidden input, generates an idempotency key if omitted, and defaults to dry-run without media. Explicit live mode first checks authenticated `GET /api/agents` and stops before `POST /pipeline/run` unless `webhook_configured` is `true`; a blocked preflight prints the target URI and `platform_flags`:
 
 ```powershell
 .\backend\scripts\test_live_publish.ps1 -Platform "Instagram Reels" -Topic "Fresh herbs in a sunny window"
 ```
 
 To intentionally use live mode later, pass `-DryRun:$false` and a publicly accessible HTTPS `-MediaUrl`; that can result in an Activepieces webhook request and publishing if its branch is enabled. Repeated normalized topics are deduplicated even when the idempotency key is new.
+
+`-AllowUnconfiguredWebhook` is an explicit troubleshooting override for the preflight only. It defaults to off; when enabled it may submit a pipeline run despite the diagnostic reporting no webhook, which can create another skipped run. It does not configure the webhook.
 
 Generate a token with:
 
