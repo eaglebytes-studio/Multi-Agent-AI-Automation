@@ -14,6 +14,7 @@ const NEEDS_ITEM = new Set(['optimization', 'n8n-publish']);
 const PLATFORMS = ['Instagram Reels', 'TikTok', 'YouTube Shorts', 'YouTube', 'LinkedIn'];
 const EMPTY_DATA = {
   agents: AGENTS.map(({ name }) => ({ name, configured: false })),
+  platformFlags: {},
   stats: { total_runs: 0, success_rate: null, avg_latency_ms: null, content_items: 0 },
   runs: [],
   items: [],
@@ -387,10 +388,18 @@ export default function App() {
 
   const load = useCallback(async () => {
     try {
-      const [agents, stats, runs, items] = await Promise.all(
+      const [agentResponse, stats, runs, items] = await Promise.all(
         ['/api/agents', '/api/dashboard/stats', '/api/runs', '/api/content'].map((path) => request(path, token)),
       );
-      setData({ agents, stats, runs, items });
+      const agents = Array.isArray(agentResponse) ? agentResponse : agentResponse?.agents;
+      if (!Array.isArray(agents)) throw new Error('The backend returned an invalid agent configuration.');
+      setData({
+        agents,
+        platformFlags: Array.isArray(agentResponse) ? {} : agentResponse.platform_flags || {},
+        stats,
+        runs,
+        items,
+      });
       setViewMode(false);
       setLoadError('');
     } catch (error) {

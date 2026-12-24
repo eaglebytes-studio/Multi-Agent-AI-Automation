@@ -54,12 +54,14 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 
 All `/api/*` routes and `/pipeline/*` routes accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
 
+`GET /api/agents` returns `{"agents":[...],"platform_flags":{"ENABLE_IG":true,"ENABLE_YT":false,"ENABLE_FB":false}}`; the booleans reflect the running process environment and disclose no secret values.
+
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Health and database connectivity check |
 | `POST` | `/pipeline/run` | Generate and score a script hook, deduplicate the run, and optionally dispatch to Activepieces |
 | `GET` | `/pipeline/runs/{run_id}` | Read the status and media URL of an asynchronous render |
-| `GET` | `/api/agents` | List agents and whether their required provider or webhook is configured |
+| `GET` | `/api/agents` | List agents/provider configuration and read-only `ENABLE_*` platform flag booleans |
 | `POST` | `/api/agents/{agent_name}/run` | Run an agent: `trend-research`, `content-script`, `optimization`, or `n8n-publish` |
 | `GET` | `/api/runs` | List agent runs; supports `limit` and `offset` |
 | `GET` | `/api/content` | List saved content items; supports `limit` |
@@ -146,7 +148,7 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `N8N_WEBHOOK_URL` | For publishing | Production webhook URL from the n8n Webhook node. Keep it secret. |
 | `ACTIVEPIECES_WEBHOOK_URL` | No | Optional webhook for `/pipeline/run`; a request's `webhook_url` overrides it. |
 | `ENABLE_YT` | No | Enable `YouTube Shorts` pipeline runs; defaults to `false`. |
-| `ENABLE_IG` | No | Enable `Instagram Reels` pipeline runs; defaults to `false`. |
+| `ENABLE_IG` | No | Enable `Instagram Reels` pipeline runs; Render Blueprint sets this to `true`, while the local `.env.example` defaults to `false`. |
 | `ENABLE_FB` | No | Enable `Facebook` pipeline runs; defaults to `false`. |
 | `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` | No | TTS adapter endpoint and bearer key. |
 | `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |

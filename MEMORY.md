@@ -34,14 +34,16 @@
 - [x] YouTube Shorts discovery with recent-window/60-second filtering and views-per-hour/engagement ranking; Gemini grounding fallback on missing key, quota, or discovery errors.
 - [x] Optional `auto_render` background path with swappable HTTP TTS/visual/upload adapters and a 1080x1920 FFmpeg command builder. Rendering is disabled unless opted in and all media endpoints/keys are configured; explicit `media_url` bypasses rendering.
 - [x] Authenticated `GET /pipeline/runs/{run_id}` for async render status and resulting media URL.
+- [x] Authenticated `GET /api/agents` exposes boolean `platform_flags` alongside agent configuration.
 - [x] Activepieces draft has a Router with `dry_run == false` and platform conditions for Facebook, Instagram Reels, and YouTube Shorts.
 - [x] Existing Facebook, Instagram, and YouTube publishing steps are skipped; workflow remains unpublished.
 
 ## 5. Current Task & Exact State
-- **Working on:** Completing offline YouTube Shorts discovery and optional faceless-media rendering without changing the existing webhook contract.
-- **Last code changes:** Added `backend/discovery.py`; integrated ranked/grounded references into trend research and script generation in `backend/agents.py`; added opt-in background rendering and status polling in `backend/main.py`; implemented TTS/image/FFmpeg/upload adapters in `backend/media_pipeline.py`; updated offline tests and config/docs.
+- **Working on:** Making the Render platform flag source-of-truth explicit and exposing safe, authenticated runtime flag diagnostics.
+- **Last code changes:** Set `ENABLE_IG` to `"true"` in `render.yaml`, kept YT/FB false, and changed authenticated `/api/agents` to return the existing list under `agents` plus boolean `platform_flags`; frontend accepts both response formats.
 - **Research scope:** Existing trend research can use Gemini Google Search grounding and cites grounded sources when returned, but it does not discover/rank viral videos from social platforms.
 - **Activepieces state:** The rotated Facebook Pages connection is authorized and replaced the old connection in the draft. The older Facebook Page ID `1363211850213764` is not in the rotated connection's Page list. Router branches still have no verified publishing actions; Instagram Page selection is unverified; YouTube's current action is not a video-upload action. Workflow remains unpublished, publishing steps remain skipped, and no workflow test/post was made.
+- **Platform-flag configuration:** `backend/main.py` maps Instagram Reels/YouTube Shorts/Facebook to `ENABLE_IG`/`ENABLE_YT`/`ENABLE_FB`; `_enabled_platform` treats only trimmed, case-insensitive `1`, `true`, `yes`, or `on` as enabled, with missing/other values false. `render.yaml` now sets Instagram true and YouTube/Facebook false. These Blueprint values are intentional source-of-truth settings and can supersede conflicting dashboard edits on sync. Authenticated `GET /api/agents` now exposes these booleans without secrets; `/health` remains a public database check.
 - **Credential note:** A legacy Facebook Page field briefly exposed its stored access token in a UI snapshot during inspection. The draft field was rewritten to contain only the Page ID. Do not reuse the exposed token; revoke/reconnect the affected Facebook connection if that old token is still active. Never put secrets in this file or chat.
 - **Credential status:** Meta App Secret rotation is complete. Never put secrets in this file or chat.
 
@@ -95,11 +97,13 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 
 ## Uncommitted Changes
 - `backend/agents.py` — Expands script prompting and normalizes required hook, narration, 9:16 scenes, captions, SEO metadata, hashtags, and pinned comment; defaults/truncations are recorded in `normalization_warnings`.
-- `backend/main.py` — Adds optional `media_url`/`publish_at`, UTC serialization, response dispatch state/reason, delivery gates, and the deployed Vercel origin in default CORS. Hook-failed runs are logged and never dispatched; no-media runs return `ready_for_media`.
-- `backend/test_main.py` — Covers normalized scripts, flat/nested webhook contract, scheduling, idempotency, hook-failure no-dispatch, missing/blank media, and the deployed Vercel CORS preflight. It also retains the pre-existing API token whitespace regression test.
-- `backend/.env.example`, `render.yaml`, `README.md` — Declare Activepieces/platform settings, add the deployed Vercel CORS origin, and document request/payload contracts.
-- `backend/scripts/smoke_test_render.ps1` — Existing manual Render smoke script; it was not run.
-- **Test status:** `py -3 test_main.py` passes from `backend` (`OK sqlite pysqlite`), including offline ranking/fallback, dry-run renderer, FFmpeg command construction, auto-render webhook compatibility, and existing pipeline contract tests. No live Render smoke test, YouTube API call, media-provider call, or Activepieces post was made.
+- `backend/main.py` — Adds optional `media_url`/`publish_at`, UTC serialization, response dispatch state/reason, delivery gates, the deployed Vercel origin in default CORS, and authenticated platform flag diagnostics in `/api/agents`.
+- `backend/test_main.py` — Covers normalized scripts, flat/nested webhook contract, scheduling, idempotency, hook-failure no-dispatch, missing/blank media, deployed Vercel CORS, and `/api/agents` auth/flag values with normalized truthy and false strings.
+- `frontend/src/App.jsx` — Supports both the prior `/api/agents` list response and the new `{agents, platform_flags}` envelope.
+- `backend/.env.example`, `render.yaml`, `README.md` — Declare Activepieces/platform settings, set Render Blueprint Instagram true (YouTube/Facebook false), and document the new response/config choice.
+- `backend/scripts/smoke_test_render.ps1` — Accepts `-BaseUrl`, `-Topic`, `-Platform`, `-IdempotencyKey`, and `-Fresh`. With `-Fresh`, it appends a random suffix to both topic and key; it always sends `dry_run=true`, `auto_render=false`, and no `media_url`, then checks the saved content and dispatch status.
+- **Prior Render result:** The fixed-key smoke request returned HTTP 200 but was deduplicated to `run_id=1` (`render-smoke-ig-001`, `hook_score=0`, `status=failed`); that result did not validate script generation.
+- **Current test status:** `py -3 test_main.py` passes locally (`OK sqlite pysqlite`); `npm run build` in `frontend/` passes; `git diff --check` passes. The previous live Render result (`run_id=6`) predates this `render.yaml` update and still reported `ENABLE_IG is disabled`; the new Blueprint setting has not yet been deployed or verified live. No Activepieces request was made.
 
 ## 6. Decisions & Rules (Do Not Break)
 - Keep existing FastAPI routes and database behavior compatible.
@@ -114,5 +118,7 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 3. Configure `YOUTUBE_API_KEY` and/or Gemini for live discovery; keep the API key private.
 4. Configure all media adapter URLs/keys and install FFmpeg only if enabling `auto_render`; otherwise continue supplying a public `media_url`.
 5. Move the correct publishing action into each matching Activepieces Router branch; replace placeholders and use a real video-upload action for YouTube.
-6. Configure `ACTIVEPIECES_WEBHOOK_URL` and platform flags on Render; flags default to false. Test only with dry-run enabled until publishing is explicitly approved.
-7. Confirm Render `CORS_ORIGINS` includes the deployed Vercel frontend URL.
+6. Configure `ACTIVEPIECES_WEBHOOK_URL` on Render if needed. The Blueprint enables Instagram but leaves YouTube/Facebook disabled; test only with dry-run enabled and no media URL.
+7. Deploy/sync the updated Blueprint to `multi-agent-api-vkeu.onrender.com`, then call authenticated `GET /api/agents` and confirm `platform_flags.ENABLE_IG` is true while YT/FB remain false.
+8. Once the service reports the flag enabled, rerun `.\backend\scripts\smoke_test_render.ps1 -Fresh` from the repository root in a local PowerShell where the script can securely prompt for `API_ACCESS_TOKEN`; no media URL is sent, so the test itself cannot dispatch to Activepieces.
+9. Confirm Render `CORS_ORIGINS` includes the deployed Vercel frontend URL.

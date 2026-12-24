@@ -540,7 +540,16 @@ def get_pipeline_run(run_id: int):
 def list_agents():
     llm = agents.llm_provider()
     n8n = bool(agents.env("N8N_WEBHOOK_URL"))
-    return [{"name": name, "configured": n8n if name == "n8n-publish" else bool(llm)} for name in AGENTS]
+    return {
+        "agents": [
+            {"name": name, "configured": n8n if name == "n8n-publish" else bool(llm)}
+            for name in AGENTS
+        ],
+        "platform_flags": {
+            flag: _enabled_platform(platform)
+            for platform, flag in PLATFORM_FLAGS.items()
+        },
+    }
 
 
 def execute(name: str, data: RunInput, item: ContentItem | None) -> dict:

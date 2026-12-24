@@ -10,6 +10,9 @@ for key in (
 ):
     os.environ[key] = ""
 os.environ["API_ACCESS_TOKEN"] = "t"
+os.environ["ENABLE_IG"] = " TRUE "
+os.environ["ENABLE_YT"] = " YeS "
+os.environ["ENABLE_FB"] = " false "
 
 import json
 from datetime import datetime, timezone
@@ -163,6 +166,14 @@ with TestClient(main.app) as client:
         pass
     assert client.get("/api/runs").status_code == 401
     assert client.get("/api/runs", headers=AUTH).json() == []
+    assert client.get("/api/agents").status_code == 401
+    agent_config = client.get("/api/agents", headers=AUTH).json()
+    assert [agent["name"] for agent in agent_config["agents"]] == list(main.AGENTS)
+    assert agent_config["platform_flags"] == {
+        "ENABLE_IG": True,
+        "ENABLE_YT": True,
+        "ENABLE_FB": False,
+    }
     os.environ["API_ACCESS_TOKEN"] = "  t \r\n"
     assert client.get("/api/runs", headers=AUTH).status_code == 200
     os.environ["API_ACCESS_TOKEN"] = "t"
