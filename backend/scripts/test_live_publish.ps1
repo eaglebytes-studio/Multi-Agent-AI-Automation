@@ -76,6 +76,7 @@ $secureToken = $null
 $tokenPointer = [IntPtr]::Zero
 $token = $null
 $headers = $null
+$preflightInProgress = $false
 try {
     $secureToken = Read-Host -Prompt "API_ACCESS_TOKEN (input is hidden)" -AsSecureString
     if ($secureToken.Length -eq 0) {
@@ -85,6 +86,22 @@ try {
     $tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
     $token = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer)
     $headers = @{ Authorization = "Bearer $token" }
+
+    if (-not $DryRun) {
+        $preflightInProgress = $true
+        $agentConfig = Invoke-RestMethod `
+            -Method Get `
+            -Uri "$BaseUrl/api/agents" `
+            -Headers $headers `
+            -TimeoutSec 30
+        $preflightInProgress = $false
+
+        if ($null -eq $agentConfig -or $agentConfig.webhook_configured -ne $true) {
+            Write-Host "Live preflight blocked: GET /api/agents did not report webhook_configured=true. No POST /pipeline/run was sent; no new run was created." -ForegroundColor Yellow
+            return
+        }
+    }
+
     $body = ConvertTo-Json -InputObject $payload -Depth 10
     $response = Invoke-RestMethod `
         -Method Post `
@@ -95,6 +112,9 @@ try {
         -TimeoutSec 180
 }
 catch {
+    if ($preflightInProgress) {
+        throw "Webhook readiness preflight failed: $($_.Exception.Message)"
+    }
     throw "Pipeline request failed: $($_.Exception.Message)"
 }
 finally {
