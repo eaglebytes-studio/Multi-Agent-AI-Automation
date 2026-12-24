@@ -549,6 +549,7 @@ def list_agents():
             flag: _enabled_platform(platform)
             for platform, flag in PLATFORM_FLAGS.items()
         },
+        "webhook_configured": bool(agents.env("ACTIVEPIECES_WEBHOOK_URL")),
     }
 
 

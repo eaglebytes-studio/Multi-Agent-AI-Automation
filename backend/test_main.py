@@ -4,7 +4,7 @@ import tempfile
 
 os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL") or f"sqlite:///{tempfile.mkdtemp()}/test.db"
 for key in (
-    "GEMINI_API_KEY", "GROQ_API_KEY", "N8N_WEBHOOK_URL", "YOUTUBE_API_KEY",
+    "GEMINI_API_KEY", "GROQ_API_KEY", "N8N_WEBHOOK_URL", "ACTIVEPIECES_WEBHOOK_URL", "YOUTUBE_API_KEY",
     "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
     "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY",
 ):
@@ -174,6 +174,19 @@ with TestClient(main.app) as client:
         "ENABLE_YT": True,
         "ENABLE_FB": False,
     }
+    assert agent_config["webhook_configured"] is False
+
+    os.environ["N8N_WEBHOOK_URL"] = "https://n8n.invalid/secret-path"
+    assert client.get("/api/agents", headers=AUTH).json()["webhook_configured"] is False
+    os.environ["N8N_WEBHOOK_URL"] = ""
+    os.environ["ACTIVEPIECES_WEBHOOK_URL"] = " https://pieces.invalid/secret-path "
+    webhook_config = client.get("/api/agents", headers=AUTH).json()
+    assert webhook_config["webhook_configured"] is True
+    assert "secret-path" not in json.dumps(webhook_config)
+    os.environ["ACTIVEPIECES_WEBHOOK_URL"] = " \t "
+    assert client.get("/api/agents", headers=AUTH).json()["webhook_configured"] is False
+    os.environ["ACTIVEPIECES_WEBHOOK_URL"] = ""
+
     os.environ["API_ACCESS_TOKEN"] = "  t \r\n"
     assert client.get("/api/runs", headers=AUTH).status_code == 200
     os.environ["API_ACCESS_TOKEN"] = "t"

@@ -54,7 +54,7 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 
 All `/api/*` routes and `/pipeline/*` routes accept `Authorization: Bearer <API_ACCESS_TOKEN>` when a token is configured. The `/health` endpoint is public and checks database connectivity.
 
-`GET /api/agents` returns `{"agents":[...],"platform_flags":{"ENABLE_IG":true,"ENABLE_YT":true,"ENABLE_FB":true}}` on the currently verified Render deployment; the booleans reflect the running process environment and disclose no secret values.
+`GET /api/agents` returns the configured agents, `platform_flags`, and a `webhook_configured` boolean. The latter reflects whether the running process sees a non-empty `ACTIVEPIECES_WEBHOOK_URL` after trimming whitespace; the URL itself is never returned.
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
