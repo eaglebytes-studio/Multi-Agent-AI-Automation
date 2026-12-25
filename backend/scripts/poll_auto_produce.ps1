@@ -1,0 +1,63 @@
+﻿param(
+    [string]$BaseUrl = "https://multi-agent-api-vkeu.onrender.com",
+    [string]$Niche = "beginner home gardening",
+    [string]$Platform = "Instagram Reels",
+    [bool]$DryRun = $true
+)
+
+$secureToken = Read-Host -Prompt "API_ACCESS_TOKEN" -AsSecureString
+$tokenPtr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
+
+try {
+    $apiToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto($tokenPtr)
+    $headers = @{ Authorization = "Bearer $apiToken" }
+
+    $payload = [ordered]@{
+        niche           = $Niche
+        platform        = $Platform
+        dry_run         = $DryRun
+        idempotency_key = "dry-run-$([guid]::NewGuid().ToString('N'))"
+    }
+
+    $start = Invoke-RestMethod -Method Post `
+        -Uri "$BaseUrl/pipeline/auto-produce" `
+        -Headers $headers `
+        -ContentType "application/json" `
+        -Body ($payload | ConvertTo-Json -Depth 10)
+
+    $jobId = if ($start.job -and $start.job.job_id) { $start.job.job_id }
+             elseif ($start.job_id) { $start.job_id }
+             elseif ($start.id) { $start.id }
+             else { $null }
+
+    if ([string]::IsNullOrWhiteSpace($jobId)) {
+        throw "No job_id returned: $($start | ConvertTo-Json -Depth 5)"
+    }
+
+    Write-Host "Submitted job_id=$jobId"
+
+    for ($i = 0; $i -lt 30; $i++) {
+        $job = Invoke-RestMethod -Method Get `
+            -Uri "$BaseUrl/pipeline/auto-produce/$jobId" `
+            -Headers $headers
+
+        $state = if ($null -ne $job.status) { $job.status }
+                 elseif ($job.job -and $null -ne $job.job.status) { $job.job.status }
+                 else { $null }
+
+        Write-Host "[$i] status=$state"
+
+        if ($state -in @("completed", "failed", "succeeded", "error")) {
+            $job | ConvertTo-Json -Depth 10
+            break
+        }
+        Start-Sleep -Seconds 5
+    }
+}
+finally {
+    if ($tokenPtr -ne [IntPtr]::Zero) {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPtr)
+    }
+    $apiToken = $null
+    $headers = $null
+}
