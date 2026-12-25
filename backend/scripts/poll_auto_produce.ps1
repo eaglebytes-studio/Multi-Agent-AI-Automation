@@ -21,11 +21,12 @@ try {
         return
     }
 
+    $keyPrefix = if ($DryRun) { "dry-run" } else { "live" }
     $payload = [ordered]@{
         niche           = $Niche
         platform        = $Platform
         dry_run         = $DryRun
-        idempotency_key = "dry-run-$([guid]::NewGuid().ToString('N'))"
+        idempotency_key = "$keyPrefix-$([guid]::NewGuid().ToString('N'))"
     }
 
     $start = Invoke-RestMethod -Method Post `
@@ -46,9 +47,27 @@ try {
     Write-Host "Submitted job_id=$jobId"
 
     for ($i = 0; $i -lt 30; $i++) {
-        $job = Invoke-RestMethod -Method Get `
-            -Uri "$BaseUrl/pipeline/auto-produce/$jobId" `
-            -Headers $headers
+        $job = $null
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                $job = Invoke-RestMethod -Method Get `
+                    -Uri "$BaseUrl/pipeline/auto-produce/$jobId" `
+                    -Headers $headers `
+                    -ErrorAction Stop
+                break
+            }
+            catch {
+                if ($attempt -eq 3) {
+                    throw
+                }
+                Write-Warning "Poll request dropped (attempt $attempt/3); retrying shortly."
+                Start-Sleep -Seconds $attempt
+            }
+        }
+
+        if ($null -eq $job) {
+            throw "Polling failed without a job response."
+        }
 
         $state = if ($null -ne $job.status) { $job.status }
                  elseif ($job.job -and $null -ne $job.job.status) { $job.job.status }

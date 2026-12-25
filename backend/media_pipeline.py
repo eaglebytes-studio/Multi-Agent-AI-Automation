@@ -1,18 +1,25 @@
 """Opt-in adapters for speech, vertical scene images, FFmpeg assembly, and public upload."""
 import asyncio
 import importlib.util
+import logging
 import math
 import os
 import subprocess
 import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Iterator, Protocol
 
 import httpx
 
 import storage_pipeline
 
-MEDIA_TIMEOUT = httpx.Timeout(120, connect=15)
+log = logging.getLogger("media_pipeline")
+MEDIA_TIMEOUT_SECONDS = 120
+MEDIA_CONNECT_TIMEOUT_SECONDS = 15
+MEDIA_TIMEOUT = httpx.Timeout(MEDIA_TIMEOUT_SECONDS, connect=MEDIA_CONNECT_TIMEOUT_SECONDS)
+FFMPEG_TIMEOUT_SECONDS = 300
 TTS_REQUIRED_ENV = (
     "MEDIA_TTS_URL",
     "MEDIA_TTS_API_KEY",
@@ -37,6 +44,10 @@ UNSPLASH_API_URL = "https://api.unsplash.com/search/photos"
 class MediaPipelineError(Exception):
     """Raised when a configured media provider fails or returns unusable data."""
 
+    def __init__(self, message: str, *, stage: str | None = None):
+        super().__init__(message)
+        self.stage = stage
+
 
 class RenderResult(Protocol):
     status: str
@@ -46,6 +57,46 @@ class RenderResult(Protocol):
 
 class MediaRenderer(Protocol):
     def render(self, script: dict) -> dict: ...
+
+
+@contextmanager
+def _tracked_stage(stage: str, on_step: Callable[[str], None] | None) -> Iterator[None]:
+    timeout_seconds = FFMPEG_TIMEOUT_SECONDS if stage == "ffmpeg" else MEDIA_TIMEOUT_SECONDS
+    started = time.monotonic()
+    log.info("media_stage stage=%s event=start timeout_seconds=%s", stage, timeout_seconds)
+    try:
+        if on_step:
+            on_step(f"{stage}_start")
+        yield
+    except Exception as exc:
+        root_error = exc
+        while root_error.__cause__ is not None:
+            root_error = root_error.__cause__
+        if isinstance(root_error, subprocess.TimeoutExpired) or "timeout" in type(root_error).__name__.lower():
+            detail = "timeout"
+        elif isinstance(root_error, subprocess.CalledProcessError):
+            detail = f"exit_code={root_error.returncode}"
+        elif isinstance(exc, MediaPipelineError):
+            detail = str(exc)
+        else:
+            detail = type(root_error).__name__
+        log.error(
+            "media_stage stage=%s event=failed error=%s duration_ms=%s",
+            stage,
+            detail,
+            round((time.monotonic() - started) * 1000),
+        )
+        if isinstance(exc, MediaPipelineError) and exc.stage == stage:
+            raise
+        raise MediaPipelineError(f"{stage} failed ({detail})", stage=stage) from exc
+    else:
+        log.info(
+            "media_stage stage=%s event=done duration_ms=%s",
+            stage,
+            round((time.monotonic() - started) * 1000),
+        )
+        if on_step:
+            on_step(f"{stage}_done")
 
 
 def _has_env(names: tuple[str, ...]) -> bool:
@@ -114,12 +165,23 @@ def _headers(api_key: str) -> dict[str, str]:
 def _download(url: str, destination: Path) -> None:
     if not url.startswith("https://"):
         raise MediaPipelineError("Media provider returned a non-HTTPS asset URL")
+    bytes_written = 0
     try:
-        response = httpx.get(url, timeout=MEDIA_TIMEOUT)
-        response.raise_for_status()
-    except httpx.HTTPError as exc:
+        with httpx.stream("GET", url, timeout=MEDIA_TIMEOUT) as response:
+            response.raise_for_status()
+            with destination.open("wb") as asset_file:
+                for chunk in response.iter_bytes():
+                    asset_file.write(chunk)
+                    bytes_written += len(chunk)
+    except (httpx.HTTPError, OSError) as exc:
+        try:
+            destination.unlink()
+        except FileNotFoundError:
+            pass
         raise MediaPipelineError(f"Media asset download failed ({type(exc).__name__})") from exc
-    destination.write_bytes(response.content)
+    if not bytes_written:
+        destination.unlink(missing_ok=True)
+        raise MediaPipelineError("Media asset download returned an empty asset")
 
 
 def _stock_photo_query(prompt: str) -> str:
@@ -243,16 +305,18 @@ def _render_edge_tts(text: str, destination: Path) -> None:
     communicate = edge_tts.Communicate(
         text,
         voice,
-        connect_timeout=15,
-        receive_timeout=120,
+        connect_timeout=MEDIA_CONNECT_TIMEOUT_SECONDS,
+        receive_timeout=MEDIA_TIMEOUT_SECONDS,
         max_retries=2,
         retry_delay=1,
     )
     try:
         asyncio.run(asyncio.wait_for(communicate.save(str(destination)), timeout=MEDIA_TIMEOUT.read))
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, EdgeTTSException) as exc:
+        destination.unlink(missing_ok=True)
         raise MediaPipelineError(f"Edge TTS request failed ({type(exc).__name__})") from exc
     if not destination.is_file() or not destination.stat().st_size:
+        destination.unlink(missing_ok=True)
         raise MediaPipelineError("Edge TTS returned an empty audio file")
 
 
@@ -264,29 +328,36 @@ def _post_asset(
     *,
     url_field: str,
 ) -> None:
+    asset_url = None
+    bytes_written = 0
     try:
-        response = httpx.post(
+        with httpx.stream(
+            "POST",
             endpoint,
             headers=_headers(api_key),
             json=payload,
             timeout=MEDIA_TIMEOUT,
-        )
-        response.raise_for_status()
-    except httpx.HTTPError as exc:
+        ) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", "").lower()
+            if "application/json" in content_type:
+                try:
+                    asset_url = response.json()[url_field]
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise MediaPipelineError(f"Media provider response omitted {url_field}") from exc
+                if not isinstance(asset_url, str):
+                    raise MediaPipelineError(f"Media provider response has invalid {url_field}")
+            else:
+                with destination.open("wb") as asset_file:
+                    for chunk in response.iter_bytes():
+                        asset_file.write(chunk)
+                        bytes_written += len(chunk)
+    except (httpx.HTTPError, OSError) as exc:
         raise MediaPipelineError(f"Media provider request failed ({type(exc).__name__})") from exc
 
-    content_type = response.headers.get("content-type", "").lower()
-    if "application/json" in content_type:
-        try:
-            asset_url = response.json()[url_field]
-        except (ValueError, KeyError, TypeError) as exc:
-            raise MediaPipelineError(f"Media provider response omitted {url_field}") from exc
-        if not isinstance(asset_url, str):
-            raise MediaPipelineError(f"Media provider response has invalid {url_field}")
+    if asset_url is not None:
         _download(asset_url, destination)
-    elif response.content:
-        destination.write_bytes(response.content)
-    else:
+    elif not bytes_written:
         raise MediaPipelineError("Media provider returned an empty asset")
 
 
@@ -353,11 +424,13 @@ def build_ffmpeg_command(
         f"force_style='{subtitle_style}'[video]"
     )
     command.extend([
+        "-filter_complex_threads", "1",
         "-filter_complex", ";".join(filters),
         "-map", "[video]",
         "-map", f"{audio_index}:a:0",
         "-c:v", "libx264",
         "-preset", "veryfast",
+        "-threads", "1",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-shortest",
@@ -383,7 +456,14 @@ class ConfiguredMediaRenderer:
     def render(self, script: dict) -> dict:
         return self.render_with_uploader(script, storage_pipeline.get_uploader())
 
-    def render_with_uploader(self, script: dict, uploader, *, dry_run: bool = False) -> dict:
+    def render_with_uploader(
+        self,
+        script: dict,
+        uploader,
+        *,
+        dry_run: bool = False,
+        on_step: Callable[[str], None] | None = None,
+    ) -> dict:
         selected_tts = tts_provider()
         selected_visual = visual_provider()
         if selected_tts is None or selected_visual is None:
@@ -400,44 +480,48 @@ class ConfiguredMediaRenderer:
         with tempfile.TemporaryDirectory(prefix="shorts-media-") as workdir:
             folder = Path(workdir)
             audio_path = folder / ("voiceover.mp3" if selected_tts == "edge" else "voiceover.wav")
-            if selected_tts == "edge":
-                _render_edge_tts(script["voiceover"], audio_path)
-            else:
-                _post_asset(
-                    tts_url,
-                    tts_key,
-                    {"text": script["voiceover"], "format": "wav"},
-                    audio_path,
-                    url_field="audio_url",
-                )
+            with _tracked_stage("tts", on_step):
+                if selected_tts == "edge":
+                    _render_edge_tts(script["voiceover"], audio_path)
+                else:
+                    _post_asset(
+                        tts_url,
+                        tts_key,
+                        {"text": script["voiceover"], "format": "wav"},
+                        audio_path,
+                        url_field="audio_url",
+                    )
 
             scenes = script["scenes"]
             target_duration = min(45, max(30, math.ceil(len(script["voiceover"].split()) / 2.5)))
             scene_duration = target_duration / len(scenes)
             image_paths = []
-            for index, scene in enumerate(scenes, 1):
-                use_video_gen = selected_visual == "video_gen"
-                use_stock_photo = selected_visual in {"pexels", "unsplash"}
-                extension = ".mp4" if use_video_gen else ".jpg" if use_stock_photo else ".png"
-                image_path = folder / f"scene-{index:02}{extension}"
-                if selected_visual == "pexels":
-                    _download_pexels_photo(scene["visual"], image_path)
-                elif selected_visual == "unsplash":
-                    _download_unsplash_photo(scene["visual"], image_path)
-                else:
-                    _post_asset(
-                        video_gen_url if use_video_gen else visual_url,
-                        video_gen_key if use_video_gen else visual_key,
-                        {
-                            "prompt": scene["visual"],
-                            "aspect_ratio": "9:16",
-                            "format": "mp4" if use_video_gen else "png",
-                            "duration_seconds": scene_duration,
-                        },
-                        image_path,
-                        url_field="video_url" if use_video_gen else "image_url",
-                    )
-                image_paths.append(image_path)
+            with _tracked_stage("visuals", on_step):
+                for index, scene in enumerate(scenes, 1):
+                    if on_step:
+                        on_step("visuals_progress")
+                    use_video_gen = selected_visual == "video_gen"
+                    use_stock_photo = selected_visual in {"pexels", "unsplash"}
+                    extension = ".mp4" if use_video_gen else ".jpg" if use_stock_photo else ".png"
+                    image_path = folder / f"scene-{index:02}{extension}"
+                    if selected_visual == "pexels":
+                        _download_pexels_photo(scene["visual"], image_path)
+                    elif selected_visual == "unsplash":
+                        _download_unsplash_photo(scene["visual"], image_path)
+                    else:
+                        _post_asset(
+                            video_gen_url if use_video_gen else visual_url,
+                            video_gen_key if use_video_gen else visual_key,
+                            {
+                                "prompt": scene["visual"],
+                                "aspect_ratio": "9:16",
+                                "format": "mp4" if use_video_gen else "png",
+                                "duration_seconds": scene_duration,
+                            },
+                            image_path,
+                            url_field="video_url" if use_video_gen else "image_url",
+                        )
+                    image_paths.append(image_path)
 
             captions_path = folder / "captions.srt"
             write_captions(script, captions_path, scene_duration)
@@ -450,14 +534,22 @@ class ConfiguredMediaRenderer:
                 ffmpeg_bin=ffmpeg_bin,
                 scene_duration=scene_duration,
             )
-            try:
-                subprocess.run(command, check=True, capture_output=True, text=True, timeout=300)
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise MediaPipelineError(f"FFmpeg assembly failed ({type(exc).__name__})") from exc
+            with _tracked_stage("ffmpeg", on_step):
+                subprocess.run(
+                    command,
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=FFMPEG_TIMEOUT_SECONDS,
+                )
 
-            media_url = uploader.upload(output_path, script["title"], dry_run=dry_run)
-            if not isinstance(media_url, str) or not media_url.startswith("https://"):
-                raise MediaPipelineError("Media upload provider must return a public HTTPS media_url")
+            with _tracked_stage("upload", on_step):
+                media_url = uploader.upload(output_path, script["title"], dry_run=dry_run)
+                if not isinstance(media_url, str) or not media_url.startswith("https://"):
+                    raise MediaPipelineError(
+                        "Media upload provider must return a public HTTPS media_url",
+                        stage="upload",
+                    )
             return {
                 "status": "rendered",
                 "media_url": media_url,

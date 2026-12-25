@@ -1,8 +1,8 @@
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, create_engine, text
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, create_engine, text, update
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 load_dotenv()
@@ -97,3 +97,34 @@ class ProductionJob(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+def recover_stale_production_jobs(
+    *,
+    stale_after_seconds: int = 600,
+    now: datetime | None = None,
+    include_recent: bool = False,
+) -> int:
+    if stale_after_seconds < 1:
+        raise ValueError("stale_after_seconds must be positive")
+    current_time = now or utcnow()
+    if current_time.tzinfo is not None:
+        current_time = current_time.astimezone(timezone.utc).replace(tzinfo=None)
+    cutoff = current_time - timedelta(seconds=stale_after_seconds)
+    conditions = [
+        ProductionJob.status.in_(("researching", "scripting", "rendering", "simulating_media")),
+    ]
+    if not include_recent:
+        conditions.append(ProductionJob.updated_at < cutoff)
+    statement = (
+        update(ProductionJob)
+        .where(*conditions)
+        .values(
+            status="failed",
+            error_message="Job interrupted by server restart or render timeout",
+            updated_at=current_time,
+        )
+    )
+    with Session.begin() as session:
+        result = session.execute(statement)
+    return int(result.rowcount or 0)

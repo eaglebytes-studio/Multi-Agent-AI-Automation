@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import logging
 import os
@@ -7,7 +8,7 @@ import shutil
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Callable, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
@@ -21,7 +22,18 @@ import agents
 import media_pipeline
 import production_pipeline
 import storage_pipeline
-from db import IS_SQLITE, AgentRun, Base, ContentItem, PipelineRun, ProductionJob, Session, engine
+from db import (
+    IS_SQLITE,
+    AgentRun,
+    Base,
+    ContentItem,
+    PipelineRun,
+    ProductionJob,
+    Session,
+    engine,
+    recover_stale_production_jobs,
+    utcnow,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("app")
@@ -33,7 +45,49 @@ DEFAULT_ORIGINS = "https://multi-agent-ai-automation.vercel.app,https://frontend
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(engine)
-    yield
+    stale_after_seconds = _production_job_stale_seconds()
+    recovered = recover_stale_production_jobs(
+        stale_after_seconds=stale_after_seconds,
+        include_recent=True,
+    )
+    if recovered:
+        log.warning("production_reaper recovered=%s reason=stale_on_startup", recovered)
+    reaper = asyncio.create_task(_production_job_reaper(stale_after_seconds))
+    try:
+        yield
+    finally:
+        reaper.cancel()
+        try:
+            await reaper
+        except asyncio.CancelledError:
+            pass
+
+
+def _production_job_stale_seconds() -> int:
+    raw = os.getenv("PRODUCTION_JOB_STALE_SECONDS", "").strip() or "600"
+    try:
+        seconds = int(raw)
+    except ValueError as exc:
+        raise RuntimeError("PRODUCTION_JOB_STALE_SECONDS must be an integer") from exc
+    if not 60 <= seconds <= 86_400:
+        raise RuntimeError("PRODUCTION_JOB_STALE_SECONDS must be between 60 and 86400")
+    return seconds
+
+
+async def _production_job_reaper(stale_after_seconds: int) -> None:
+    interval_seconds = min(60, max(10, stale_after_seconds // 4))
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            recovered = await asyncio.to_thread(
+                recover_stale_production_jobs,
+                stale_after_seconds=stale_after_seconds,
+            )
+        except Exception as exc:
+            log.error("production_reaper event=error error_type=%s", type(exc).__name__)
+            continue
+        if recovered:
+            log.warning("production_reaper recovered=%s reason=stale_timeout", recovered)
 
 
 app = FastAPI(title="Multi-Agent AI Automation", lifespan=lifespan)
@@ -289,6 +343,7 @@ def _handoff_produced_video(
     platform: str,
     publish_at: datetime | None,
     production: dict,
+    on_step: Callable[[str], None] | None = None,
 ) -> dict:
     if not _enabled_platform(platform):
         return {"dispatch_status": "skipped", "dispatch_reason": f"{PLATFORM_FLAGS[platform]} is disabled."}
@@ -366,18 +421,20 @@ def _handoff_produced_video(
             dispatch_reason=f"Hook score {production['hook_score']} is below the required threshold of 70.",
         )
 
-    payload = _activepieces_payload(
-        content_item_id=content_item_id,
-        idempotency_key=idempotency_key,
-        topic_hash=topic_hash,
-        platform=platform,
-        script=production["script"],
-        media_url=production["media_url"],
-        publish_at=publish_at,
-        dry_run=False,
-        hook_score=production["hook_score"],
-    )
     try:
+        if on_step:
+            on_step("webhook_start")
+        payload = _activepieces_payload(
+            content_item_id=content_item_id,
+            idempotency_key=idempotency_key,
+            topic_hash=topic_hash,
+            platform=platform,
+            script=production["script"],
+            media_url=production["media_url"],
+            publish_at=publish_at,
+            dry_run=False,
+            hook_score=production["hook_score"],
+        )
         response = agents.send_to_activepieces(payload, webhook_url)
         response = response if isinstance(response, dict) else {}
         external_post_id = response.get("external_post_id")
@@ -394,6 +451,8 @@ def _handoff_produced_video(
             else:
                 run.status = "dispatched"
             db.commit()
+        if on_step:
+            on_step("webhook_done")
         return _pipeline_response(
             run,
             dry_run=False,
@@ -402,22 +461,18 @@ def _handoff_produced_video(
             webhook_dispatched=True,
             dispatch_status="sent",
         )
-    except agents.AgentError as exc:
-        log.error("Auto-production job %s Activepieces handoff failed: %s", job_id, exc)
+    except Exception as exc:
+        log.error(
+            "production_stage job_id=%s stage=webhook event=failed error_type=%s",
+            job_id,
+            type(exc).__name__,
+        )
         with Session() as db:
             run = db.get(PipelineRun, run_id)
             run.video_url = production["media_url"]
             run.status = "failed"
             db.commit()
-        return _pipeline_response(
-            run,
-            dry_run=False,
-            retries_used=production["retries_used"],
-            deduplicated=False,
-            webhook_dispatched=False,
-            dispatch_status="failed",
-            dispatch_reason=str(exc),
-        )
+        raise
 
 
 def _run_production_job(job_id: int) -> None:
@@ -432,13 +487,46 @@ def _run_production_job(job_id: int) -> None:
         idempotency_key = job.idempotency_key
         publish_at = job.publish_at
 
+    current_stage = {"name": "researching"}
+
+    def mark_progress(event: str, *, status: str | None = None) -> None:
+        stage_name, separator, event_name = event.rpartition("_")
+        if not separator:
+            stage_name, event_name = event, "start"
+        current_stage["name"] = stage_name
+        if stage_name == "webhook":
+            log.info(
+                "production_stage job_id=%s stage=%s event=%s timeout_seconds=%s",
+                job_id,
+                stage_name,
+                event_name,
+                agents.N8N_TIMEOUT.read,
+            )
+        else:
+            log.info(
+                "production_stage job_id=%s stage=%s event=%s",
+                job_id,
+                stage_name,
+                event_name,
+            )
+        updates = {"updated_at": utcnow()}
+        if status:
+            updates["status"] = status
+        _update_production_job(job_id, **updates)
+
+    def mark_pipeline_stage(status: str) -> None:
+        current_stage["name"] = status
+        log.info("production_stage job_id=%s stage=%s event=start", job_id, status)
+        _update_production_job(job_id, status=status, updated_at=utcnow())
+
     try:
         production = production_pipeline.run_production(
             niche,
             platform,
             dry_run=dry_run,
-            on_stage=lambda status: _update_production_job(job_id, status=status),
+            on_stage=mark_pipeline_stage,
             hook_scorer=_score_hook,
+            on_step=lambda event: mark_progress(event, status="rendering"),
         )
         result = {
             "selected_topic": production["selected_topic"],
@@ -460,6 +548,7 @@ def _run_production_job(job_id: int) -> None:
                 platform=platform,
                 publish_at=publish_at,
                 production=production,
+                on_step=lambda event: mark_progress(event, status="rendering"),
             )
         )
         result["handoff"] = handoff
@@ -474,7 +563,7 @@ def _run_production_job(job_id: int) -> None:
             error_message=None,
         )
     except production_pipeline.HookValidationError as exc:
-        log.warning("Production job %s failed hook validation: %s", job_id, exc)
+        log.warning("production_job job_id=%s stage=scripting event=hook_failed", job_id)
         _update_production_job(
             job_id,
             status="hook_failed",
@@ -482,11 +571,39 @@ def _run_production_job(job_id: int) -> None:
             error_message=str(exc),
         )
     except Exception as exc:
-        log.exception("Production job %s failed", job_id)
+        stage = getattr(exc, "stage", None) or current_stage["name"]
+        if (
+            isinstance(exc, TimeoutError)
+            or "timeout" in type(exc).__name__.lower()
+            or isinstance(exc, agents.AgentError) and exc.status == 504
+        ):
+            error_message = f"{stage} timed out"
+        elif isinstance(
+            exc,
+            (
+                media_pipeline.MediaPipelineError,
+                production_pipeline.ProductionError,
+                storage_pipeline.StorageError,
+            ),
+        ):
+            detail = str(exc).strip()
+            error_message = (
+                detail
+                if detail.lower().startswith(f"{stage.lower()} ")
+                else f"{stage} failed: {detail}"
+            )[:240]
+        else:
+            error_message = f"{stage} failed ({type(exc).__name__})"
+        log.error(
+            "production_job job_id=%s stage=%s event=failed error_type=%s",
+            job_id,
+            stage,
+            type(exc).__name__,
+        )
         _update_production_job(
             job_id,
             status="failed",
-            error_message=f"Production failed ({type(exc).__name__}): {exc}",
+            error_message=error_message,
         )
 
 

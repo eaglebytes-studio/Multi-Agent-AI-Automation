@@ -1,5 +1,6 @@
 """Provider-driven research, script, media, and upload orchestration."""
 import json
+import logging
 import tempfile
 from pathlib import Path
 from typing import Callable, Protocol
@@ -8,6 +9,8 @@ from urllib.parse import urlparse
 import agents
 import media_pipeline
 import storage_pipeline
+
+log = logging.getLogger("production_pipeline")
 
 
 class ProductionError(Exception):
@@ -183,9 +186,9 @@ class DryRunMediaProducer:
 
 
 class ConfiguredMediaProducer:
-    def render_and_upload(self, script: dict, uploader) -> dict:
+    def render_and_upload(self, script: dict, uploader, *, on_step: Callable[[str], None] | None = None) -> dict:
         renderer = media_pipeline.ConfiguredMediaRenderer()
-        return renderer.render_with_uploader(script, uploader)
+        return renderer.render_with_uploader(script, uploader, on_step=on_step)
 
 
 def _validate_public_mp4_url(value: object) -> str:
@@ -204,12 +207,14 @@ def run_production(
     dry_run: bool,
     on_stage: Callable[[str], None] | None = None,
     hook_scorer: Callable[[str], int] | None = None,
+    on_step: Callable[[str], None] | None = None,
     research_provider: ResearchProvider | None = None,
     script_provider: ScriptProvider | None = None,
     media_producer: MediaProducer | None = None,
     uploader=None,
 ) -> dict:
     def stage(name: str) -> None:
+        log.info("production_stage stage=%s event=start", name)
         if on_stage is not None:
             on_stage(name)
 
@@ -224,6 +229,7 @@ def run_production(
 
     stage("researching")
     research = research_provider.research(niche, platform)
+    log.info("production_stage stage=researching event=done")
     selected_topic = research["selected_topic"]
     stage("scripting")
     retries_used = 0
@@ -237,8 +243,14 @@ def run_production(
             break
     else:
         raise HookValidationError(hook_score, retries_used)
-    stage("rendering" if not dry_run else "simulating_media")
-    media = media_producer.render_and_upload(script, uploader)
+    log.info("production_stage stage=scripting event=done")
+    media_stage = "rendering" if not dry_run else "simulating_media"
+    stage(media_stage)
+    if isinstance(media_producer, ConfiguredMediaProducer):
+        media = media_producer.render_and_upload(script, uploader, on_step=on_step)
+    else:
+        media = media_producer.render_and_upload(script, uploader)
+    log.info("production_stage stage=%s event=done", media_stage)
     media_url = _validate_public_mp4_url(media.get("media_url"))
     return {
         "selected_topic": selected_topic,

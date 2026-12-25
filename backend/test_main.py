@@ -9,16 +9,20 @@ for key in (
     "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
     "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY", "UNSPLASH_ACCESS_KEY",
+    "PRODUCTION_JOB_STALE_SECONDS",
 ):
     os.environ[key] = ""
+os.environ["PRODUCTION_JOB_STALE_SECONDS"] = "600"
 os.environ["API_ACCESS_TOKEN"] = "t"
 os.environ["ENABLE_IG"] = " TRUE "
 os.environ["ENABLE_YT"] = " YeS "
 os.environ["ENABLE_FB"] = " false "
 
 import json
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import subprocess
 
 import httpx
 from fastapi.testclient import TestClient
@@ -171,24 +175,38 @@ for key in (
     os.environ[key] = ""
 os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
 
+
+@contextmanager
+def mock_stream_response(response):
+    yield response
+
+
 real_httpx_get = httpx.get
+real_httpx_stream = httpx.stream
 pexels_calls = []
 
 
 def mock_pexels_get(url, **kwargs):
     pexels_calls.append((url, kwargs))
-    if url == media_pipeline.PEXELS_API_URL:
-        return httpx.Response(200, json={
-            "photos": [{
-                "width": 1200,
-                "height": 1800,
-                "src": {"portrait": "https://images.pexels.invalid/portrait.jpg"},
-            }],
-        }, request=httpx.Request("GET", url))
-    return httpx.Response(200, content=b"mock-jpeg", request=httpx.Request("GET", url))
+    return httpx.Response(200, json={
+        "photos": [{
+            "width": 1200,
+            "height": 1800,
+            "src": {"portrait": "https://images.pexels.invalid/portrait.jpg"},
+        }],
+    }, request=httpx.Request("GET", url))
+
+
+def mock_pexels_stream(method, url, **kwargs):
+    return mock_stream_response(httpx.Response(
+        200,
+        content=b"mock-jpeg",
+        request=httpx.Request(method, url),
+    ))
 
 
 httpx.get = mock_pexels_get
+httpx.stream = mock_pexels_stream
 try:
     with tempfile.TemporaryDirectory() as workdir:
         photo_path = Path(workdir) / "scene.jpg"
@@ -198,9 +216,11 @@ try:
     assert pexels_calls[0][1]["params"]["orientation"] == "portrait"
 finally:
     httpx.get = real_httpx_get
+    httpx.stream = real_httpx_stream
 
 real_httpx_get = httpx.get
 unsplash_calls = []
+unsplash_stream_calls = []
 
 
 def mock_unsplash_get(url, **kwargs):
@@ -217,10 +237,20 @@ def mock_unsplash_get(url, **kwargs):
         }, request=httpx.Request("GET", url))
     if url == "https://api.unsplash.com/photos/portrait-photo/download":
         return httpx.Response(200, json={}, request=httpx.Request("GET", url))
-    return httpx.Response(200, content=b"mock-unsplash-jpeg", request=httpx.Request("GET", url))
+    raise AssertionError(f"Unexpected Unsplash API request: {url}")
+
+
+def mock_unsplash_stream(method, url, **kwargs):
+    unsplash_stream_calls.append((method, url, kwargs))
+    return mock_stream_response(httpx.Response(
+        200,
+        content=b"mock-unsplash-jpeg",
+        request=httpx.Request(method, url),
+    ))
 
 
 httpx.get = mock_unsplash_get
+httpx.stream = mock_unsplash_stream
 os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
 try:
     with tempfile.TemporaryDirectory() as workdir:
@@ -232,9 +262,10 @@ try:
     assert search_kwargs["headers"]["Authorization"] == "Client-ID mock-unsplash-key"
     assert search_kwargs["params"]["orientation"] == "portrait"
     assert unsplash_calls[1][0] == "https://api.unsplash.com/photos/portrait-photo/download"
-    assert unsplash_calls[2][0] == "https://images.unsplash.invalid/photo.jpg"
+    assert unsplash_stream_calls[0][1] == "https://images.unsplash.invalid/photo.jpg"
 finally:
     httpx.get = real_httpx_get
+    httpx.stream = real_httpx_stream
     os.environ["UNSPLASH_ACCESS_KEY"] = ""
 
 real_edge_tts_configured = media_pipeline.edge_tts_is_configured
@@ -298,6 +329,66 @@ finally:
     os.environ["PEXELS_API_KEY"] = ""
     os.environ["UNSPLASH_ACCESS_KEY"] = ""
 
+real_temporary_directory = tempfile.TemporaryDirectory
+real_edge_renderer = media_pipeline._render_edge_tts
+real_pexels_renderer = media_pipeline._download_pexels_photo
+real_subprocess_run = media_pipeline.subprocess.run
+temporary_paths = []
+
+
+class TrackingTemporaryDirectory(real_temporary_directory):
+    def __enter__(self):
+        path = super().__enter__()
+        temporary_paths.append(Path(path))
+        return path
+
+
+def failing_edge_render(text, destination):
+    Path(destination).write_bytes(b"partial-mp3")
+    raise media_pipeline.MediaPipelineError("edge TTS request failed (TimeoutError)", stage="tts")
+
+
+def successful_edge_render(text, destination):
+    Path(destination).write_bytes(b"mock-mp3")
+
+
+def successful_pexels_render(prompt, destination):
+    Path(destination).write_bytes(b"mock-jpeg")
+
+
+def failing_ffmpeg(command, **kwargs):
+    raise subprocess.CalledProcessError(7, command)
+
+
+media_pipeline.tempfile.TemporaryDirectory = TrackingTemporaryDirectory
+media_pipeline._render_edge_tts = failing_edge_render
+os.environ["TTS_PROVIDER"] = "edge"
+os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
+try:
+    try:
+        media_pipeline.ConfiguredMediaRenderer().render_with_uploader(SCRIPT, MockLiveUploader())
+        raise AssertionError("Edge TTS failure was not raised")
+    except media_pipeline.MediaPipelineError as exc:
+        assert exc.stage == "tts"
+    assert temporary_paths[-1].exists() is False
+
+    media_pipeline._render_edge_tts = successful_edge_render
+    media_pipeline._download_pexels_photo = successful_pexels_render
+    media_pipeline.subprocess.run = failing_ffmpeg
+    try:
+        media_pipeline.ConfiguredMediaRenderer().render_with_uploader(SCRIPT, MockLiveUploader())
+        raise AssertionError("FFmpeg non-zero exit was not raised")
+    except media_pipeline.MediaPipelineError as exc:
+        assert exc.stage == "ffmpeg" and "exit_code=7" in str(exc)
+    assert temporary_paths[-1].exists() is False
+finally:
+    media_pipeline.tempfile.TemporaryDirectory = real_temporary_directory
+    media_pipeline._render_edge_tts = real_edge_renderer
+    media_pipeline._download_pexels_photo = real_pexels_renderer
+    media_pipeline.subprocess.run = real_subprocess_run
+    os.environ["TTS_PROVIDER"] = ""
+    os.environ["PEXELS_API_KEY"] = ""
+
 real_cloudinary_post = httpx.post
 cloudinary_results = ["https://res.cloudinary.com/mock/video/upload/v1/generated.mp4"]
 
@@ -343,11 +434,76 @@ def reply(status, payload):
 
 
 real_post = httpx.post
+db.Base.metadata.create_all(db.engine)
+assert main._production_job_stale_seconds() == 600
+os.environ["PRODUCTION_JOB_STALE_SECONDS"] = ""
+assert main._production_job_stale_seconds() == 600
+os.environ["PRODUCTION_JOB_STALE_SECONDS"] = "600"
+with db.Session() as session:
+    stale_job = db.ProductionJob(
+        idempotency_key="stale-rendering-startup",
+        niche="stale recovery test",
+        platform="YouTube Shorts",
+        dry_run=False,
+        status="rendering",
+        updated_at=db.utcnow() - timedelta(hours=1),
+    )
+    recent_job = db.ProductionJob(
+        idempotency_key="recent-rendering-startup",
+        niche="recent active job interrupted by startup",
+        platform="YouTube Shorts",
+        dry_run=False,
+        status="rendering",
+        updated_at=db.utcnow() - timedelta(seconds=30),
+    )
+    session.add_all((stale_job, recent_job))
+    session.commit()
+
 with TestClient(main.app) as client:
     def run(agent, **body):
         return client.post(f"/api/agents/{agent}/run", json=body, headers=AUTH)
 
     assert client.get("/health").json() == {"status": "ok", "database": "connected"}
+    with db.Session() as session:
+        recovered_job = session.query(db.ProductionJob).filter_by(
+            idempotency_key="stale-rendering-startup"
+        ).one()
+        recent_job = session.query(db.ProductionJob).filter_by(
+            idempotency_key="recent-rendering-startup"
+        ).one()
+        assert recovered_job.status == "failed"
+        assert recovered_job.error_message == "Job interrupted by server restart or render timeout"
+        assert recent_job.status == "failed"
+        assert recent_job.error_message == "Job interrupted by server restart or render timeout"
+
+    timeout_now = db.utcnow()
+    with db.Session() as session:
+        timed_out_job = db.ProductionJob(
+            idempotency_key="stale-rendering-reaper",
+            niche="stale job reaper test",
+            platform="YouTube Shorts",
+            dry_run=False,
+            status="rendering",
+            updated_at=timeout_now - timedelta(minutes=11),
+        )
+        fresh_job = db.ProductionJob(
+            idempotency_key="fresh-rendering-reaper",
+            niche="fresh job reaper test",
+            platform="YouTube Shorts",
+            dry_run=False,
+            status="rendering",
+            updated_at=timeout_now - timedelta(seconds=30),
+        )
+        session.add_all((timed_out_job, fresh_job))
+        session.commit()
+    assert db.recover_stale_production_jobs(stale_after_seconds=600, now=timeout_now) == 1
+    with db.Session() as session:
+        assert session.query(db.ProductionJob).filter_by(
+            idempotency_key="stale-rendering-reaper"
+        ).one().status == "failed"
+        assert session.query(db.ProductionJob).filter_by(
+            idempotency_key="fresh-rendering-reaper"
+        ).one().status == "rendering"
     columns = inspect(db.engine).get_columns("pipeline_runs")
     assert [column["name"] for column in columns] == [
         "id", "idempotency_key", "topic_hash", "platform", "hook_score", "video_url",
@@ -797,7 +953,7 @@ with TestClient(main.app) as client:
     production_pipeline.LiveScriptProvider.create_script = lambda self, topic, platform, research: agents.parse_script(
         json.dumps({**SCRIPT, "title": "Mocked Live Pipeline"})
     )
-    production_pipeline.ConfiguredMediaProducer.render_and_upload = lambda self, script, uploader: {
+    production_pipeline.ConfiguredMediaProducer.render_and_upload = lambda self, script, uploader, *, on_step=None: {
         "status": "rendered",
         "media_url": "https://cdn.example.test/mock-live-production.mp4",
         "duration_seconds": 36,
@@ -824,6 +980,51 @@ with TestClient(main.app) as client:
     assert live_handoff_payloads[0][0]["dry_run"] is False
     assert live_handoff_payloads[0][0]["media_url"].endswith(".mp4")
     assert live_handoff_payloads[0][1] == "https://pieces.invalid/preflight"
+
+    def create_failure_job(key):
+        with db.Session() as session:
+            job = db.ProductionJob(
+                idempotency_key=key,
+                niche="mocked stage failure",
+                platform="YouTube Shorts",
+                dry_run=False,
+                status="rendering",
+            )
+            session.add(job)
+            session.commit()
+            return job.id
+
+    original_run_production = production_pipeline.run_production
+
+    def run_until_stage_failure(stage, failure):
+        def fake_run_production(*args, on_stage, on_step, **kwargs):
+            on_stage("rendering")
+            on_step(f"{stage}_start")
+            raise failure
+
+        job_id = create_failure_job(f"{stage}-stage-failure")
+        production_pipeline.run_production = fake_run_production
+        try:
+            original_production_worker(job_id)
+        finally:
+            production_pipeline.run_production = original_run_production
+        return job_id
+
+    ffmpeg_failure_id = run_until_stage_failure(
+        "ffmpeg",
+        media_pipeline.MediaPipelineError("ffmpeg failed (exit_code=1)", stage="ffmpeg"),
+    )
+    with db.Session() as session:
+        failed_ffmpeg_job = session.get(db.ProductionJob, ffmpeg_failure_id)
+        assert failed_ffmpeg_job.status == "failed"
+        assert failed_ffmpeg_job.error_message == "ffmpeg failed (exit_code=1)"
+
+    tts_timeout_id = run_until_stage_failure("tts", TimeoutError("do not expose token=secret"))
+    with db.Session() as session:
+        failed_tts_job = session.get(db.ProductionJob, tts_timeout_id)
+        assert failed_tts_job.status == "failed"
+        assert failed_tts_job.error_message == "tts timed out"
+        assert "secret" not in failed_tts_job.error_message
 
     os.environ["ENABLE_IG"] = "false"
     disabled_platform_response = client.post("/pipeline/auto-produce", json={

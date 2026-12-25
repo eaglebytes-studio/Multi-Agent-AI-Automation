@@ -65,6 +65,8 @@ services:
         sync: false
       - key: FFMPEG_BIN
         value: ffmpeg
+      - key: PRODUCTION_JOB_STALE_SECONDS
+        sync: false
       - key: API_ACCESS_TOKEN
         generateValue: true
       - key: CORS_ORIGINS
