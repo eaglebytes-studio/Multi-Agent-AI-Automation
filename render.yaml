@@ -29,6 +29,7 @@ services:
         value: "true"
       - key: ENABLE_FB
         value: "true"
+      # Required adapter pairs for live auto-production; choose visuals or video generation.
       - key: MEDIA_TTS_URL
         sync: false
       - key: MEDIA_TTS_API_KEY
@@ -41,6 +42,7 @@ services:
         sync: false
       - key: VIDEO_GEN_API_KEY
         sync: false
+      # Configure CLOUDINARY_URL or the Cloudinary credential trio; legacy upload is an alternative.
       - key: CLOUDINARY_URL
         sync: false
       - key: CLOUDINARY_CLOUD_NAME

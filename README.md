@@ -185,6 +185,28 @@ Viral discovery is advisory: ranked reference metadata and, when available, Gemi
 
 Dry-run is deliberately side-effect-free: it uses mock research and script providers, simulates render/upload with a non-publishable `https://dry-run.invalid/...mp4` URL, and does not create a `pipeline_runs` record or call Activepieces. Live mode must be explicitly requested with `dry_run: false`; before queuing it requires the selected platform flag, the Activepieces webhook, configured TTS plus visuals or video generation, a public-storage adapter, and FFmpeg. Live mode may publish through Activepieces. Persisted job data survives process restarts, but execution uses in-process FastAPI `BackgroundTasks` and can be interrupted by a restart; use a durable worker queue for restart-safe execution.
 
+For live-provider setup, use these exact variable groups in `backend/.env` or Render → Environment:
+
+```dotenv
+# Choose one storage option:
+CLOUDINARY_URL=cloudinary://<api_key>:<api_secret>@<cloud_name>
+# Or use all three: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET
+# Or use both legacy adapter variables: MEDIA_UPLOAD_URL, MEDIA_UPLOAD_API_KEY
+
+# Required TTS pair:
+MEDIA_TTS_URL=https://<your-tts-provider>/speech
+MEDIA_TTS_API_KEY=<your-tts-api-key>
+
+# Choose one visual-generation pair:
+MEDIA_VISUAL_URL=https://<your-image-provider>/images
+MEDIA_VISUAL_API_KEY=<your-image-api-key>
+# Or use both video-generation variables instead:
+VIDEO_GEN_URL=https://<your-video-provider>/generate
+VIDEO_GEN_API_KEY=<your-video-api-key>
+```
+
+The Cloudinary `CLOUDINARY_URL` form is an alternative to the three individual Cloudinary variables, not an additional requirement. Likewise, `MEDIA_VISUAL_*` and `VIDEO_GEN_*` are alternatives; configure both pairs only if you intend to use both. The adapters are generic HTTP interfaces, not preconfigured vendor integrations. In Render, these variables are declared `sync: false`, so set their values in the dashboard. Authenticated `GET /api/production-status` returns a `missing` array: each component lists its `required_env` alternatives and the currently `missing_env` names. Live-mode 503 responses use the same structure alongside `detail`.
+
 Example safe request:
 
 ```json

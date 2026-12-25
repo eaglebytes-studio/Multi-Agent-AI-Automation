@@ -77,6 +77,42 @@ class MockResearchProvider:
         }
 
 
+def _dry_run_title(topic: str) -> tuple[str, bool]:
+    words = topic.strip().split()
+    title_words = [
+        word if word.isupper() and len(word) <= 4 else word.capitalize()
+        for word in words
+    ]
+    selected = []
+    for word in title_words:
+        candidate = " ".join((*selected, word))
+        if len(candidate) > 30:
+            break
+        selected.append(word)
+    was_truncated = len(selected) < len(title_words)
+    if was_truncated and selected and selected[-1].lower() in {
+        "a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "with",
+    }:
+        selected.pop()
+    if not selected:
+        return "Quick Topic Guide", was_truncated
+    return f"{' '.join(selected)} Guide", was_truncated
+
+
+def _align_scene_voiceovers(script: dict) -> None:
+    warnings = set(script.get("normalization_warnings", []))
+    if not warnings.intersection({"voiceover_defaulted", "voiceover_truncated"}):
+        return
+    scenes = script.get("scenes", [])
+    words = script.get("voiceover", "").split()
+    if not scenes or not words:
+        return
+    for index, scene in enumerate(scenes):
+        start = index * len(words) // len(scenes)
+        end = (index + 1) * len(words) // len(scenes)
+        scene["voiceover"] = " ".join(words[start:end])
+
+
 class LiveScriptProvider:
     def create_script(self, topic: str, platform: str, research: dict) -> dict:
         video_context = dict(research.get("video_context") or {})
@@ -94,8 +130,9 @@ class LiveScriptProvider:
 
 class MockScriptProvider:
     def create_script(self, topic: str, platform: str, research: dict) -> dict:
+        title, title_was_truncated = _dry_run_title(topic)
         script = {
-            "title": f"{topic[:30]} Guide",
+            "title": title,
             "hook": "Try this simple three-step approach.",
             "voiceover": (
                 f"Start with {topic}. First, choose one small result you want to achieve and remove "
@@ -126,7 +163,11 @@ class MockScriptProvider:
             "hashtags": ["#Shorts", "#CreatorTips", "#QuickLearn", "#VideoTips"],
             "pinned_comment": "Which step will you try first?",
         }
-        return agents.parse_script(json.dumps(script))
+        normalized = agents.parse_script(json.dumps(script))
+        if title_was_truncated:
+            normalized["normalization_warnings"].append("title_truncated")
+        _align_scene_voiceovers(normalized)
+        return normalized
 
 
 class DryRunMediaProducer:

@@ -119,6 +119,21 @@ os.environ["GEMINI_API_KEY"] = ""
 dry_media = media_pipeline.get_renderer().render({"scenes": [{}]})
 assert dry_media["status"] == "ready_for_media" and dry_media["media_url"] is None
 assert dry_media["dry_run"] is True
+dry_run_script_provider = production_pipeline.MockScriptProvider()
+polished_script = dry_run_script_provider.create_script(
+    "beginner home gardening in three useful steps",
+    "Instagram Reels",
+    {},
+)
+assert polished_script["title"] == "Beginner Home Gardening Guide"
+assert "title_truncated" in polished_script["normalization_warnings"]
+long_topic_script = dry_run_script_provider.create_script(
+    " ".join(["gardening"] * 40),
+    "Instagram Reels",
+    {},
+)
+assert "voiceover_truncated" in long_topic_script["normalization_warnings"]
+assert " ".join(scene["voiceover"] for scene in long_topic_script["scenes"]) == long_topic_script["voiceover"]
 ffmpeg_command = media_pipeline.build_ffmpeg_command(
     [Path("scene.png")],
     Path("voice.wav"),
@@ -185,7 +200,25 @@ with TestClient(main.app) as client:
         "ENABLE_FB": False,
     }
     assert agent_config["webhook_configured"] is False
-    assert client.get("/api/production-status", headers=AUTH).json()["storage_configured"] is False
+    initial_production_status = client.get("/api/production-status", headers=AUTH).json()
+    assert initial_production_status["storage_configured"] is False
+    missing_by_component = {
+        item["component"]: item for item in initial_production_status["missing"]
+    }
+    assert missing_by_component["storage"]["options"][0]["required_env"] == ["CLOUDINARY_URL"]
+    assert missing_by_component["storage"]["options"][1]["required_env"] == [
+        "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
+    ]
+    assert missing_by_component["storage"]["options"][2]["required_env"] == [
+        "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY",
+    ]
+    assert missing_by_component["tts"]["options"][0]["required_env"] == [
+        "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY",
+    ]
+    assert [option["required_env"] for option in missing_by_component["visuals_or_video"]["options"]] == [
+        ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
+        ["VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"],
+    ]
     assert client.get("/api/production-status").status_code == 401
 
     os.environ["N8N_WEBHOOK_URL"] = "https://n8n.invalid/secret-path"
@@ -461,5 +494,76 @@ with TestClient(main.app) as client:
     storage_pipeline.get_uploader = real_get_uploader
     production_pipeline.DryRunMediaProducer.render_and_upload = real_dry_run_render
     agents.send_to_activepieces = real_send_to_activepieces
+
+    original_ffmpeg_available = main._ffmpeg_available
+    original_production_worker = main._run_production_job
+    original_send_to_activepieces = agents.send_to_activepieces
+    main._ffmpeg_available = lambda: True
+    os.environ["ACTIVEPIECES_WEBHOOK_URL"] = "https://pieces.invalid/preflight"
+    os.environ["ENABLE_IG"] = "true"
+    os.environ["GEMINI_API_KEY"] = "mock-research-key"
+    preflight_response = client.post("/pipeline/auto-produce", json={
+        "niche": "preflight-only topic",
+        "platform": "Instagram Reels",
+        "idempotency_key": "missing-provider-preflight",
+        "dry_run": False,
+    }, headers=AUTH)
+    assert preflight_response.status_code == 503
+    preflight_body = preflight_response.json()
+    assert "configure one option" in preflight_body["detail"].lower()
+    preflight_missing = {
+        item["component"]: item for item in preflight_body["missing"]
+    }
+    assert set(preflight_missing) == {"storage", "tts", "visuals_or_video"}
+    assert preflight_missing["storage"]["options"][0]["missing_env"] == ["CLOUDINARY_URL"]
+    assert preflight_missing["tts"]["options"][0]["missing_env"] == [
+        "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY",
+    ]
+    with db.Session() as session:
+        assert session.query(db.ProductionJob).filter_by(
+            idempotency_key="missing-provider-preflight"
+        ).count() == 0
+
+    os.environ["CLOUDINARY_CLOUD_NAME"] = "mock-cloud"
+    os.environ["CLOUDINARY_API_KEY"] = "mock-key"
+    os.environ["CLOUDINARY_API_SECRET"] = "mock-secret"
+    os.environ["MEDIA_TTS_URL"] = "https://tts.example.test/speech"
+    os.environ["MEDIA_TTS_API_KEY"] = "mock-tts-key"
+    os.environ["MEDIA_VISUAL_URL"] = "https://visual.example.test/image"
+    os.environ["MEDIA_VISUAL_API_KEY"] = "mock-visual-key"
+    ready_status = client.get("/api/production-status", headers=AUTH).json()
+    assert ready_status["production_configured"] is True
+    assert ready_status["missing"] == []
+
+    queued_live_jobs = []
+    main._run_production_job = lambda job_id: queued_live_jobs.append(job_id)
+    agents.send_to_activepieces = lambda *args, **kwargs: (_ for _ in ()).throw(
+        AssertionError("Readiness-only request must not call Activepieces")
+    )
+    live_ready_response = client.post("/pipeline/auto-produce", json={
+        "niche": "preflight-only topic",
+        "platform": "Instagram Reels",
+        "idempotency_key": "ready-provider-preflight",
+        "dry_run": False,
+    }, headers=AUTH)
+    assert live_ready_response.status_code == 200
+    ready_job = live_ready_response.json()["job"]
+    assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
+
+    os.environ["ENABLE_IG"] = "false"
+    disabled_platform_response = client.post("/pipeline/auto-produce", json={
+        "niche": "disabled platform preflight",
+        "platform": "Instagram Reels",
+        "idempotency_key": "disabled-platform-preflight",
+        "dry_run": False,
+    }, headers=AUTH)
+    assert disabled_platform_response.status_code == 503
+    disabled_platform_missing = disabled_platform_response.json()["missing"]
+    assert disabled_platform_missing[0]["component"] == "platform"
+    assert disabled_platform_missing[0]["options"][0]["missing_env"] == ["ENABLE_IG"]
+    assert len(queued_live_jobs) == 1
+    main._run_production_job = original_production_worker
+    main._ffmpeg_available = original_ffmpeg_available
+    agents.send_to_activepieces = original_send_to_activepieces
 
 print("OK", db.engine.dialect.name, db.engine.dialect.driver)

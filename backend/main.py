@@ -208,6 +208,51 @@ def _ffmpeg_available() -> bool:
     return shutil.which(configured) is not None
 
 
+def _missing_group(component: str, options: tuple[tuple[str, ...], ...]) -> dict:
+    return {
+        "component": component,
+        "options": [
+            {
+                "required_env": list(option),
+                "missing_env": [name for name in option if not agents.env(name)] or list(option),
+            }
+            for option in options
+        ],
+    }
+
+
+def _production_missing(*, platform: str | None = None) -> list[dict]:
+    missing = []
+    if not agents.llm_provider():
+        missing.append(_missing_group("research", (("GEMINI_API_KEY",), ("GROQ_API_KEY",))))
+    if not storage_pipeline.is_configured():
+        missing.append(_missing_group(
+            "storage",
+            (
+                ("CLOUDINARY_URL",),
+                ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET"),
+                ("MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY"),
+            ),
+        ))
+    if not media_pipeline.tts_is_configured():
+        missing.append(_missing_group("tts", (("MEDIA_TTS_URL", "MEDIA_TTS_API_KEY"),)))
+    if not media_pipeline.visuals_are_configured() and not media_pipeline.video_gen_is_configured():
+        missing.append(_missing_group(
+            "visuals_or_video",
+            (
+                ("MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"),
+                ("VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"),
+            ),
+        ))
+    if not _ffmpeg_available():
+        missing.append(_missing_group("ffmpeg", (("FFMPEG_BIN",),)))
+    if not agents.env("ACTIVEPIECES_WEBHOOK_URL"):
+        missing.append(_missing_group("webhook", (("ACTIVEPIECES_WEBHOOK_URL",),)))
+    if platform and not _enabled_platform(platform):
+        missing.append(_missing_group("platform", ((PLATFORM_FLAGS[platform],),)))
+    return missing
+
+
 def _handoff_produced_video(
     *,
     job_id: int,
@@ -585,14 +630,15 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
     idempotency_key = idempotency_key or f"auto-{uuid4().hex}"
 
     if not data.dry_run:
-        if not _enabled_platform(data.platform):
-            raise HTTPException(503, f"{PLATFORM_FLAGS[data.platform]} is disabled.")
-        if not agents.env("ACTIVEPIECES_WEBHOOK_URL"):
-            raise HTTPException(503, "ACTIVEPIECES_WEBHOOK_URL is not configured.")
-        if not media_pipeline.is_configured():
-            raise HTTPException(503, "Configure TTS, a video or visual provider, and public storage.")
-        if not _ffmpeg_available():
-            raise HTTPException(503, "FFmpeg is not available on the backend.")
+        missing = _production_missing(platform=data.platform)
+        if missing:
+            return JSONResponse(
+                {
+                    "detail": "Auto-production is not ready; configure one option for each missing component.",
+                    "missing": missing,
+                },
+                status_code=503,
+            )
 
     with Session() as db:
         existing = db.scalar(
@@ -891,6 +937,7 @@ def list_agents():
 
 @api.get("/production-status")
 def production_status():
+    missing = _production_missing()
     return {
         "research_configured": bool(agents.llm_provider()),
         "storage_configured": storage_pipeline.is_configured(),
@@ -905,12 +952,8 @@ def production_status():
             flag: _enabled_platform(platform)
             for platform, flag in PLATFORM_FLAGS.items()
         },
-        "production_configured": (
-            bool(agents.llm_provider())
-            and media_pipeline.is_configured()
-            and _ffmpeg_available()
-            and bool(agents.env("ACTIVEPIECES_WEBHOOK_URL"))
-        ),
+        "production_configured": not missing,
+        "missing": missing,
     }
 
 

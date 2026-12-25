@@ -2,7 +2,8 @@
     [string]$BaseUrl = "https://multi-agent-api-vkeu.onrender.com",
     [string]$Niche = "beginner home gardening",
     [string]$Platform = "Instagram Reels",
-    [bool]$DryRun = $true
+    [bool]$DryRun = $true,
+    [switch]$StatusOnly
 )
 
 $secureToken = Read-Host -Prompt "API_ACCESS_TOKEN" -AsSecureString
@@ -11,6 +12,14 @@ $tokenPtr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
 try {
     $apiToken = [Runtime.InteropServices.Marshal]::PtrToStringAuto($tokenPtr)
     $headers = @{ Authorization = "Bearer $apiToken" }
+
+    if ($StatusOnly) {
+        $status = Invoke-RestMethod -Method Get `
+            -Uri "$BaseUrl/api/production-status" `
+            -Headers $headers
+        $status | ConvertTo-Json -Depth 10
+        return
+    }
 
     $payload = [ordered]@{
         niche           = $Niche
@@ -47,7 +56,7 @@ try {
 
         Write-Host "[$i] status=$state"
 
-        if ($state -in @("completed", "failed", "succeeded", "error")) {
+        if ($state -in @("completed", "failed", "hook_failed", "succeeded", "error")) {
             $job | ConvertTo-Json -Depth 10
             break
         }
