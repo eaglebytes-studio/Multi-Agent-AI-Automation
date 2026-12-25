@@ -1,6 +1,6 @@
-# Multi-Agent AI Automation
+# Eaglebytes Faceless Video Factory
 
-A full-stack content automation dashboard for researching trends, generating and improving video scripts, and sending saved content to an n8n workflow. The application uses a FastAPI API, a React dashboard built with Vite, and SQLAlchemy persistence with Neon PostgreSQL for deployment.
+A full-stack content automation dashboard for researching trends, writing multilingual short-form scripts, rendering Eaglebytes-branded 9:16 videos, and handing approved output to an Activepieces workflow. It uses FastAPI, React/Vite, and SQLAlchemy persistence with Neon PostgreSQL for deployment.
 
 ## Features
 
@@ -10,6 +10,8 @@ A full-stack content automation dashboard for researching trends, generating and
 - **Script optimization (`optimization`)** — improves a saved script for a stated goal or stronger hooks and retention, and records the model's explanation of its changes.
 - **n8n publishing (`n8n-publish`)** — sends a saved content item to a configured n8n webhook using `POST` and marks it as sent after a successful response.
 - **Run tracking and analytics** — records run status, input/output payloads, errors, and latency; the dashboard summarizes runs and saved content.
+- **Eaglebytes video factory** — language-aware Edge neural voiceovers, portrait visuals, FFmpeg captions and watermark, and public Cloudinary upload.
+- **Verified performance metrics** — jobs start at zero; an authenticated webhook/operator `PATCH` can sync views, likes, shares, comments, and reported USD earnings.
 - **Bearer-token protection** — protects `/api/*` endpoints when `API_ACCESS_TOKEN` is configured. A token is required when using PostgreSQL.
 - **Optional faceless-media renderer** — `auto_render: true` opts into background TTS, per-scene 9:16 images, FFmpeg assembly, and upload. Without all provider settings, the pipeline remains in `ready_for_media` and makes no media-provider calls.
 
@@ -35,6 +37,8 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 │   ├── db.py              # SQLAlchemy models, engine, and sessions
 │   ├── discovery.py       # YouTube Shorts discovery, filtering, and velocity ranking
 │   ├── media_pipeline.py  # Optional speech/image/FFmpeg/upload adapters
+│   ├── text_normalization.py # Provider text repair and UTF-8 normalization
+│   ├── assets/            # Optional Eaglebytes watermark PNG
 │   ├── main.py            # FastAPI routes, authentication, and CORS
 │   ├── requirements.txt
 │   ├── test_main.py       # API and integration tests
@@ -44,6 +48,7 @@ Gemini is preferred when both LLM keys are configured; Groq is used otherwise. C
 │   │   ├── App.jsx        # Dashboard
 │   │   ├── main.jsx
 │   │   └── styles.css
+│   ├── public/            # Optional Eaglebytes dashboard PNGs
 │   ├── .env.example       # Frontend environment template
 │   ├── package.json
 │   └── vite.config.js
@@ -61,14 +66,36 @@ All `/api/*` routes and `/pipeline/*` routes accept `Authorization: Bearer <API_
 | `GET` | `/health` | Health and database connectivity check |
 | `POST` | `/pipeline/run` | Generate and score a script hook, deduplicate the run, and optionally dispatch to Activepieces |
 | `GET` | `/pipeline/runs/{run_id}` | Read the status and media URL of an asynchronous render |
-| `POST` | `/pipeline/auto-produce` | Persist and run the research-to-video production job (dry-run by default) |
+| `POST` | `/pipeline/auto-produce` | Persist and run the research-to-video production job (dry-run by default; optional supported `language`) |
 | `GET` | `/pipeline/auto-produce/{job_id}` | Poll an auto-production job |
+| `PATCH` | `/pipeline/auto-produce/{job_id}/metrics` | Sync verified non-negative views, likes, shares, comments, and estimated USD earnings |
+| `GET` | `/pipeline/auto-produce` | List recent jobs with aggregate production metrics |
 | `GET` | `/api/agents` | List agents/provider configuration and read-only `ENABLE_*` platform flag booleans |
 | `GET` | `/api/production-status` | Readiness booleans for research, media, storage, FFmpeg, webhook, and platform adapters |
 | `POST` | `/api/agents/{agent_name}/run` | Run an agent: `trend-research`, `content-script`, `optimization`, or `n8n-publish` |
 | `GET` | `/api/runs` | List agent runs; supports `limit` and `offset` |
 | `GET` | `/api/content` | List saved content items; supports `limit` |
 | `GET` | `/api/dashboard/stats` | Return run and content summary metrics |
+
+Production jobs expose `views`, `likes`, `shares`, `comments`, and `estimated_earnings_usd`; all begin at `0`/`0.0`. Totals appear in `/api/dashboard/stats` and the recent-jobs response. `published` counts a production job only when its linked pipeline run is confirmed as `posted` or has an external post ID. The backend never estimates audience metrics or earnings. A publishing workflow can send actual analytics using:
+
+```http
+PATCH /pipeline/auto-produce/42/metrics
+Authorization: Bearer <API_ACCESS_TOKEN>
+Content-Type: application/json
+```
+
+```json
+{
+  "views": 1200,
+  "likes": 95,
+  "shares": 14,
+  "comments": 7,
+  "estimated_earnings_usd": 3.25
+}
+```
+
+Only provided non-negative fields are updated; an empty patch is rejected. This endpoint uses the same bearer authentication as the production-job routes.
 
 Example request for research or script generation:
 
@@ -156,6 +183,11 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` | No | TTS adapter endpoint and bearer key. |
 | `TTS_PROVIDER` | No | Set to `edge` to use the built-in Edge TTS adapter when `MEDIA_TTS_*` is not configured. |
 | `TTS_EDGE_VOICE` | No | Optional Edge TTS voice; defaults to `en-US-AriaNeural`. |
+| `WATERMARK_TEXT` | No | Burned-in watermark text; defaults to `Eaglebytes`. |
+| `WATERMARK_IMAGE_PATH` | No | Optional local PNG, defaulting to `assets/eaglebytes-logo-dark.png` when it exists. |
+| `WATERMARK_IMAGE_URL` | No | Optional HTTPS PNG override, downloaded with a size cap and temporary-file cleanup. |
+| `WATERMARK_POSITION` | No | `top-right` by default; also supports `top-left`, `bottom-left`, and `bottom-right`. |
+| `WATERMARK_OPACITY` | No | Watermark alpha from `0` to `1`; defaults to `0.8`. |
 | `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |
 | `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` | No | Optional generic scene-video API; when configured, returns raw MP4 bytes or JSON containing an HTTPS `video_url`. |
 | `PEXELS_API_KEY` | No | Built-in portrait stock-photo fallback when generic visuals/video are not configured. |
@@ -186,11 +218,13 @@ Viral discovery is advisory: ranked reference metadata and, when available, Gemi
 
 ### End-to-end auto-production
 
-`POST /pipeline/auto-produce` accepts `niche`, `platform`, optional `idempotency_key` and `publish_at`, and `dry_run` (default `true`). It persists a job before scheduling research, script/storyboard generation, media assembly, storage upload, and—only for live mode—the existing Activepieces pipeline handoff. Poll the returned job ID at `GET /pipeline/auto-produce/{job_id}`; each job response includes `current_stage`, `stage_updated_at`, and `updated_at`. Authenticated `GET /pipeline/auto-produce?limit=25` returns recent jobs (limit 1–100). `GET /api/production-status` reports configuration readiness without returning credentials.
+`POST /pipeline/auto-produce` accepts `niche`, `platform`, optional `language`, `idempotency_key` and `publish_at`, and `dry_run` (default `true`). Supported voiceover languages are `en-US`, `hi-IN`, `bn-IN`, `es-ES`, `fr-FR`, and `pt-BR`. Omitting `language` follows the language prefix configured by `TTS_EDGE_VOICE`, or defaults to `en-US` / `en-US-AriaNeural`. Edge voices are selected per language; a configured `TTS_EDGE_VOICE` is used when it matches the selected language. It persists a job before scheduling research, script/storyboard generation, media assembly, storage upload, and—only for live mode—the existing Activepieces pipeline handoff. Poll the returned job ID at `GET /pipeline/auto-produce/{job_id}`; each job response includes language, metrics, `current_stage`, `stage_updated_at`, and `updated_at`. Authenticated `GET /pipeline/auto-produce?limit=25` returns recent jobs (limit 1–100) plus aggregate `totals`. `GET /api/production-status` reports configuration readiness without returning credentials.
+
+Built-in Edge voice defaults are `en-US-AriaNeural`, `hi-IN-SwaraNeural`, `bn-IN-TanishaaNeural`, `es-ES-ElviraNeural`, `fr-FR-DeniseNeural`, and `pt-BR-FranciscaNeural`. Set `TTS_EDGE_VOICE` to use a different neural voice for its matching language.
 
 Dry-run is deliberately side-effect-free: it uses mock research and script providers, simulates render/upload with a non-publishable `https://dry-run.invalid/...mp4` URL, and does not create a `pipeline_runs` record or call Activepieces. Live mode must be explicitly requested with `dry_run: false`; before queuing it requires the selected platform flag, the Activepieces webhook, configured TTS plus visuals or video generation, a public-storage adapter, and FFmpeg. Live mode may publish through Activepieces. The React dashboard defaults to Dry Run, shows provider/platform readiness, tracks the job stages, and polls with bounded retry backoff. Production research and script generation cap Gemini calls at two attempts per prompt, with a short bounded backoff on HTTP 429/503 before falling back to the configured Groq provider. Edge TTS, Unsplash, FFmpeg, and storage steps have explicit timeouts and update stage heartbeats. Execution uses in-process FastAPI `BackgroundTasks`; startup recovery marks all active jobs interrupted by a restart as failed, while the periodic stale-job reaper fails jobs with no progress heartbeat after `PRODUCTION_JOB_STALE_SECONDS` (default 600). Use a durable worker queue if jobs must resume after restarts.
 
-For the simplest live-provider setup, use Cloudinary, built-in Edge TTS, and Unsplash portrait photos (or Pexels if available). No custom HTTP wrapper services are needed:
+For the simplest live-provider setup, use Cloudinary, built-in Edge TTS, and Unsplash portrait photos (or Pexels if available). No custom HTTP wrapper services are needed. For the Eaglebytes mark, place the dark transparent PNG at both `backend/assets/eaglebytes-logo-dark.png` (renderer) and `frontend/public/eaglebytes-logo-dark.png` (dashboard). The dashboard uses `/eaglebytes-logo-dark.png` in its header and watermark preview; it displays a letter fallback if the optional file is absent. A light mark can be added as `frontend/public/eaglebytes-logo-light.png` for future light-surface uses. If no backend PNG is present, FFmpeg burns the configured `WATERMARK_TEXT` with `drawtext`. These logo files are optional; add only brand assets you have rights to use.
 
 ```dotenv
 # Public video storage (preferred)
@@ -233,7 +267,7 @@ For the backwards-compatible `/pipeline/run` endpoint, rendering remains opt-in 
 - Built-in Pexels (`PEXELS_API_KEY`) and Unsplash (`UNSPLASH_ACCESS_KEY`) fallbacks search portrait stock photos per scene; Pexels is chosen first if both are configured. Unsplash uses `Authorization: Client-ID` and records the selected photo's download through its API before fetching the image. FFmpeg crops/scales stock photos to 1080x1920. Configured generic HTTP visual/video adapters take priority.
 - Cloudinary uploads use `CLOUDINARY_URL` or the explicit cloud-name/key/secret triplet and must return a direct public HTTPS `.mp4`. The legacy `MEDIA_UPLOAD_URL` endpoint accepts a multipart file and must return a public HTTPS `media_url` or `url`.
 
-The renderer builds a 1080x1920 H.264 FFmpeg composition with centered high-contrast captions in a lower safe-zone and a 30–45 second target duration. `FFMPEG_BIN` selects the executable. `render.yaml` declares optional credential values as `sync: false`; configure them in Render's environment instead of committing secrets.
+The renderer builds a 1080x1920 H.264 FFmpeg composition with centered high-contrast captions in a lower safe-zone, an Eaglebytes watermark (220px image overlay or drawtext fallback with safe 48px margins), and a 30–45 second target duration. Watermark temp files are cleaned with the render workspace. `FFMPEG_BIN` selects the executable. `render.yaml` declares optional credential and watermark settings as `sync: false`; configure them in Render's environment instead of committing secrets.
 
 Generated scripts include a roughly three-second hook (at most 12 words), an 80–110-word loopable voiceover, 9:16 B-roll prompts, on-screen captions, an SEO title under 40 characters, a description, `#Shorts` plus 3–5 additional hashtags, and a pinned comment. Normalization warnings are returned in `script.normalization_warnings` when safe defaults or truncation were needed.
 

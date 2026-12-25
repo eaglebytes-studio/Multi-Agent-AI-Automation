@@ -8,12 +8,14 @@ import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
+from math import isfinite
 from pathlib import Path
 from typing import Callable, Iterator, Protocol
 
 import httpx
 
 import storage_pipeline
+from text_normalization import normalize_text
 
 log = logging.getLogger("media_pipeline")
 MEDIA_TIMEOUT_SECONDS = 120
@@ -39,6 +41,21 @@ LEGACY_UPLOAD_REQUIRED_ENV = (
 REQUIRED_ENV = (*TTS_REQUIRED_ENV, *VISUAL_REQUIRED_ENV, *LEGACY_UPLOAD_REQUIRED_ENV)
 PEXELS_API_URL = "https://api.pexels.com/v1/search"
 UNSPLASH_API_URL = "https://api.unsplash.com/search/photos"
+EDGE_VOICES = {
+    "en-US": "en-US-AriaNeural",
+    "hi-IN": "hi-IN-SwaraNeural",
+    "bn-IN": "bn-IN-TanishaaNeural",
+    "es-ES": "es-ES-ElviraNeural",
+    "fr-FR": "fr-FR-DeniseNeural",
+    "pt-BR": "pt-BR-FranciscaNeural",
+}
+WATERMARK_POSITIONS = {
+    "top-right": ("W-w-48", "48"),
+    "top-left": ("48", "48"),
+    "bottom-left": ("48", "H-h-48"),
+    "bottom-right": ("W-w-48", "H-h-48"),
+}
+WATERMARK_DEFAULT_PATH = Path(__file__).resolve().parent / "assets" / "eaglebytes-logo-dark.png"
 
 
 class MediaPipelineError(Exception):
@@ -118,6 +135,21 @@ def tts_provider() -> str | None:
     return None
 
 
+def default_language() -> str:
+    configured_voice = os.getenv("TTS_EDGE_VOICE", "").strip()
+    language = "-".join(configured_voice.split("-")[:2])
+    return language if language in EDGE_VOICES else "en-US"
+
+
+def edge_voice_for_language(language: str) -> str:
+    if language not in EDGE_VOICES:
+        raise MediaPipelineError("Unsupported voiceover language", stage="tts")
+    configured_voice = os.getenv("TTS_EDGE_VOICE", "").strip()
+    if configured_voice.startswith(f"{language}-"):
+        return configured_voice
+    return EDGE_VOICES[language]
+
+
 def tts_is_configured() -> bool:
     return tts_provider() is not None
 
@@ -185,6 +217,7 @@ def _download(url: str, destination: Path) -> None:
 
 
 def _stock_photo_query(prompt: str) -> str:
+    prompt = normalize_text(prompt)
     terms = [
         term for term in prompt.replace("9:16", "").replace("/", " ").split()
         if term.lower() not in {"vertical", "portrait", "b-roll", "shot", "scene", "cinematic"}
@@ -310,7 +343,7 @@ def _download_pexels_photo(prompt: str, destination: Path) -> None:
         raise MediaPipelineError("Pexels photo download returned an empty image")
 
 
-def _render_edge_tts(text: str, destination: Path) -> None:
+def _render_edge_tts(text: str, destination: Path, language: str | None = None) -> None:
     try:
         import aiohttp
         import edge_tts
@@ -318,7 +351,7 @@ def _render_edge_tts(text: str, destination: Path) -> None:
     except ImportError as exc:
         raise MediaPipelineError("Install the edge-tts dependency to use TTS_PROVIDER=edge") from exc
 
-    voice = os.getenv("TTS_EDGE_VOICE", "").strip() or "en-US-AriaNeural"
+    voice = edge_voice_for_language(language or default_language())
     communicate = edge_tts.Communicate(
         text,
         voice,
@@ -389,7 +422,7 @@ def _timestamp(seconds: float) -> str:
 def write_captions(script: dict, path: Path, scene_duration: float) -> None:
     entries = []
     for index, scene in enumerate(script.get("scenes", []), 1):
-        caption = " ".join(str(scene.get("on_screen_caption", "")).split())
+        caption = " ".join(normalize_text(str(scene.get("on_screen_caption", ""))).split())
         if not caption:
             continue
         start = (index - 1) * scene_duration
@@ -402,6 +435,73 @@ def _filter_path(path: Path) -> str:
     return str(path.resolve()).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
 
 
+def _escape_filter_text(value: str) -> str:
+    return (
+        " ".join(normalize_text(value).split())
+        .replace("\\", "\\\\")
+        .replace(":", r"\:")
+        .replace("'", r"\'")
+        .replace("%", "%%")
+        .replace(",", r"\,")
+    )
+
+
+def _watermark_position(value: str | None) -> str:
+    position = (value or os.getenv("WATERMARK_POSITION", "") or "top-right").strip().lower()
+    if position not in WATERMARK_POSITIONS:
+        raise MediaPipelineError("WATERMARK_POSITION must be top-right, top-left, bottom-left, or bottom-right")
+    return position
+
+
+def _watermark_opacity(value: float | None) -> float:
+    raw = value if value is not None else os.getenv("WATERMARK_OPACITY", "") or "0.8"
+    try:
+        opacity = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise MediaPipelineError("WATERMARK_OPACITY must be a number between 0 and 1") from exc
+    if not isfinite(opacity) or not 0 <= opacity <= 1:
+        raise MediaPipelineError("WATERMARK_OPACITY must be a number between 0 and 1")
+    return opacity
+
+
+def _download_watermark(url: str, destination: Path) -> None:
+    if not url.startswith("https://"):
+        raise MediaPipelineError("WATERMARK_IMAGE_URL must use HTTPS")
+    try:
+        total = 0
+        with httpx.stream("GET", url, timeout=MEDIA_TIMEOUT) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type != "image/png":
+                raise MediaPipelineError("WATERMARK_IMAGE_URL must return a PNG image")
+            with destination.open("wb") as target:
+                for chunk in response.iter_bytes():
+                    total += len(chunk)
+                    if total > 8 * 1024 * 1024:
+                        raise MediaPipelineError("Watermark PNG exceeds the 8 MB size limit")
+                    target.write(chunk)
+    except (httpx.HTTPError, OSError) as exc:
+        destination.unlink(missing_ok=True)
+        raise MediaPipelineError(f"Watermark PNG download failed ({type(exc).__name__})") from exc
+    if total < 8 or destination.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+        destination.unlink(missing_ok=True)
+        raise MediaPipelineError("WATERMARK_IMAGE_URL did not return valid PNG data")
+
+
+def _configured_watermark_path(folder: Path) -> Path | None:
+    remote_url = os.getenv("WATERMARK_IMAGE_URL", "").strip()
+    if remote_url:
+        remote_path = folder / "eaglebytes-watermark.png"
+        _download_watermark(remote_url, remote_path)
+        return remote_path
+
+    configured_path = os.getenv("WATERMARK_IMAGE_PATH", "").strip()
+    image_path = Path(configured_path).expanduser() if configured_path else WATERMARK_DEFAULT_PATH
+    if not image_path.is_absolute():
+        image_path = Path(__file__).resolve().parent / image_path
+    return image_path if image_path.is_file() else None
+
+
 def build_ffmpeg_command(
     image_paths: list[Path],
     audio_path: Path,
@@ -410,6 +510,10 @@ def build_ffmpeg_command(
     *,
     ffmpeg_bin: str = "ffmpeg",
     scene_duration: float = 6,
+    watermark_text: str | None = None,
+    watermark_image_path: Path | None = None,
+    watermark_position: str | None = None,
+    watermark_opacity: float | None = None,
 ) -> list[str]:
     if not image_paths:
         raise ValueError("At least one scene image is required")
@@ -421,6 +525,8 @@ def build_ffmpeg_command(
             command.extend(["-loop", "1", "-framerate", "30", "-t", str(scene_duration), "-i", str(image_path)])
     audio_index = len(image_paths)
     command.extend(["-i", str(audio_path)])
+    if watermark_image_path is not None:
+        command.extend(["-loop", "1", "-framerate", "30", "-i", str(watermark_image_path)])
 
     filters = []
     for index in range(len(image_paths)):
@@ -438,8 +544,38 @@ def build_ffmpeg_command(
     )
     filters.append(
         f"[base]subtitles='{_filter_path(captions_path)}':"
-        f"force_style='{subtitle_style}'[video]"
+        f"force_style='{subtitle_style}'[captioned]"
     )
+    position = _watermark_position(watermark_position)
+    opacity = _watermark_opacity(watermark_opacity)
+    if watermark_image_path is not None:
+        x, y = WATERMARK_POSITIONS[position]
+        watermark_index = audio_index + 1
+        filters.append(
+            f"[{watermark_index}:v]scale=220:-1,format=rgba,"
+            f"colorchannelmixer=aa={opacity:g}[watermark]"
+        )
+        filters.append(
+            f"[captioned][watermark]overlay=x={x}:y={y}:shortest=1[video]"
+        )
+    else:
+        text_positions = {
+            "top-right": ("w-text_w-48", "48"),
+            "top-left": ("48", "48"),
+            "bottom-left": ("48", "h-text_h-48"),
+            "bottom-right": ("w-text_w-48", "h-text_h-48"),
+        }
+        x, y = text_positions[position]
+        text = watermark_text
+        if text is None:
+            text = os.getenv("WATERMARK_TEXT", "").strip() or "Eaglebytes"
+        if not text.strip():
+            text = "Eaglebytes"
+        filters.append(
+            f"[captioned]drawtext=text='{_escape_filter_text(text)}':"
+            f"fontcolor=white@{opacity:g}:fontsize=42:borderw=2:"
+            f"bordercolor=black@0.45:x={x}:y={y}[video]"
+        )
     command.extend([
         "-filter_complex_threads", "1",
         "-filter_complex", ";".join(filters),
@@ -450,7 +586,6 @@ def build_ffmpeg_command(
         "-threads", "1",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
-        "-movflags", "+faststart",
         "-shortest",
         "-movflags", "+faststart",
         "-s", "1080x1920",
@@ -500,12 +635,16 @@ class ConfiguredMediaRenderer:
             audio_path = folder / ("voiceover.mp3" if selected_tts == "edge" else "voiceover.wav")
             with _tracked_stage("tts", on_step):
                 if selected_tts == "edge":
-                    _render_edge_tts(script["voiceover"], audio_path)
+                    _render_edge_tts(
+                        normalize_text(script["voiceover"]),
+                        audio_path,
+                        script.get("language", default_language()),
+                    )
                 else:
                     _post_asset(
                         tts_url,
                         tts_key,
-                        {"text": script["voiceover"], "format": "wav"},
+                        {"text": normalize_text(script["voiceover"]), "format": "wav"},
                         audio_path,
                         url_field="audio_url",
                     )
@@ -540,7 +679,7 @@ class ConfiguredMediaRenderer:
                             video_gen_url if use_video_gen else visual_url,
                             video_gen_key if use_video_gen else visual_key,
                             {
-                                "prompt": scene["visual"],
+                                "prompt": normalize_text(scene["visual"]),
                                 "aspect_ratio": "9:16",
                                 "format": "mp4" if use_video_gen else "png",
                                 "duration_seconds": scene_duration,
@@ -553,15 +692,18 @@ class ConfiguredMediaRenderer:
             captions_path = folder / "captions.srt"
             write_captions(script, captions_path, scene_duration)
             output_path = folder / "short.mp4"
-            command = build_ffmpeg_command(
-                image_paths,
-                audio_path,
-                captions_path,
-                output_path,
-                ffmpeg_bin=ffmpeg_bin,
-                scene_duration=scene_duration,
-            )
             with _tracked_stage("ffmpeg", on_step):
+                watermark_path = _configured_watermark_path(folder)
+                command = build_ffmpeg_command(
+                    image_paths,
+                    audio_path,
+                    captions_path,
+                    output_path,
+                    ffmpeg_bin=ffmpeg_bin,
+                    scene_duration=scene_duration,
+                    watermark_text=os.getenv("WATERMARK_TEXT", "").strip() or "Eaglebytes",
+                    watermark_image_path=watermark_path,
+                )
                 subprocess.run(
                     command,
                     check=True,

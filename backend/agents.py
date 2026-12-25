@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 
 import discovery
+from text_normalization import normalize_strings, normalize_text
 
 LLM_TIMEOUT = httpx.Timeout(90, connect=10)
 N8N_TIMEOUT = httpx.Timeout(30, connect=10)
@@ -16,12 +17,13 @@ log = logging.getLogger("agents")
 
 SCRIPT_SHAPE = (
     'Reply with one JSON object only. Include "title" (SEO title under 40 characters), '
-    '"hook" (spoken hook that takes about 3 seconds and is no more than 12 words), '
+    '"hook" (spoken 0-3 second hook, no more than 12 words, that opens a specific curiosity loop), '
     '"voiceover" (80-110 words, written as a loopable short-form narration), '
     '"scenes" (array of objects with "visual" (specific vertical 9:16 B-roll prompt), '
     '"voiceover" (scene narration), and "on_screen_caption" (brief readable text)), '
     '"description", "hashtags" (include #Shorts plus 3-5 relevant hashtags), '
-    '"pinned_comment", and "caption".'
+    '"pinned_comment", and "caption". Use concise scenes and end with a natural save/share/comment CTA. '
+    "Keep claims factual and monetization-friendly; avoid guarantees or unsupported income/health claims."
 )
 
 
@@ -227,6 +229,7 @@ def parse_script(text: str) -> dict:
         script = json.loads(text)
     except ValueError:
         raise AgentError("The model did not return valid JSON")
+    script = normalize_strings(script)
     if not isinstance(script, dict) or not isinstance(script.get("scenes"), list) or not script["scenes"]:
         raise AgentError("The model's JSON is missing a title or scenes")
 
@@ -377,7 +380,7 @@ def _grounded_video_items(sources: list[dict], topic: str) -> list[dict]:
         seen.add(video_id)
         videos.append({
             "video_id": video_id,
-            "title": str(source.get("title", "")).strip(),
+            "title": normalize_text(str(source.get("title", "")).strip()),
             "url": f"https://www.youtube.com/shorts/{video_id}",
             "channel_title": "",
             "views": 0,
@@ -394,12 +397,13 @@ def _grounded_video_items(sources: list[dict], topic: str) -> list[dict]:
 
 
 def video_discovery_context(topic: str, *, gemini_max_attempts: int | None = None) -> dict:
+    topic = normalize_text(topic)
     try:
-        return {
+        return normalize_strings({
             "source": "youtube_data_api_v3",
             "videos": discovery.discover_youtube_shorts(topic),
             "grounded_summary": "",
-        }
+        })
     except discovery.DiscoveryError as exc:
         log.info("YouTube Shorts discovery unavailable: %s", exc)
     except Exception:
@@ -436,14 +440,15 @@ def video_discovery_context(topic: str, *, gemini_max_attempts: int | None = Non
     grounded_summary = fallback.get("text", "")
     if not isinstance(grounded_summary, str):
         grounded_summary = ""
-    return {
+    return normalize_strings({
         "source": "gemini_grounding",
         "videos": _grounded_video_items(sources, topic),
         "grounded_summary": grounded_summary,
-    }
+    })
 
 
 def trend_research(topic: str, platform: str) -> dict:
+    topic = normalize_text(topic)
     video_context = video_discovery_context(topic)
     searched = llm_provider() == "gemini"
     result = call_llm(
@@ -457,7 +462,7 @@ def trend_research(topic: str, platform: str) -> dict:
     result["viral_videos"] = video_context["videos"]
     result["video_discovery_source"] = video_context["source"]
     result["grounded_video_summary"] = video_context["grounded_summary"]
-    return result
+    return normalize_strings(result)
 
 
 def content_script(
@@ -467,13 +472,17 @@ def content_script(
     hook_max_words: int | None = None,
     video_context: dict | None = None,
     gemini_max_attempts: int | None = None,
+    language: str = "en-US",
 ) -> dict:
+    topic = normalize_text(topic)
+    language = normalize_text(language)
     hook_guidance = f"The hook must be non-empty and no more than {hook_max_words} words.\n" if hook_max_words else ""
     video_context = video_context or video_discovery_context(topic)
     references = json.dumps(video_context.get("videos", [])[:5], ensure_ascii=False)
     grounded_summary = video_context.get("grounded_summary", "")
     prompt = (
         f"Create a faceless vertical short-form video package about: {topic}\nTarget platform: {platform}\n"
+        f"Write all audience-facing content in {language}.\n"
         "Use a curiosity-led hook that can be spoken in about 3 seconds. Keep all visual prompts "
         "suitable for 9:16 framing and loop the final narration back to its opening. "
         "Use reference videos only to learn high-level hook structure and pacing. Do not copy titles, "
@@ -494,10 +503,14 @@ def content_script(
     script = parse_script(result["text"])
     result["script"] = script
     result["video_discovery"] = video_context
-    return result
+    return normalize_strings(result)
 
 
 def optimization(platform: str, script_json: str, topic: str) -> dict:
+    topic = normalize_text(topic)
+    script_json = normalize_strings(script_json)
+    if not isinstance(script_json, str):
+        script_json = json.dumps(script_json, ensure_ascii=False)
     result = call_llm(
         f"Optimize this {platform} script for retention, hook strength, and engagement.\n"
         f"Topic: {topic}\nCurrent script JSON: {script_json}\n{SCRIPT_SHAPE}",
@@ -505,7 +518,7 @@ def optimization(platform: str, script_json: str, topic: str) -> dict:
     )
     script = parse_script(result["text"])
     result["script"] = script
-    return result
+    return normalize_strings(result)
 
 
 def send_to_n8n(payload: dict) -> dict:

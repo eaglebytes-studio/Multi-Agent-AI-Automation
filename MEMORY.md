@@ -122,9 +122,12 @@ Dispatch only occurs when the hook score is at least 70, a non-empty `media_url`
 - The final Activepieces payload schema above is unchanged; auto-rendered media populates the existing flat `media_url`/`video_url` fields and retains the nested `script`.
 
 ## Uncommitted Changes
-- Current changes add persisted production-stage/heartbeat fields and backward-compatible DB migration, a recent jobs endpoint, bounded production Gemini retries/fallback, per-stage media heartbeats, and a React readiness/form/tracker/result/recent-jobs dashboard.
-- **Verification:** `Set-Location backend; py -3 test_main.py` passed (`OK sqlite pysqlite`); `Set-Location frontend; npm run build` passed; `git diff --check` passed. PowerShell syntax parsing passed. Browser inspection confirmed the dashboard renders and keeps Dry Run checked by default; local backend was offline, so no API submission was made.
-- **No live actions in this code task:** Live job states above are user-reported. No Render, Activepieces, Cloudinary, Edge TTS, or Unsplash request is made; no deployment, commit, or push is performed.
+- Current pass brands the dashboard as **Eaglebytes Faceless Video Factory**, adds configurable FFmpeg image-overlay/drawtext watermarking, a multilingual auto-production language field and Edge voice map, and deterministic mojibake cleanup for provider/user-facing script text.
+- `ProductionJob` now persists language and zero-default views/likes/shares/comments/estimated earnings, with additive SQLite/PostgreSQL migration. Authenticated `PATCH /pipeline/auto-produce/{job_id}/metrics` updates only supplied verified values; dashboard stats and recent-job responses aggregate actual stored metrics. Confirmed published totals require a posted/external-post state.
+- The UI now includes the 9-stage responsive workflow, Eaglebytes logo/fallback previews, language and watermark controls, six production KPIs, selected-job stage path, and a token-authenticated metrics editor. `poll_auto_produce.ps1` supports optional language selection and polls up to eight minutes with retries.
+- Logo assets are intentionally not fabricated or bundled. Place an authorized dark PNG at `backend/assets/eaglebytes-logo-dark.png` and `frontend/public/eaglebytes-logo-dark.png`; the dashboard uses the `/eaglebytes-logo-dark.png` path with a letter fallback. FFmpeg uses image overlay when available and Eaglebytes text otherwise.
+- **Verification:** Backend regression tests, frontend production build, PowerShell syntax parse, and `git diff --check` passed. Local browser inspection confirmed the workflow and dry-run form render; the API was offline, so no production job was submitted.
+- **No live actions:** No Render, Activepieces, Cloudinary, Edge TTS, or Unsplash calls were made; no deployment, commit, or push was performed.
 
 ## 6. Decisions & Rules (Do Not Break)
 - Keep existing FastAPI routes and database behavior compatible.

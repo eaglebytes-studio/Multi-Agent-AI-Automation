@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, create_engine, inspect, text, update
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, create_engine, inspect, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -86,6 +86,7 @@ class ProductionJob(Base):
     idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     niche: Mapped[str] = mapped_column(Text, nullable=False)
     platform: Mapped[str] = mapped_column(String(40), nullable=False)
+    language: Mapped[str] = mapped_column(String(10), nullable=False, default="en-US", server_default=text("'en-US'"))
     dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", server_default=text("'queued'"))
     current_stage: Mapped[str | None] = mapped_column(String(32))
@@ -95,6 +96,11 @@ class ProductionJob(Base):
     script_json: Mapped[dict | None] = mapped_column(JSON)
     media_url: Mapped[str | None] = mapped_column(Text)
     pipeline_run_id: Mapped[int | None] = mapped_column(Integer)
+    views: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    likes: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    shares: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    comments: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    estimated_earnings_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0, server_default=text("0"))
     publish_at: Mapped[datetime | None] = mapped_column(DateTime)
     result_json: Mapped[dict | None] = mapped_column(JSON)
     error_message: Mapped[str | None] = mapped_column(Text)
@@ -103,21 +109,29 @@ class ProductionJob(Base):
 
 
 def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:
+    """Migrate additive stage, language, and real-metrics fields for existing databases."""
     target = bind or engine
     inspector = inspect(target)
     if not inspector.has_table("production_jobs"):
         return
     existing = {column["name"] for column in inspector.get_columns("production_jobs")}
     additions = {
-        "current_stage": String(32),
-        "stage_updated_at": DateTime(),
+        "current_stage": (String(32), None),
+        "stage_updated_at": (DateTime(), None),
+        "language": (String(10), "DEFAULT 'en-US' NOT NULL"),
+        "views": (Integer(), "DEFAULT 0 NOT NULL"),
+        "likes": (Integer(), "DEFAULT 0 NOT NULL"),
+        "shares": (Integer(), "DEFAULT 0 NOT NULL"),
+        "comments": (Integer(), "DEFAULT 0 NOT NULL"),
+        "estimated_earnings_usd": (Float(), "DEFAULT 0 NOT NULL"),
     }
     with target.begin() as connection:
-        for name, column_type in additions.items():
+        for name, (column_type, constraints) in additions.items():
             if name in existing:
                 continue
             type_sql = column_type.compile(dialect=connection.dialect)
-            connection.execute(text(f"ALTER TABLE production_jobs ADD COLUMN {name} {type_sql}"))
+            suffix = f" {constraints}" if constraints else ""
+            connection.execute(text(f"ALTER TABLE production_jobs ADD COLUMN {name} {type_sql}{suffix}"))
         connection.execute(text(
             "UPDATE production_jobs "
             "SET current_stage = CASE "
@@ -132,6 +146,13 @@ def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:
         connection.execute(text(
             "UPDATE production_jobs SET stage_updated_at = updated_at WHERE stage_updated_at IS NULL"
         ))
+        connection.execute(text(
+            "UPDATE production_jobs SET language = 'en-US' WHERE language IS NULL"
+        ))
+        for column in ("views", "likes", "shares", "comments", "estimated_earnings_usd"):
+            connection.execute(text(
+                f"UPDATE production_jobs SET {column} = 0 WHERE {column} IS NULL"
+            ))
 
 
 def recover_stale_production_jobs(

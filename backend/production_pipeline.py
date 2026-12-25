@@ -1,5 +1,6 @@
 """Provider-driven research, script, media, and upload orchestration."""
 import json
+import inspect
 import logging
 import tempfile
 from pathlib import Path
@@ -9,6 +10,7 @@ from urllib.parse import urlparse
 import agents
 import media_pipeline
 import storage_pipeline
+from text_normalization import normalize_strings, normalize_text
 
 log = logging.getLogger("production_pipeline")
 
@@ -37,10 +39,12 @@ class MediaProducer(Protocol):
 
 
 class LiveResearchProvider:
-    def research(self, niche: str, platform: str) -> dict:
+    def research(self, niche: str, platform: str, language: str = "en-US") -> dict:
+        niche = normalize_text(niche)
         result = agents.call_llm(
             "Research current short-form video trends for this niche and return one distinct, "
-            "timely topic and angle suitable for an original 30-45 second vertical video.\n"
+            "timely topic and angle suitable for an original 30-45 second vertical video. "
+            f"Return the topic and angle in {language}.\n"
             f"Niche: {niche}\nTarget platform: {platform}\n"
             'Return JSON with "selected_topic" and "angle_summary". Do not invent statistics or '
             "copy titles, dialogue, or scene sequences.",
@@ -58,10 +62,12 @@ class LiveResearchProvider:
         angle = data.get("angle_summary")
         if not isinstance(topic, str) or not topic.strip() or not isinstance(angle, str) or not angle.strip():
             raise ProductionError("Trend research must include selected_topic and angle_summary")
+        topic = normalize_text(topic.strip())
+        angle = normalize_text(angle.strip())
         return {
-            "selected_topic": topic.strip(),
-            "angle_summary": angle.strip(),
-            "video_context": agents.video_discovery_context(topic.strip(), gemini_max_attempts=1),
+            "selected_topic": topic,
+            "angle_summary": angle,
+            "video_context": agents.video_discovery_context(topic, gemini_max_attempts=1),
         }
 
 
@@ -130,6 +136,7 @@ class LiveScriptProvider:
             hook_max_words=12,
             video_context=video_context,
             gemini_max_attempts=2,
+            language=research.get("language", "en-US"),
         )["script"]
 
 
@@ -193,6 +200,17 @@ class ConfiguredMediaProducer:
         return renderer.render_with_uploader(script, uploader, on_step=on_step)
 
 
+def _call_provider_with_language(method, *args, language: str):
+    parameters = inspect.signature(method).parameters.values()
+    supports_language = any(
+        parameter.name == "language" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    if supports_language:
+        return method(*args, language=language)
+    return method(*args)
+
+
 def _validate_public_mp4_url(value: object) -> str:
     if not isinstance(value, str):
         raise ProductionError("Storage provider did not return a media URL")
@@ -207,6 +225,7 @@ def run_production(
     platform: str,
     *,
     dry_run: bool,
+    language: str = "en-US",
     on_stage: Callable[[str], None] | None = None,
     hook_scorer: Callable[[str], int] | None = None,
     on_step: Callable[[str], None] | None = None,
@@ -229,8 +248,17 @@ def run_production(
     if uploader is None:
         uploader = storage_pipeline.get_uploader(dry_run=dry_run)
 
+    niche = normalize_text(niche)
+    language = normalize_text(language)
     stage("researching")
-    research = research_provider.research(niche, platform)
+    research = _call_provider_with_language(
+        research_provider.research,
+        niche,
+        platform,
+        language=language,
+    )
+    research = normalize_strings(research)
+    research["language"] = language
     log.info("production_stage stage=researching event=done")
     if on_step is not None:
         on_step("researching_done")
@@ -241,7 +269,15 @@ def run_production(
     for attempt in range(3):
         if on_step is not None:
             on_step("scripting_progress")
-        script = script_provider.create_script(selected_topic, platform, research)
+        script = _call_provider_with_language(
+            script_provider.create_script,
+            selected_topic,
+            platform,
+            research,
+            language=language,
+        )
+        script = normalize_strings(script)
+        script["language"] = language
         hook = script.get("hook")
         hook_score = hook_scorer(hook if isinstance(hook, str) else "") if hook_scorer else 100
         retries_used = attempt

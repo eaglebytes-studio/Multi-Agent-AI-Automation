@@ -2,6 +2,8 @@
     [string]$BaseUrl = "https://multi-agent-api-vkeu.onrender.com",
     [string]$Niche = "beginner home gardening",
     [string]$Platform = "Instagram Reels",
+    [ValidateSet("auto", "en-US", "hi-IN", "bn-IN", "es-ES", "fr-FR", "pt-BR")]
+    [string]$Language = "auto",
     [bool]$DryRun = $true,
     [switch]$StatusOnly
 )
@@ -28,6 +30,9 @@ try {
         dry_run         = $DryRun
         idempotency_key = "$keyPrefix-$([guid]::NewGuid().ToString('N'))"
     }
+    if ($Language -ne "auto") {
+        $payload["language"] = $Language
+    }
 
     $start = Invoke-RestMethod -Method Post `
         -Uri "$BaseUrl/pipeline/auto-produce" `
@@ -46,7 +51,8 @@ try {
 
     Write-Host "Submitted job_id=$jobId"
 
-    for ($i = 0; $i -lt 30; $i++) {
+    $completed = $false
+    for ($i = 0; $i -lt 96; $i++) {
         $job = $null
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
@@ -73,13 +79,20 @@ try {
                  elseif ($job.job -and $null -ne $job.job.status) { $job.job.status }
                  else { $null }
 
-        Write-Host "[$i] status=$state"
+        $stage = if ($null -ne $job.current_stage) { $job.current_stage }
+                 elseif ($job.job -and $null -ne $job.job.current_stage) { $job.job.current_stage }
+                 else { "unknown" }
+        Write-Host "[$i] status=$state stage=$stage"
 
         if ($state -in @("completed", "failed", "hook_failed", "succeeded", "error")) {
             $job | ConvertTo-Json -Depth 10
+            $completed = $true
             break
         }
         Start-Sleep -Seconds 5
+    }
+    if (-not $completed) {
+        throw "Polling window expired after 8 minutes; job_id=$jobId may still be running. Query its status again."
     }
 }
 finally {

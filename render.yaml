@@ -65,6 +65,16 @@ services:
         sync: false
       - key: FFMPEG_BIN
         value: ffmpeg
+      - key: WATERMARK_TEXT
+        sync: false
+      - key: WATERMARK_IMAGE_PATH
+        sync: false
+      - key: WATERMARK_IMAGE_URL
+        sync: false
+      - key: WATERMARK_POSITION
+        sync: false
+      - key: WATERMARK_OPACITY
+        sync: false
       - key: PRODUCTION_JOB_STALE_SECONDS
         sync: false
       - key: API_ACCESS_TOKEN

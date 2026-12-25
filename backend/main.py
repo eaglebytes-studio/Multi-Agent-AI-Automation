@@ -22,6 +22,7 @@ import agents
 import media_pipeline
 import production_pipeline
 import storage_pipeline
+from text_normalization import normalize_text
 from db import (
     IS_SQLITE,
     AgentRun,
@@ -96,7 +97,7 @@ app = FastAPI(title="Multi-Agent AI Automation", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip().rstrip("/") for o in (os.getenv("CORS_ORIGINS") or DEFAULT_ORIGINS).split(",") if o.strip()],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "PATCH"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
@@ -139,6 +140,7 @@ class PipelineInput(BaseModel):
 class AutoProduceInput(BaseModel):
     niche: str = Field(min_length=1, max_length=1000)
     platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook"]
+    language: Literal["en-US", "hi-IN", "bn-IN", "es-ES", "fr-FR", "pt-BR"] | None = None
     dry_run: bool = True
     idempotency_key: str | None = Field(default=None, max_length=255)
     publish_at: datetime | None = None
@@ -147,6 +149,14 @@ class AutoProduceInput(BaseModel):
     @classmethod
     def strip_auto_produce_text(cls, value):
         return value.strip() if isinstance(value, str) else value
+
+
+class ProductionMetricsPatch(BaseModel):
+    views: int | None = Field(default=None, ge=0)
+    likes: int | None = Field(default=None, ge=0)
+    shares: int | None = Field(default=None, ge=0)
+    comments: int | None = Field(default=None, ge=0)
+    estimated_earnings_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 HOOK_WORDS = re.compile(r"\b[\w]+(?:['’][\w]+)?\b")
@@ -172,7 +182,7 @@ PIPELINE_STATUSES = {"pending", "rendering", "hook_failed", "rendered", "dispatc
 
 
 def _topic_hash(topic: str) -> str:
-    normalized = " ".join(topic.split()).casefold()
+    normalized = " ".join(normalize_text(topic).split()).casefold()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
@@ -240,6 +250,7 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "idempotency_key": job.idempotency_key,
         "niche": job.niche,
         "platform": job.platform,
+        "language": job.language,
         "dry_run": job.dry_run,
         "status": job.status,
         "current_stage": current_stage,
@@ -249,6 +260,11 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "script": job.script_json,
         "media_url": job.media_url,
         "pipeline_run_id": job.pipeline_run_id,
+        "views": job.views,
+        "likes": job.likes,
+        "shares": job.shares,
+        "comments": job.comments,
+        "estimated_earnings_usd": job.estimated_earnings_usd,
         "publish_at": _iso_utc(job.publish_at),
         "result": job.result_json,
         "error": job.error_message,
@@ -271,6 +287,34 @@ def _update_production_job(job_id: int, **values) -> None:
         for key, value in values.items():
             setattr(job, key, value)
         db.commit()
+
+
+def _production_metrics(db) -> dict:
+    job_count = db.scalar(select(func.count()).select_from(ProductionJob)) or 0
+    published_count = db.scalar(
+        select(func.count(ProductionJob.id))
+        .join(PipelineRun, ProductionJob.pipeline_run_id == PipelineRun.id)
+        .where(
+            (PipelineRun.status == "posted")
+            | (
+                PipelineRun.external_post_id.is_not(None)
+                & (PipelineRun.external_post_id != "")
+            )
+        )
+    ) or 0
+    totals = {
+        column: int(db.scalar(select(func.coalesce(func.sum(getattr(ProductionJob, column)), 0))) or 0)
+        for column in ("views", "likes", "shares", "comments")
+    }
+    earnings = db.scalar(
+        select(func.coalesce(func.sum(ProductionJob.estimated_earnings_usd), 0.0))
+    ) or 0.0
+    return {
+        "jobs": int(job_count),
+        "published": int(published_count),
+        **totals,
+        "estimated_earnings_usd": round(float(earnings), 2),
+    }
 
 
 def _ffmpeg_available() -> bool:
@@ -501,6 +545,7 @@ def _run_production_job(job_id: int) -> None:
             return
         niche = job.niche
         platform = job.platform
+        language = job.language
         dry_run = job.dry_run
         idempotency_key = job.idempotency_key
         publish_at = job.publish_at
@@ -551,6 +596,7 @@ def _run_production_job(job_id: int) -> None:
             niche,
             platform,
             dry_run=dry_run,
+            language=language,
             on_stage=mark_pipeline_stage,
             hook_scorer=_score_hook,
             on_step=mark_production_progress,
@@ -799,13 +845,14 @@ def health():
 
 @app.post("/pipeline/auto-produce", dependencies=[Depends(require_token)])
 def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
-    niche = " ".join(data.niche.split())
+    niche = " ".join(normalize_text(data.niche).split())
     if not niche:
         raise HTTPException(422, "niche is required")
     idempotency_key = data.idempotency_key
     if idempotency_key is not None and not idempotency_key:
         raise HTTPException(422, "idempotency_key must not be empty")
     idempotency_key = idempotency_key or f"auto-{uuid4().hex}"
+    language = data.language or media_pipeline.default_language()
 
     if not data.dry_run:
         missing = _production_missing(platform=data.platform)
@@ -828,6 +875,7 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
             idempotency_key=idempotency_key,
             niche=niche,
             platform=data.platform,
+            language=language,
             dry_run=data.dry_run,
             status="queued",
             current_stage="researching",
@@ -862,7 +910,10 @@ def list_auto_production_jobs(limit: int = Query(default=25, ge=1, le=100)):
             .order_by(ProductionJob.created_at.desc(), ProductionJob.id.desc())
             .limit(limit)
         ).all()
-        return {"jobs": [_production_job_dict(job) for job in jobs]}
+        return {
+            "jobs": [_production_job_dict(job) for job in jobs],
+            "totals": _production_metrics(db),
+        }
 
 
 @app.get("/pipeline/auto-produce/{job_id}", dependencies=[Depends(require_token)])
@@ -874,9 +925,31 @@ def get_auto_production_job(job_id: int):
         return {"job": _production_job_dict(job)}
 
 
+@app.patch("/pipeline/auto-produce/{job_id}/metrics", dependencies=[Depends(require_token)])
+def patch_auto_production_metrics(job_id: int, data: ProductionMetricsPatch):
+    values = {
+        key: value
+        for key, value in data.model_dump(exclude_unset=True).items()
+        if value is not None
+    }
+    if not values:
+        raise HTTPException(422, "Provide at least one non-negative production metric")
+
+    with Session() as db:
+        job = db.get(ProductionJob, job_id)
+        if not job:
+            raise HTTPException(404, "Auto-production job not found")
+        for key, value in values.items():
+            setattr(job, key, value)
+        job.updated_at = utcnow()
+        db.commit()
+        db.refresh(job)
+        return {"job": _production_job_dict(job)}
+
+
 @app.post("/pipeline/run", dependencies=[Depends(require_token)])
 def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
-    topic = " ".join(data.topic.split())
+    topic = " ".join(normalize_text(data.topic).split())
     if not topic:
         raise HTTPException(422, "topic is required")
     idempotency_key = data.idempotency_key.strip()
@@ -1141,6 +1214,11 @@ def production_status():
         "pexels_configured": media_pipeline.pexels_is_configured(),
         "unsplash_configured": media_pipeline.unsplash_is_configured(),
         "video_gen_configured": media_pipeline.video_gen_is_configured(),
+        "supported_languages": list(media_pipeline.EDGE_VOICES),
+        "tts_default_language": media_pipeline.default_language(),
+        "watermark_text": normalize_text(agents.env("WATERMARK_TEXT") or "Eaglebytes"),
+        "watermark_position": agents.env("WATERMARK_POSITION") or "top-right",
+        "watermark_opacity": agents.env("WATERMARK_OPACITY") or "0.8",
         "ffmpeg_configured": _ffmpeg_available(),
         "webhook_configured": bool(agents.env("ACTIVEPIECES_WEBHOOK_URL")),
         "platform_flags": {
@@ -1169,7 +1247,7 @@ def execute(name: str, data: RunInput, item: ContentItem | None) -> dict:
 def run_agent(agent_name: str, data: RunInput):
     if agent_name not in AGENTS:
         raise HTTPException(404, f"Unknown agent. Choose one of: {', '.join(AGENTS)}")
-    data.topic = data.topic.strip()
+    data.topic = normalize_text(data.topic.strip())
 
     item = None
     if agent_name in ("trend-research", "content-script"):
@@ -1244,6 +1322,7 @@ def stats():
         by_status = dict(db.execute(select(AgentRun.status, func.count()).group_by(AgentRun.status)).all())
         average = db.scalar(select(func.avg(AgentRun.latency_ms)))
         content = db.scalar(select(func.count()).select_from(ContentItem))
+        production_metrics = _production_metrics(db)
     success, errors = by_status.get("success", 0), by_status.get("error", 0)
     finished = success + errors
     return {
@@ -1253,6 +1332,7 @@ def stats():
         "success_rate": round(success / finished * 100, 1) if finished else None,
         "avg_latency_ms": round(float(average)) if average is not None else None,
         "content_items": content,
+        **production_metrics,
     }
 
 

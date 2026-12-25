@@ -14,6 +14,18 @@ const PRODUCTION_STAGES = [
   { id: 'webhook', label: 'Handoff' },
   { id: 'completed', label: 'Complete' },
 ];
+const PRODUCTION_WORKFLOW = [
+  { id: 'trigger', label: 'Trigger', description: 'Submit a niche, platform, and safe run mode.' },
+  { id: 'researching', label: 'Research', description: 'Find an original angle; sanitize provider text.' },
+  { id: 'scripting', label: 'Script Writer', description: 'Build a high-retention hook, scenes, and CTA.' },
+  { id: 'tts', label: 'Multi-Lang Voice', description: 'Speak the requested language with Edge neural TTS.' },
+  { id: 'visuals', label: 'Visuals', description: 'Find portrait 9:16 stock imagery for each scene.' },
+  { id: 'ffmpeg', label: 'FFmpeg + Watermark', description: 'Render H.264 with captions and Eaglebytes branding.' },
+  { id: 'upload', label: 'Cloudinary', description: 'Upload the rendered MP4 to public storage.' },
+  { id: 'webhook', label: 'Activepieces', description: 'Hand off only in explicit live mode.' },
+  { id: 'completed', label: 'Results & Earnings', description: 'Track results only when synced by webhook or PATCH.' },
+];
+const PRODUCTION_LANGUAGES = ['en-US', 'hi-IN', 'bn-IN', 'es-ES', 'fr-FR', 'pt-BR'];
 
 const AGENTS = [
   { name: 'trend-research', label: 'Trend Research', short: 'Research', description: 'Find the signal in what is trending.' },
@@ -27,7 +39,10 @@ const isProductionTerminal = (status) => ['completed', 'failed', 'hook_failed'].
 const EMPTY_DATA = {
   agents: AGENTS.map(({ name }) => ({ name, configured: false })),
   platformFlags: {},
-  stats: { total_runs: 0, success_rate: null, avg_latency_ms: null, content_items: 0 },
+  stats: {
+    total_runs: 0, success_rate: null, avg_latency_ms: null, content_items: 0,
+    jobs: 0, published: 0, views: 0, likes: 0, shares: 0, comments: 0, estimated_earnings_usd: 0,
+  },
   runs: [],
   items: [],
 };
@@ -54,7 +69,7 @@ function readToken() {
   }
 }
 
-async function request(path, token, body, signal, timeoutMs = 30000) {
+async function request(path, token, body, signal, timeoutMs = 30000, method) {
   if (!API) throw new Error('VITE_API_BASE_URL is not set for this build.');
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   if (body) headers['Content-Type'] = 'application/json';
@@ -67,7 +82,7 @@ async function request(path, token, body, signal, timeoutMs = 30000) {
   const timeout = window.setTimeout(abortRequest, timeoutMs);
   try {
     response = await fetch(API + path, {
-      method: body ? 'POST' : 'GET',
+      method: method || (body ? 'POST' : 'GET'),
       headers,
       body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal,
@@ -141,10 +156,96 @@ function Icon({ name, size = 18 }) {
   return <svg {...common}>{paths[name] || paths.sparkles}</svg>;
 }
 
-function Count({ value, suffix = '', decimals = 0 }) {
+function BrandLogo({ className = '' }) {
+  const [unavailable, setUnavailable] = useState(false);
+  return unavailable
+    ? <span className={`${className} brand-logo-fallback`} aria-label="Eaglebytes">E</span>
+    : <img className={className} src="/eaglebytes-logo-dark.png" alt="Eaglebytes" onError={() => setUnavailable(true)} />;
+}
+
+function ProductionWorkflow({ job }) {
+  const [selectedNode, setSelectedNode] = useState('trigger');
+  const failed = ['failed', 'hook_failed'].includes(job?.status);
+  const failedStage = failed ? stageFromError(job?.error) : null;
+  const activeStage = failed ? (failedStage || 'completed') : job?.current_stage;
+  const activeIndex = PRODUCTION_WORKFLOW.findIndex(({ id }) => id === activeStage);
+
+  useEffect(() => {
+    setSelectedNode(activeStage || 'trigger');
+  }, [job?.job_id, activeStage]);
+
+  const selected = PRODUCTION_WORKFLOW.find(({ id }) => id === selectedNode) || PRODUCTION_WORKFLOW[0];
+  return (
+    <section className="panel workflow-panel" aria-labelledby="workflow-heading">
+      <div className="section-heading">
+        <div><p className="eyebrow">EAGLEBYTES VIDEO FACTORY</p><h2 id="workflow-heading">Production workflow</h2></div>
+        <span className="pipeline-caption"><span className="tiny-live-dot" /> 9 connected stages</span>
+      </div>
+      <div className="workflow-canvas">
+        <svg className="workflow-connectors" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
+          {PRODUCTION_WORKFLOW.slice(0, -1).map((node, index) => {
+            const start = 56 + index * 111;
+            const active = Boolean(job) && (job.status === 'completed' || index < activeIndex);
+            const flowing = Boolean(job) && !isProductionTerminal(job.status) && index === activeIndex;
+            const path = `M ${start} 50 H ${start + 111}`;
+            return (
+              <g key={node.id}>
+                <path className="workflow-track" d={path} />
+                {active && <path className="workflow-complete-line" d={path} />}
+                {flowing && <path className="workflow-flow-line" d={path} />}
+              </g>
+            );
+          })}
+        </svg>
+        <div className="workflow-nodes">
+          {PRODUCTION_WORKFLOW.map((node, index) => {
+            const nodeIndex = index;
+            const state = node.id === 'trigger' && job
+              ? 'completed'
+              : job?.status === 'completed'
+                ? 'completed'
+                : failed && node.id === (failedStage || 'completed')
+                  ? 'error'
+                  : activeIndex >= 0 && nodeIndex < activeIndex
+                    ? 'completed'
+                    : activeIndex >= 0 && nodeIndex === activeIndex
+                      ? 'running'
+                      : 'idle';
+            return (
+              <button
+                type="button"
+                key={node.id}
+                className={`workflow-node workflow-${state} ${selectedNode === node.id ? 'is-selected' : ''}`}
+                onClick={() => setSelectedNode(node.id)}
+                aria-pressed={selectedNode === node.id}
+              >
+                <span className="workflow-node-index">{state === 'completed' ? <Icon name="check" size={12} /> : `0${index + 1}`}</span>
+                <strong>{node.label}</strong>
+                <small>{node.description}</small>
+                {node.id === 'ffmpeg' && (
+                  <span className="watermark-node-preview">
+                    <BrandLogo className="watermark-node-logo" />
+                    <span>{job?.script?.watermark_text || 'Eaglebytes'}</span>
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <div className="workflow-selected-detail">
+        <span className={`workflow-detail-dot ${job && selected.id === activeStage ? 'is-active' : ''}`} />
+        <span><strong>{selected.label}</strong><small>{selected.description}</small></span>
+        {job && <small className="workflow-job-context">Job #{job.job_id} · {job.current_stage || job.status}</small>}
+      </div>
+    </section>
+  );
+}
+
+function Count({ value, prefix = '', suffix = '', decimals = 0 }) {
   const count = useCountUp(value);
   if (count === null) return <>{'—'}</>;
-  return <>{count.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}{suffix}</>;
+  return <>{prefix}{count.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}{suffix}</>;
 }
 
 function CopyButton({ value }) {
@@ -227,6 +328,90 @@ function SettingsModal({ token, onClose, onSave }) {
           </div>
         </form>
         {DEMO_TOKEN && <p className="modal-footnote">A demo token is configured for this build. A saved token takes priority.</p>}
+      </section>
+    </div>
+  );
+}
+
+function MetricUpdateModal({ job, token, onClose, onSave, onUnauthorized }) {
+  const [values, setValues] = useState({
+    views: String(job.views ?? 0),
+    likes: String(job.likes ?? 0),
+    shares: String(job.shares ?? 0),
+    comments: String(job.comments ?? 0),
+    estimated_earnings_usd: String(job.estimated_earnings_usd ?? 0),
+  });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const fields = [
+    ['views', 'Views'],
+    ['likes', 'Likes'],
+    ['shares', 'Shares'],
+    ['comments', 'Comments'],
+    ['estimated_earnings_usd', 'Estimated earnings (USD)'],
+  ];
+
+  async function submit(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const body = Object.fromEntries(fields.map(([key]) => [
+        key,
+        key === 'estimated_earnings_usd' ? Number(values[key]) : Number.parseInt(values[key], 10),
+      ]));
+      const response = await request(
+        `/pipeline/auto-produce/${job.job_id}/metrics`,
+        token,
+        body,
+        undefined,
+        30000,
+        'PATCH',
+      );
+      onSave(response.job);
+      onClose();
+    } catch (requestError) {
+      if (requestError.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError(requestError.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      <section className="settings-modal metrics-modal" role="dialog" aria-modal="true" aria-labelledby="metrics-title">
+        <div className="modal-heading">
+          <div className="modal-icon"><Icon name="layers" /></div>
+          <button className="icon-button" type="button" onClick={onClose} aria-label="Close metrics"><Icon name="close" /></button>
+        </div>
+        <p className="eyebrow">JOB #{job.job_id}</p>
+        <h2 id="metrics-title">Sync verified results</h2>
+        <p className="modal-copy">Enter values received from your publishing workflow or platform analytics. Nothing is estimated or populated automatically.</p>
+        <form className="metrics-form" onSubmit={submit}>
+          {fields.map(([key, label]) => (
+            <label className="form-field" key={key}>
+              <span className="field-label">{label}</span>
+              <input
+                className="text-input"
+                type="number"
+                min="0"
+                step={key === 'estimated_earnings_usd' ? '0.01' : '1'}
+                value={values[key]}
+                onChange={(event) => setValues((current) => ({ ...current, [key]: event.target.value }))}
+                required
+              />
+            </label>
+          ))}
+          {error && <p className="inline-error" role="alert">{error}</p>}
+          <div className="modal-actions">
+            <button className="button button-quiet" type="button" onClick={onClose}>Cancel</button>
+            <button className="button button-primary" type="submit" disabled={busy}>{busy ? 'Saving…' : 'Save metrics'}</button>
+          </div>
+        </form>
       </section>
     </div>
   );
@@ -427,7 +612,7 @@ function RecentProductionJob({ job, selected, onSelect }) {
   );
 }
 
-function MetricCard({ label, value, suffix = '', decimals = 0, icon, tone, helper }) {
+function MetricCard({ label, value, prefix = '', suffix = '', decimals = 0, icon, tone, helper }) {
   return (
     <article className={`metric-card metric-${tone}`}>
       <div className="metric-top">
@@ -435,7 +620,7 @@ function MetricCard({ label, value, suffix = '', decimals = 0, icon, tone, helpe
         <span className="metric-live">LIVE</span>
       </div>
       <p className="metric-label">{label}</p>
-      <p className="metric-value"><Count value={value} suffix={suffix} decimals={decimals} /></p>
+      <p className="metric-value"><Count value={value} prefix={prefix} suffix={suffix} decimals={decimals} /></p>
       <p className="metric-helper">{helper}</p>
     </article>
   );
@@ -502,6 +687,7 @@ export default function App() {
   const [topic, setTopic] = useState('');
   const [platform, setPlatform] = useState('Instagram Reels');
   const [productionPlatform, setProductionPlatform] = useState('Instagram Reels');
+  const [language, setLanguage] = useState('');
   const [niche, setNiche] = useState('');
   const [dryRun, setDryRun] = useState(true);
   const [productionStatus, setProductionStatus] = useState(null);
@@ -517,6 +703,7 @@ export default function App() {
   const [runError, setRunError] = useState('');
   const [activeTab, setActiveTab] = useState('runs');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
 
   const checkHealth = useCallback(async () => {
     if (!API) {
@@ -684,6 +871,7 @@ export default function App() {
       const response = await request('/pipeline/auto-produce', token, {
         niche: niche.trim(),
         platform: productionPlatform,
+        ...(language ? { language } : {}),
         dry_run: dryRun,
         idempotency_key: idempotencyKey,
       });
@@ -710,6 +898,14 @@ export default function App() {
         setProductionMissing(Array.isArray(error.data?.missing) ? error.data.missing : []);
       }
     }
+  }
+
+  async function saveMetrics(updatedJob) {
+    setProductionJob(updatedJob);
+    setProductionJobs((current) => current.map((job) => (
+      job.job_id === updatedJob.job_id ? updatedJob : job
+    )));
+    await load();
   }
 
   async function run(event) {
@@ -761,8 +957,8 @@ export default function App() {
     <div className="app-shell">
       <header className="topbar">
         <a className="brand" href="#" aria-label="Command Center home">
-          <span className="brand-mark"><span /><span /><span /></span>
-          <span className="brand-copy"><strong>MAI<span>.</span></strong><small>COMMAND CENTER</small></span>
+          <BrandLogo className="brand-logo" />
+          <span className="brand-copy"><strong>Eaglebytes</strong><small>VIDEO FACTORY</small></span>
         </a>
         <div className="topbar-right">
           <div className="environment-tag"><span className="environment-dot" /> PRODUCTION WORKSPACE</div>
@@ -792,11 +988,13 @@ export default function App() {
           <aside className="notice-banner" role="alert"><span>{loadError}</span><button className="text-button" type="button" onClick={() => { load(); checkHealth(); }}>Try again <Icon name="refresh" size={14} /></button></aside>
         )}
 
+        <ProductionWorkflow job={productionJob} />
+
         <section className="panel production-panel" aria-labelledby="production-heading">
           <div className="section-heading production-heading">
             <div>
-              <p className="eyebrow">AUTONOMOUS VIDEO WORKFLOW</p>
-              <h2 id="production-heading">Auto-produce a short</h2>
+              <p className="eyebrow">AUTONOMOUS VIDEO FACTORY</p>
+              <h2 id="production-heading">Produce a branded short</h2>
             </div>
             <span className={`production-mode ${dryRun ? 'mode-dry-run' : 'mode-live'}`}>
               <span />{dryRun ? 'SAFE DRY RUN' : 'LIVE PUBLISH'}
@@ -825,6 +1023,17 @@ export default function App() {
                 {PRODUCTION_PLATFORMS.map((value) => <option key={value} value={value}>{value}</option>)}
               </select>
             </label>
+            <label className="form-field production-language">
+              <span className="field-label">Voiceover language</span>
+              <select className="text-input" value={language} onChange={(event) => setLanguage(event.target.value)}>
+                <option value="">Default ({productionStatus?.tts_default_language || 'en-US'})</option>
+                {PRODUCTION_LANGUAGES.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </label>
+            <div className="watermark-preview" aria-label="Watermark preview">
+              <span className="field-label">Burned-in watermark</span>
+              <span className="watermark-preview-card"><BrandLogo className="watermark-preview-logo" /><span>{productionStatus?.watermark_text || 'Eaglebytes'}</span><small>{productionStatus?.watermark_position || 'top-right'} · {Math.round(Number(productionStatus?.watermark_opacity || 0.8) * 100)}%</small></span>
+            </div>
             <label className="dry-run-toggle">
               <input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} />
               <span className="toggle-track"><span /></span>
@@ -860,6 +1069,11 @@ export default function App() {
               {productionJob && <ProductionStageTracker job={productionJob} />}
               {productionJob?.pipeline_run_id && (
                 <p className="production-run-id">Pipeline run <strong>#{productionJob.pipeline_run_id}</strong></p>
+              )}
+              {productionJob?.status === 'completed' && (
+                <button className="button button-quiet metrics-edit-button" type="button" onClick={() => setMetricsOpen(true)}>
+                  Update verified metrics
+                </button>
               )}
               {productionJob?.status === 'completed' && productionJob.media_url && (
                 <div className="production-media">
@@ -929,11 +1143,14 @@ export default function App() {
         </section>
 
         <section className="metrics-grid" aria-label="Workspace metrics">
-          <MetricCard label="Total runs" value={stats.total_runs} icon="sparkles" tone="violet" helper="All-time agent executions" />
-          <MetricCard label="Success rate" value={stats.success_rate} suffix="%" decimals={1} icon="check" tone="emerald" helper="Completed without errors" />
-          <MetricCard label="Avg. latency" value={stats.avg_latency_ms} suffix=" ms" icon="clock" tone="cyan" helper="Across completed runs" />
-          <MetricCard label="Content items" value={stats.content_items} icon="files" tone="amber" helper="Saved to your workspace" />
+          <MetricCard label="Jobs" value={stats.jobs} icon="layers" tone="violet" helper="Persisted production runs" />
+          <MetricCard label="Published" value={stats.published} icon="check" tone="emerald" helper="Confirmed platform posts" />
+          <MetricCard label="Views" value={stats.views} icon="sparkles" tone="cyan" helper="Synced platform total" />
+          <MetricCard label="Likes" value={stats.likes} icon="check" tone="emerald" helper="Synced platform total" />
+          <MetricCard label="Shares" value={stats.shares} icon="arrow" tone="violet" helper="Synced platform total" />
+          <MetricCard label="Est. Earnings" value={stats.estimated_earnings_usd} prefix="$" decimals={2} icon="clock" tone="amber" helper="Reported USD total" />
         </section>
+        <p className="metrics-sync-note">Views, likes, shares, comments, and earnings sync via your publishing webhook or authenticated metrics PATCH. No values are invented.</p>
 
         <AgentPipeline agent={agent} onSelect={(next) => { setAgent(next); setRunError(''); }} runs={data.runs} runningAgent={runningAgent} />
 
@@ -1015,9 +1232,16 @@ export default function App() {
           <div className="activity-footer"><span>Showing latest {activeTab === 'runs' ? 'agent activity' : 'content items'}</span><button className="icon-button refresh-button" type="button" onClick={() => { load(); checkHealth(); }} aria-label="Refresh dashboard" title="Refresh dashboard"><Icon name="refresh" size={16} /></button></div>
         </section>
 
-        <footer className="dashboard-footer"><span><span className="footer-mark">M</span> Multi-Agent AI Automation</span><span>Built for ideas that move.</span></footer>
+        <footer className="dashboard-footer"><span><BrandLogo className="footer-logo" /> Eaglebytes Faceless Video Factory</span><span>Built for ideas that move.</span></footer>
       </main>
       {settingsOpen && <SettingsModal token={token} onClose={() => setSettingsOpen(false)} onSave={saveToken} />}
+      {metricsOpen && productionJob && <MetricUpdateModal
+        job={productionJob}
+        token={token}
+        onClose={() => setMetricsOpen(false)}
+        onSave={saveMetrics}
+        onUnauthorized={() => { setMetricsOpen(false); setViewMode(true); setProductionError('Reconnect your access token to update metrics.'); }}
+      />}
     </div>
   );
 }

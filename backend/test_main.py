@@ -10,6 +10,8 @@ for key in (
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
     "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY", "UNSPLASH_ACCESS_KEY",
     "PRODUCTION_JOB_STALE_SECONDS",
+    "WATERMARK_TEXT", "WATERMARK_IMAGE_PATH", "WATERMARK_IMAGE_URL",
+    "WATERMARK_POSITION", "WATERMARK_OPACITY",
 ):
     os.environ[key] = ""
 os.environ["PRODUCTION_JOB_STALE_SECONDS"] = "600"
@@ -35,6 +37,7 @@ import main
 import media_pipeline
 import production_pipeline
 import storage_pipeline
+from text_normalization import normalize_text
 
 try:
     production_pipeline._validate_public_mp4_url("https://cdn.example.test/not-a-video.mov")
@@ -78,12 +81,19 @@ with legacy_engine.begin() as connection:
     ))
 db.ensure_production_job_stage_columns(legacy_engine)
 legacy_columns = {column["name"] for column in inspect(legacy_engine).get_columns("production_jobs")}
-assert {"current_stage", "stage_updated_at"} <= legacy_columns
+assert {
+    "current_stage", "stage_updated_at", "language", "views", "likes", "shares",
+    "comments", "estimated_earnings_usd",
+} <= legacy_columns
 with legacy_engine.connect() as connection:
     migrated_job = connection.execute(text(
-        "SELECT current_stage, stage_updated_at FROM production_jobs WHERE id = 1"
+        "SELECT current_stage, stage_updated_at, language, views, likes, shares, comments, "
+        "estimated_earnings_usd FROM production_jobs WHERE id = 1"
     )).one()
     assert migrated_job.current_stage == "tts" and migrated_job.stage_updated_at is not None
+    assert migrated_job.language == "en-US"
+    assert (migrated_job.views, migrated_job.likes, migrated_job.shares, migrated_job.comments) == (0, 0, 0, 0)
+    assert migrated_job.estimated_earnings_usd == 0
 legacy_engine.dispose()
 
 ranked = discovery.rank_video_details([
@@ -206,6 +216,45 @@ assert "subtitles=" in " ".join(ffmpeg_command)
 assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "veryfast"
 assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "1"
 assert "-movflags" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-movflags") + 1] == "+faststart"
+fallback_filter = ffmpeg_command[ffmpeg_command.index("-filter_complex") + 1]
+assert "drawtext=" in fallback_filter and "Eaglebytes" in fallback_filter
+image_watermark_command = media_pipeline.build_ffmpeg_command(
+    [Path("scene.png")],
+    Path("voice.wav"),
+    Path("captions.srt"),
+    Path("short.mp4"),
+    watermark_image_path=Path("logo.png"),
+    watermark_position="bottom-left",
+    watermark_opacity=0.65,
+)
+image_watermark_filter = image_watermark_command[image_watermark_command.index("-filter_complex") + 1]
+assert "overlay=x=48:y=H-h-48" in image_watermark_filter
+assert "scale=220:-1" in image_watermark_filter and "aa=0.65" in image_watermark_filter
+assert media_pipeline.edge_voice_for_language("en-US") == "en-US-AriaNeural"
+assert media_pipeline.edge_voice_for_language("hi-IN") == "hi-IN-SwaraNeural"
+assert media_pipeline.edge_voice_for_language("bn-IN") == "bn-IN-TanishaaNeural"
+assert media_pipeline.edge_voice_for_language("es-ES") == "es-ES-ElviraNeural"
+assert media_pipeline.edge_voice_for_language("fr-FR") == "fr-FR-DeniseNeural"
+assert media_pipeline.edge_voice_for_language("pt-BR") == "pt-BR-FranciscaNeural"
+assert media_pipeline.default_language() == "en-US"
+assert media_pipeline.edge_voice_for_language("hi-IN") == "hi-IN-SwaraNeural"
+os.environ["TTS_EDGE_VOICE"] = "hi-IN-CustomNeural"
+assert media_pipeline.default_language() == "hi-IN"
+assert media_pipeline.edge_voice_for_language("hi-IN") == "hi-IN-CustomNeural"
+assert media_pipeline.edge_voice_for_language("en-US") == "en-US-AriaNeural"
+os.environ["TTS_EDGE_VOICE"] = ""
+try:
+    media_pipeline.build_ffmpeg_command(
+        [Path("scene.png")], Path("voice.wav"), Path("captions.srt"), Path("short.mp4"),
+        watermark_opacity=1.1,
+    )
+    raise AssertionError("FFmpeg builder accepted invalid watermark opacity")
+except media_pipeline.MediaPipelineError:
+    pass
+assert normalize_text("FranÃ§ais") == "Français"
+assert normalize_text("âthey") == "they"
+assert normalize_text("â»ï¸ð±") == ""
+assert "âthey" not in normalize_text("A âthey should appear")
 
 os.environ["TTS_PROVIDER"] = "edge"
 assert media_pipeline.tts_provider() == "edge"
@@ -345,8 +394,12 @@ def mock_edge_tts_configured():
     return os.getenv("TTS_PROVIDER", "").strip().lower() == "edge"
 
 
-def mock_edge_render(text, destination):
+edge_languages = []
+
+
+def mock_edge_render(text, destination, language=None):
     assert text == SCRIPT["voiceover"]
+    edge_languages.append(language)
     Path(destination).write_bytes(b"mock-mp3")
 
 
@@ -382,6 +435,9 @@ os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
 try:
     rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(SCRIPT, MockLiveUploader())
     assert rendered["status"] == "rendered" and rendered["media_url"].endswith(".mp4")
+    localized_script = {**SCRIPT, "language": "hi-IN"}
+    media_pipeline.ConfiguredMediaRenderer().render_with_uploader(localized_script, MockLiveUploader())
+    assert "hi-IN" in edge_languages
     os.environ["PEXELS_API_KEY"] = ""
     os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
     unsplash_rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
@@ -413,12 +469,12 @@ class TrackingTemporaryDirectory(real_temporary_directory):
         return path
 
 
-def failing_edge_render(text, destination):
+def failing_edge_render(text, destination, language=None):
     Path(destination).write_bytes(b"partial-mp3")
     raise media_pipeline.MediaPipelineError("edge TTS request failed (TimeoutError)", stage="tts")
 
 
-def successful_edge_render(text, destination):
+def successful_edge_render(text, destination, language=None):
     Path(destination).write_bytes(b"mock-mp3")
 
 
@@ -607,6 +663,24 @@ with TestClient(main.app) as client:
     assert all(scene["on_screen_caption"] for scene in normalized["scenes"])
     assert 4 <= len(normalized["hashtags"]) <= 6 and normalized["hashtags"][0] == "#Shorts"
     assert normalized["description"] and normalized["pinned_comment"]
+    mojibake_script = agents.parse_script(json.dumps({
+        **SCRIPT,
+        "hook": "âthey can fix this",
+        "voiceover": VOICEOVER.replace("surprising", "â»ï¸ð±"),
+        "description": "FranÃ§ais",
+        "caption": "A âthey tip",
+        "hashtags": ["#FranÃ§ais"],
+        "scenes": [{
+            **SCRIPT["scenes"][0],
+            "on_screen_caption": "âthey can start",
+        }],
+    }))
+    normalized_text = json.dumps(mojibake_script, ensure_ascii=False)
+    assert "âthey" not in normalized_text and "â»ï¸ð±" not in normalized_text
+    assert "FranÃ§ais" not in normalized_text
+    assert mojibake_script["hook"] == "they can fix this"
+    assert mojibake_script["description"] == "Français"
+    assert "âthey" not in mojibake_script["scenes"][0]["on_screen_caption"]
     try:
         agents.parse_script('{"title":"Missing scenes"}')
         raise AssertionError("parse_script accepted a script with no scenes")
@@ -708,6 +782,15 @@ with TestClient(main.app) as client:
     assert preflight.headers["access-control-allow-origin"] == "https://frontend-livc.vercel.app"
     preflight = client.options("/api/runs", headers={"Origin": "https://multi-agent-ai-automation.vercel.app", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"})
     assert preflight.headers["access-control-allow-origin"] == "https://multi-agent-ai-automation.vercel.app"
+    patch_preflight = client.options(
+        "/pipeline/auto-produce/1/metrics",
+        headers={
+            "Origin": "https://multi-agent-ai-automation.vercel.app",
+            "Access-Control-Request-Method": "PATCH",
+            "Access-Control-Request-Headers": "authorization,content-type",
+        },
+    )
+    assert patch_preflight.headers["access-control-allow-methods"].find("PATCH") >= 0
 
     pipeline_path = "/pipeline/run"
     disabled = client.post(pipeline_path, json={
@@ -876,6 +959,14 @@ with TestClient(main.app) as client:
         f"/pipeline/auto-produce/{production_job_id}", headers=AUTH
     ).json()["job"]
     assert completed_job["status"] == "completed", completed_job
+    assert completed_job["language"] == "en-US"
+    assert (
+        completed_job["views"],
+        completed_job["likes"],
+        completed_job["shares"],
+        completed_job["comments"],
+        completed_job["estimated_earnings_usd"],
+    ) == (0, 0, 0, 0, 0.0)
     assert completed_job["current_stage"] == "completed"
     assert completed_job["stage_updated_at"] and completed_job["updated_at"]
     assert completed_job["media_url"] == "https://cdn.example.test/mock-production.mp4"
@@ -892,6 +983,48 @@ with TestClient(main.app) as client:
         if job["job_id"] == production_job_id
     )
     assert recent_job["current_stage"] == "completed" and recent_job["stage_updated_at"]
+    assert recent_jobs_response.json()["totals"]["jobs"] >= 1
+    assert recent_jobs_response.json()["totals"]["views"] == 0
+    assert client.patch(
+        f"/pipeline/auto-produce/{production_job_id}/metrics",
+        json={"views": 1200},
+    ).status_code == 401
+    assert client.patch(
+        f"/pipeline/auto-produce/{production_job_id}/metrics",
+        json={"views": -1},
+        headers=AUTH,
+    ).status_code == 422
+    assert client.patch(
+        f"/pipeline/auto-produce/{production_job_id}/metrics",
+        json={},
+        headers=AUTH,
+    ).status_code == 422
+    patched_metrics = client.patch(
+        f"/pipeline/auto-produce/{production_job_id}/metrics",
+        json={
+            "views": 1200,
+            "likes": 95,
+            "shares": 14,
+            "comments": 7,
+            "estimated_earnings_usd": 3.25,
+        },
+        headers=AUTH,
+    )
+    assert patched_metrics.status_code == 200
+    assert patched_metrics.json()["job"]["views"] == 1200
+    assert patched_metrics.json()["job"]["estimated_earnings_usd"] == 3.25
+    metric_stats = client.get("/api/dashboard/stats", headers=AUTH).json()
+    assert metric_stats["jobs"] >= 1
+    assert (
+        metric_stats["published"],
+        metric_stats["views"],
+        metric_stats["likes"],
+        metric_stats["shares"],
+        metric_stats["comments"],
+        metric_stats["estimated_earnings_usd"],
+    ) == (0, 1200, 95, 14, 7, 3.25)
+    recent_metrics = client.get("/pipeline/auto-produce?limit=10", headers=AUTH).json()["totals"]
+    assert recent_metrics["views"] == 1200 and recent_metrics["estimated_earnings_usd"] == 3.25
     assert client.get("/pipeline/auto-produce").status_code == 401
     duplicate_job = client.post("/pipeline/auto-produce", json={
         "niche": "a different niche is ignored by idempotency",
@@ -903,6 +1036,19 @@ with TestClient(main.app) as client:
     assert production_mocks["upload_title"] == completed_job["script"]["title"]
     with db.Session() as session:
         assert session.query(db.PipelineRun).count() == pipeline_count_before_dry_run
+    localized_response = client.post("/pipeline/auto-produce", json={
+        "niche": "beginner home gardening",
+        "platform": "Instagram Reels",
+        "language": "hi-IN",
+        "idempotency_key": "safe-auto-production-hi-in",
+    }, headers=AUTH)
+    assert localized_response.status_code == 200
+    localized_job_id = localized_response.json()["job"]["job_id"]
+    localized_job = client.get(
+        f"/pipeline/auto-produce/{localized_job_id}", headers=AUTH
+    ).json()["job"]
+    assert localized_job["language"] == "hi-IN"
+    assert localized_job["script"]["language"] == "hi-IN"
 
     class BadHookScriptProvider:
         def __init__(self):
@@ -1093,6 +1239,14 @@ with TestClient(main.app) as client:
     assert stage_snapshots == [
         "researching", "scripting", "tts", "visuals", "ffmpeg", "upload", "webhook",
     ]
+    assert client.get("/api/dashboard/stats", headers=AUTH).json()["published"] == 0
+    with db.Session() as session:
+        posted_job = session.get(db.ProductionJob, ready_job["job_id"])
+        posted_run = session.get(db.PipelineRun, posted_job.pipeline_run_id)
+        posted_run.status = "posted"
+        posted_run.external_post_id = "mock-platform-post"
+        session.commit()
+    assert client.get("/api/dashboard/stats", headers=AUTH).json()["published"] == 1
 
     def create_failure_job(key):
         with db.Session() as session:
