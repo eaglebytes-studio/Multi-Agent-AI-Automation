@@ -2,7 +2,8 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
-from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, create_engine, text, update
+from sqlalchemy import JSON, Boolean, DateTime, Integer, String, Text, create_engine, inspect, text, update
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 load_dotenv()
@@ -87,6 +88,8 @@ class ProductionJob(Base):
     platform: Mapped[str] = mapped_column(String(40), nullable=False)
     dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", server_default=text("'queued'"))
+    current_stage: Mapped[str | None] = mapped_column(String(32))
+    stage_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
     selected_topic: Mapped[str | None] = mapped_column(Text)
     angle_summary: Mapped[str | None] = mapped_column(Text)
     script_json: Mapped[dict | None] = mapped_column(JSON)
@@ -97,6 +100,38 @@ class ProductionJob(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:
+    target = bind or engine
+    inspector = inspect(target)
+    if not inspector.has_table("production_jobs"):
+        return
+    existing = {column["name"] for column in inspector.get_columns("production_jobs")}
+    additions = {
+        "current_stage": String(32),
+        "stage_updated_at": DateTime(),
+    }
+    with target.begin() as connection:
+        for name, column_type in additions.items():
+            if name in existing:
+                continue
+            type_sql = column_type.compile(dialect=connection.dialect)
+            connection.execute(text(f"ALTER TABLE production_jobs ADD COLUMN {name} {type_sql}"))
+        connection.execute(text(
+            "UPDATE production_jobs "
+            "SET current_stage = CASE "
+            "WHEN status = 'researching' THEN 'researching' "
+            "WHEN status = 'scripting' THEN 'scripting' "
+            "WHEN status = 'rendering' THEN 'tts' "
+            "WHEN status = 'completed' THEN 'completed' "
+            "WHEN status IN ('failed', 'hook_failed') THEN 'failed' "
+            "ELSE 'researching' END "
+            "WHERE current_stage IS NULL"
+        ))
+        connection.execute(text(
+            "UPDATE production_jobs SET stage_updated_at = updated_at WHERE stage_updated_at IS NULL"
+        ))
 
 
 def recover_stale_production_jobs(
@@ -121,6 +156,8 @@ def recover_stale_production_jobs(
         .where(*conditions)
         .values(
             status="failed",
+            current_stage="failed",
+            stage_updated_at=current_time,
             error_message="Job interrupted by server restart or render timeout",
             updated_at=current_time,
         )

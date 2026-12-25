@@ -198,13 +198,20 @@ def _stock_photo_query(prompt: str) -> str:
     return query or "nature"
 
 
-def _download_unsplash_photo(prompt: str, destination: Path) -> None:
+def _download_unsplash_photo(
+    prompt: str,
+    destination: Path,
+    *,
+    on_heartbeat: Callable[[], None] | None = None,
+) -> None:
     api_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
     if not api_key:
         raise MediaPipelineError("Configure UNSPLASH_ACCESS_KEY for stock visuals")
 
     headers = {"Authorization": f"Client-ID {api_key}"}
     try:
+        if on_heartbeat:
+            on_heartbeat()
         response = httpx.get(
             UNSPLASH_API_URL,
             headers=headers,
@@ -213,6 +220,8 @@ def _download_unsplash_photo(prompt: str, destination: Path) -> None:
         )
         response.raise_for_status()
         results = response.json()
+        if on_heartbeat:
+            on_heartbeat()
     except (httpx.HTTPError, ValueError) as exc:
         raise MediaPipelineError(f"Unsplash photo search failed ({type(exc).__name__})") from exc
 
@@ -242,11 +251,19 @@ def _download_unsplash_photo(prompt: str, destination: Path) -> None:
         raise MediaPipelineError("Unsplash photo result omitted its download tracking URL")
 
     try:
+        if on_heartbeat:
+            on_heartbeat()
         download_response = httpx.get(download_location, headers=headers, timeout=MEDIA_TIMEOUT)
         download_response.raise_for_status()
+        if on_heartbeat:
+            on_heartbeat()
     except httpx.HTTPError as exc:
         raise MediaPipelineError(f"Unsplash download tracking failed ({type(exc).__name__})") from exc
+    if on_heartbeat:
+        on_heartbeat()
     _download(asset_url, destination)
+    if on_heartbeat:
+        on_heartbeat()
     if not destination.stat().st_size:
         raise MediaPipelineError("Unsplash photo download returned an empty image")
 
@@ -433,6 +450,7 @@ def build_ffmpeg_command(
         "-threads", "1",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
+        "-movflags", "+faststart",
         "-shortest",
         "-movflags", "+faststart",
         "-s", "1080x1920",
@@ -497,6 +515,11 @@ class ConfiguredMediaRenderer:
             scene_duration = target_duration / len(scenes)
             image_paths = []
             with _tracked_stage("visuals", on_step):
+                visuals_heartbeat = (
+                    (lambda: on_step("visuals_progress"))
+                    if on_step
+                    else None
+                )
                 for index, scene in enumerate(scenes, 1):
                     if on_step:
                         on_step("visuals_progress")
@@ -507,7 +530,11 @@ class ConfiguredMediaRenderer:
                     if selected_visual == "pexels":
                         _download_pexels_photo(scene["visual"], image_path)
                     elif selected_visual == "unsplash":
-                        _download_unsplash_photo(scene["visual"], image_path)
+                        _download_unsplash_photo(
+                            scene["visual"],
+                            image_path,
+                            on_heartbeat=visuals_heartbeat,
+                        )
                     else:
                         _post_asset(
                             video_gen_url if use_video_gen else visual_url,

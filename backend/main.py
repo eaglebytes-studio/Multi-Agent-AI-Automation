@@ -30,6 +30,7 @@ from db import (
     PipelineRun,
     ProductionJob,
     Session,
+    ensure_production_job_stage_columns,
     engine,
     recover_stale_production_jobs,
     utcnow,
@@ -45,6 +46,7 @@ DEFAULT_ORIGINS = "https://multi-agent-ai-automation.vercel.app,https://frontend
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(engine)
+    ensure_production_job_stage_columns()
     stale_after_seconds = _production_job_stale_seconds()
     recovered = recover_stale_production_jobs(
         stale_after_seconds=stale_after_seconds,
@@ -223,6 +225,16 @@ def _pipeline_response(
 
 
 def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> dict:
+    current_stage = job.current_stage or {
+        "queued": "researching",
+        "researching": "researching",
+        "scripting": "scripting",
+        "rendering": "tts",
+        "simulating_media": "scripting",
+        "completed": "completed",
+        "failed": "failed",
+        "hook_failed": "failed",
+    }.get(job.status, "failed")
     return {
         "job_id": job.id,
         "idempotency_key": job.idempotency_key,
@@ -230,6 +242,8 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "platform": job.platform,
         "dry_run": job.dry_run,
         "status": job.status,
+        "current_stage": current_stage,
+        "stage_updated_at": _iso_utc(job.stage_updated_at or job.updated_at),
         "selected_topic": job.selected_topic,
         "angle_summary": job.angle_summary,
         "script": job.script_json,
@@ -245,6 +259,10 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
 
 
 def _update_production_job(job_id: int, **values) -> None:
+    now = utcnow()
+    values.setdefault("updated_at", now)
+    if "current_stage" in values:
+        values.setdefault("stage_updated_at", values["updated_at"])
     with Session() as db:
         job = db.get(ProductionJob, job_id)
         if not job:
@@ -509,15 +527,24 @@ def _run_production_job(job_id: int) -> None:
                 stage_name,
                 event_name,
             )
-        updates = {"updated_at": utcnow()}
+        updates = {"current_stage": stage_name}
         if status:
             updates["status"] = status
         _update_production_job(job_id, **updates)
 
     def mark_pipeline_stage(status: str) -> None:
-        current_stage["name"] = status
+        current_stage["name"] = (
+            "tts" if status == "rendering" and not dry_run
+            else "scripting" if status in {"rendering", "simulating_media"}
+            else status
+        )
         log.info("production_stage job_id=%s stage=%s event=start", job_id, status)
-        _update_production_job(job_id, status=status, updated_at=utcnow())
+        _update_production_job(job_id, status=status, current_stage=current_stage["name"])
+
+    def mark_production_progress(event: str) -> None:
+        stage_name = event.rpartition("_")[0]
+        media_stages = {"tts", "visuals", "ffmpeg", "upload"}
+        mark_progress(event, status="rendering" if stage_name in media_stages else None)
 
     try:
         production = production_pipeline.run_production(
@@ -526,7 +553,7 @@ def _run_production_job(job_id: int) -> None:
             dry_run=dry_run,
             on_stage=mark_pipeline_stage,
             hook_scorer=_score_hook,
-            on_step=lambda event: mark_progress(event, status="rendering"),
+            on_step=mark_production_progress,
         )
         result = {
             "selected_topic": production["selected_topic"],
@@ -555,6 +582,7 @@ def _run_production_job(job_id: int) -> None:
         _update_production_job(
             job_id,
             status="completed",
+            current_stage="completed",
             selected_topic=production["selected_topic"],
             angle_summary=production["angle_summary"],
             script_json=production["script"],
@@ -567,8 +595,9 @@ def _run_production_job(job_id: int) -> None:
         _update_production_job(
             job_id,
             status="hook_failed",
+            current_stage="failed",
+            error_message=f"scripting failed: {str(exc)}",
             result_json={"hook_score": exc.hook_score, "retries_used": exc.retries_used},
-            error_message=str(exc),
         )
     except Exception as exc:
         stage = getattr(exc, "stage", None) or current_stage["name"]
@@ -578,6 +607,8 @@ def _run_production_job(job_id: int) -> None:
             or isinstance(exc, agents.AgentError) and exc.status == 504
         ):
             error_message = f"{stage} timed out"
+        elif isinstance(exc, agents.AgentError):
+            error_message = f"{stage} failed (HTTP {exc.status})"
         elif isinstance(
             exc,
             (
@@ -603,6 +634,7 @@ def _run_production_job(job_id: int) -> None:
         _update_production_job(
             job_id,
             status="failed",
+            current_stage="failed",
             error_message=error_message,
         )
 
@@ -798,6 +830,8 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
             platform=data.platform,
             dry_run=data.dry_run,
             status="queued",
+            current_stage="researching",
+            stage_updated_at=utcnow(),
             publish_at=_naive_utc(data.publish_at),
         )
         db.add(job)
@@ -818,6 +852,17 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
     with Session() as db:
         job = db.get(ProductionJob, job_id)
         return {"job": _production_job_dict(job)}
+
+
+@app.get("/pipeline/auto-produce", dependencies=[Depends(require_token)])
+def list_auto_production_jobs(limit: int = Query(default=25, ge=1, le=100)):
+    with Session() as db:
+        jobs = db.scalars(
+            select(ProductionJob)
+            .order_by(ProductionJob.created_at.desc(), ProductionJob.id.desc())
+            .limit(limit)
+        ).all()
+        return {"jobs": [_production_job_dict(job) for job in jobs]}
 
 
 @app.get("/pipeline/auto-produce/{job_id}", dependencies=[Depends(require_token)])

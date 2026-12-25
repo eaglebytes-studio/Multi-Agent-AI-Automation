@@ -46,6 +46,7 @@ class LiveResearchProvider:
             "copy titles, dialogue, or scene sequences.",
             as_json=True,
             web_search=agents.llm_provider() == "gemini",
+            gemini_max_attempts=2,
         )
         try:
             data = json.loads(result["text"])
@@ -60,7 +61,7 @@ class LiveResearchProvider:
         return {
             "selected_topic": topic.strip(),
             "angle_summary": angle.strip(),
-            "video_context": agents.video_discovery_context(topic.strip()),
+            "video_context": agents.video_discovery_context(topic.strip(), gemini_max_attempts=1),
         }
 
 
@@ -128,6 +129,7 @@ class LiveScriptProvider:
             platform,
             hook_max_words=12,
             video_context=video_context,
+            gemini_max_attempts=2,
         )["script"]
 
 
@@ -230,11 +232,15 @@ def run_production(
     stage("researching")
     research = research_provider.research(niche, platform)
     log.info("production_stage stage=researching event=done")
+    if on_step is not None:
+        on_step("researching_done")
     selected_topic = research["selected_topic"]
     stage("scripting")
     retries_used = 0
     hook_score = 100
     for attempt in range(3):
+        if on_step is not None:
+            on_step("scripting_progress")
         script = script_provider.create_script(selected_topic, platform, research)
         hook = script.get("hook")
         hook_score = hook_scorer(hook if isinstance(hook, str) else "") if hook_scorer else 100
@@ -244,6 +250,8 @@ def run_production(
     else:
         raise HookValidationError(hook_score, retries_used)
     log.info("production_stage stage=scripting event=done")
+    if on_step is not None:
+        on_step("scripting_done")
     media_stage = "rendering" if not dry_run else "simulating_media"
     stage(media_stage)
     if isinstance(media_producer, ConfiguredMediaProducer):

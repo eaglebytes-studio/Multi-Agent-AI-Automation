@@ -3,6 +3,17 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 const API = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/+$/, '');
 const DEMO_TOKEN = import.meta.env.VITE_DEMO_TOKEN || '';
 const TOKEN_KEY = 'api_access_token';
+const PRODUCTION_PLATFORMS = ['Instagram Reels', 'YouTube Shorts', 'Facebook'];
+const PRODUCTION_STAGES = [
+  { id: 'researching', label: 'Research' },
+  { id: 'scripting', label: 'Script' },
+  { id: 'tts', label: 'Voice' },
+  { id: 'visuals', label: 'Visuals' },
+  { id: 'ffmpeg', label: 'Render' },
+  { id: 'upload', label: 'Upload' },
+  { id: 'webhook', label: 'Handoff' },
+  { id: 'completed', label: 'Complete' },
+];
 
 const AGENTS = [
   { name: 'trend-research', label: 'Trend Research', short: 'Research', description: 'Find the signal in what is trending.' },
@@ -12,6 +23,7 @@ const AGENTS = [
 ];
 const NEEDS_ITEM = new Set(['optimization', 'n8n-publish']);
 const PLATFORMS = ['Instagram Reels', 'TikTok', 'YouTube Shorts', 'YouTube', 'LinkedIn'];
+const isProductionTerminal = (status) => ['completed', 'failed', 'hook_failed'].includes(status);
 const EMPTY_DATA = {
   agents: AGENTS.map(({ name }) => ({ name, configured: false })),
   platformFlags: {},
@@ -21,9 +33,10 @@ const EMPTY_DATA = {
 };
 
 class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, data) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -41,26 +54,39 @@ function readToken() {
   }
 }
 
-async function request(path, token, body) {
+async function request(path, token, body, signal, timeoutMs = 30000) {
   if (!API) throw new Error('VITE_API_BASE_URL is not set for this build.');
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
   if (body) headers['Content-Type'] = 'application/json';
 
   let response;
+  const controller = new AbortController();
+  const abortRequest = () => controller.abort();
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', abortRequest, { once: true });
+  const timeout = window.setTimeout(abortRequest, timeoutMs);
   try {
     response = await fetch(API + path, {
       method: body ? 'POST' : 'GET',
       headers,
       body: body ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
     });
   } catch {
     throw new Error('Cannot reach the backend. It may be starting up or temporarily unavailable.');
+  } finally {
+    window.clearTimeout(timeout);
+    signal?.removeEventListener('abort', abortRequest);
   }
 
   const data = await response.json().catch(() => null);
   if (!response.ok) {
     const detail = data?.detail;
-    throw new ApiError(typeof detail === 'string' ? detail : `Request failed (HTTP ${response.status}).`, response.status);
+    throw new ApiError(
+      typeof detail === 'string' ? detail : `Request failed (HTTP ${response.status}).`,
+      response.status,
+      data,
+    );
   }
   return data;
 }
@@ -291,6 +317,116 @@ function StatusBadge({ status, compact = false }) {
   );
 }
 
+function stageFromError(error) {
+  if (typeof error !== 'string') return null;
+  return PRODUCTION_STAGES
+    .map(({ id }) => id)
+    .filter((id) => id !== 'completed')
+    .find((id) => error.toLowerCase().startsWith(`${id} `)) || null;
+}
+
+function ProductionStageTracker({ job }) {
+  if (!job) return null;
+  const failed = ['failed', 'hook_failed'].includes(job.status);
+  const failedStage = failed ? stageFromError(job.error) : null;
+  const activeStage = failed ? failedStage : job.current_stage;
+  const activeIndex = PRODUCTION_STAGES.findIndex(({ id }) => id === activeStage);
+  const finished = job.status === 'completed';
+
+  return (
+    <div className="production-tracker" aria-label="Production stages">
+      <div className="production-stage-list">
+        {PRODUCTION_STAGES.map((stage, index) => {
+          const isFailed = failed && stage.id === failedStage;
+          const state = finished || (activeIndex >= 0 && index < activeIndex)
+            ? 'completed'
+            : isFailed
+              ? 'error'
+              : !failed && index === activeIndex
+                ? 'running'
+                : 'idle';
+          return (
+            <div className={`production-stage stage-${state}`} key={stage.id}>
+              <span className="production-stage-mark">{state === 'completed' ? <Icon name="check" size={11} /> : state === 'running' ? <span className="status-spinner" /> : <span />}</span>
+              <span>{stage.label}</span>
+            </div>
+          );
+        })}
+      </div>
+      <div className="production-stage-meta">
+        <span>{job.current_stage === 'failed' ? 'Production failed' : `Current stage: ${job.current_stage || job.status}`}</span>
+        <time>{job.stage_updated_at ? new Date(job.stage_updated_at).toLocaleTimeString() : ''}</time>
+      </div>
+    </div>
+  );
+}
+
+function ProductionReadiness({ status, platform }) {
+  if (!status) {
+    return <div className="production-readiness readiness-loading" role="status">Loading production readiness…</div>;
+  }
+
+  const platformFlag = {
+    'Instagram Reels': 'ENABLE_IG',
+    'YouTube Shorts': 'ENABLE_YT',
+    Facebook: 'ENABLE_FB',
+  }[platform];
+  const checks = [
+    { label: 'Research', value: status.research_configured, detail: status.research_configured ? 'LLM ready' : 'Missing provider' },
+    { label: 'TTS', value: status.tts_configured, detail: status.tts_provider === 'edge' ? 'Edge TTS' : status.tts_provider || 'Not configured' },
+    { label: 'Visuals', value: status.visuals_configured, detail: status.visual_provider === 'unsplash' ? 'Unsplash' : status.visual_provider || 'Not configured' },
+    { label: 'Storage', value: status.storage_configured, detail: status.cloudinary_configured ? 'Cloudinary' : status.legacy_upload_configured ? 'Legacy upload' : 'Not configured' },
+    { label: 'FFmpeg', value: status.ffmpeg_configured, detail: status.ffmpeg_configured ? 'Available' : 'Missing' },
+    { label: 'Webhook', value: status.webhook_configured, detail: status.webhook_configured ? 'Connected' : 'Not configured' },
+    { label: 'Platform', value: Boolean(status.platform_flags?.[platformFlag]), detail: platform },
+  ];
+  const missing = Array.isArray(status.missing)
+    ? status.missing.map((entry) => {
+      const missingEnv = entry.options?.flatMap((option) => option.missing_env || []) || [];
+      return missingEnv.length ? `${entry.component} (${missingEnv.join(', ')})` : entry.component;
+    })
+    : [];
+
+  return (
+    <div className="production-readiness">
+      <div className="readiness-heading">
+        <span>
+          <strong>{status.production_configured && status.platform_flags?.[platformFlag] ? 'Production ready' : 'Production readiness'}</strong>
+          <small>{missing.length ? `Missing: ${missing.join('; ')}` : 'Provider checks are passing'}</small>
+        </span>
+        <span className={`readiness-summary ${status.production_configured && status.platform_flags?.[platformFlag] ? 'is-ready' : ''}`}>
+          <span />{status.production_configured && status.platform_flags?.[platformFlag] ? 'READY' : 'CHECK'}
+        </span>
+      </div>
+      <div className="readiness-checks">
+        {checks.map((check) => (
+          <div className={`readiness-check ${check.value ? 'is-ready' : ''}`} key={check.label}>
+            <span className="readiness-check-icon">{check.value ? <Icon name="check" size={11} /> : <span />}</span>
+            <span><strong>{check.label}</strong><small>{check.detail}</small></span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function RecentProductionJob({ job, selected, onSelect }) {
+  const failed = ['failed', 'hook_failed'].includes(job.status);
+  return (
+    <button className={`recent-production-job ${selected ? 'is-selected' : ''}`} type="button" onClick={onSelect}>
+      <span className={`recent-job-mark ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>
+        {job.status === 'completed' ? <Icon name="check" size={13} /> : failed ? <span /> : <span className="status-spinner" />}
+      </span>
+      <span className="recent-job-copy">
+        <strong>{job.niche}</strong>
+        <small>{job.platform} · {job.current_stage || job.status}</small>
+      </span>
+      <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.status.replace('_', ' ')}</span>
+      <time>{job.created_at ? new Date(job.created_at).toLocaleString() : ''}</time>
+    </button>
+  );
+}
+
 function MetricCard({ label, value, suffix = '', decimals = 0, icon, tone, helper }) {
   return (
     <article className={`metric-card metric-${tone}`}>
@@ -365,6 +501,16 @@ export default function App() {
   const [agent, setAgent] = useState('trend-research');
   const [topic, setTopic] = useState('');
   const [platform, setPlatform] = useState('Instagram Reels');
+  const [productionPlatform, setProductionPlatform] = useState('Instagram Reels');
+  const [niche, setNiche] = useState('');
+  const [dryRun, setDryRun] = useState(true);
+  const [productionStatus, setProductionStatus] = useState(null);
+  const [productionJobs, setProductionJobs] = useState([]);
+  const [productionJob, setProductionJob] = useState(null);
+  const [productionBusy, setProductionBusy] = useState(false);
+  const [productionError, setProductionError] = useState('');
+  const [productionMissing, setProductionMissing] = useState([]);
+  const [pollVersion, setPollVersion] = useState(0);
   const [itemId, setItemId] = useState('');
   const [busy, setBusy] = useState(false);
   const [runningAgent, setRunningAgent] = useState('');
@@ -388,9 +534,14 @@ export default function App() {
 
   const load = useCallback(async () => {
     try {
-      const [agentResponse, stats, runs, items] = await Promise.all(
-        ['/api/agents', '/api/dashboard/stats', '/api/runs', '/api/content'].map((path) => request(path, token)),
-      );
+      const [agentResponse, stats, runs, items, readiness, recentProduction] = await Promise.all([
+        request('/api/agents', token),
+        request('/api/dashboard/stats', token),
+        request('/api/runs', token),
+        request('/api/content', token),
+        request('/api/production-status', token),
+        request('/pipeline/auto-produce?limit=25', token),
+      ]);
       const agents = Array.isArray(agentResponse) ? agentResponse : agentResponse?.agents;
       if (!Array.isArray(agents)) throw new Error('The backend returned an invalid agent configuration.');
       setData({
@@ -400,11 +551,28 @@ export default function App() {
         runs,
         items,
       });
+      setProductionStatus(readiness);
+      const recentJobs = Array.isArray(recentProduction?.jobs) ? recentProduction.jobs : [];
+      setProductionJobs(recentJobs);
+      const activeJob = recentJobs.find((entry) => !isProductionTerminal(entry.status));
+      if (activeJob) {
+        setProductionJob((current) => (
+          !current || isProductionTerminal(current.status) || current.job_id === activeJob.job_id
+            ? activeJob
+            : current
+        ));
+        setProductionBusy(true);
+      }
       setViewMode(false);
       setLoadError('');
     } catch (error) {
       if (error.status === 401) {
         setData(EMPTY_DATA);
+        setProductionStatus(null);
+        setProductionJobs([]);
+        setProductionJob(null);
+        setProductionBusy(false);
+        setProductionError('');
         setViewMode(true);
         setLoadError('');
         return;
@@ -423,9 +591,125 @@ export default function App() {
     return () => window.clearInterval(interval);
   }, [checkHealth]);
 
+  const polledJobId = productionJob && !isProductionTerminal(productionJob.status)
+    ? productionJob.job_id
+    : null;
+
+  useEffect(() => {
+    if (!polledJobId) return undefined;
+    const controller = new AbortController();
+    let cancelled = false;
+    let timer;
+    let retryDelay = 1500;
+
+    const wait = (milliseconds) => new Promise((resolve) => {
+      timer = window.setTimeout(resolve, milliseconds);
+    });
+
+    async function poll() {
+      while (!cancelled) {
+        try {
+          const response = await request(
+            `/pipeline/auto-produce/${polledJobId}`,
+            token,
+            undefined,
+            controller.signal,
+            15000,
+          );
+          if (!response?.job) throw new Error('The backend returned an invalid production job.');
+          const nextJob = response.job;
+          setProductionJob(nextJob);
+          setProductionJobs((current) => [
+            nextJob,
+            ...current.filter((entry) => entry.job_id !== nextJob.job_id),
+          ].slice(0, 25));
+          setProductionError('');
+          if (isProductionTerminal(nextJob.status)) {
+            setProductionBusy(false);
+            await load();
+            return;
+          }
+          retryDelay = 1500;
+          await wait(retryDelay);
+        } catch (error) {
+          if (cancelled) return;
+          if (error.status === 401) {
+            setViewMode(true);
+            setProductionStatus(null);
+            setProductionJobs([]);
+            setProductionJob(null);
+            setProductionBusy(false);
+            setProductionError('Your access token is missing or no longer valid. Reconnect in Settings.');
+            return;
+          }
+          const transient = !error.status || [408, 429, 500, 502, 503, 504].includes(error.status);
+          if (!transient) {
+            setProductionBusy(false);
+            setProductionError(error.message);
+            return;
+          }
+          setProductionError(`Polling connection interrupted; retrying in ${Math.round(retryDelay / 1000)}s.`);
+          await wait(retryDelay);
+          retryDelay = Math.min(retryDelay * 2, 30000);
+        }
+      }
+    }
+
+    poll();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [polledJobId, pollVersion, token, load]);
+
   function saveToken(value) {
     setToken(value);
     setRunError('');
+  }
+
+  async function produce(event) {
+    event.preventDefault();
+    if (productionBusy || viewMode) return;
+    setProductionBusy(true);
+    setProductionJob(null);
+    setProductionError('');
+    setProductionMissing([]);
+    const randomId = window.crypto?.randomUUID
+      ? window.crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const idempotencyKey = `${dryRun ? 'dry-run' : 'live'}-${randomId}`;
+
+    try {
+      const response = await request('/pipeline/auto-produce', token, {
+        niche: niche.trim(),
+        platform: productionPlatform,
+        dry_run: dryRun,
+        idempotency_key: idempotencyKey,
+      });
+      if (!response?.job) throw new Error('The backend did not return a production job.');
+      setProductionJob(response.job);
+      setProductionJobs((current) => [
+        response.job,
+        ...current.filter((entry) => entry.job_id !== response.job.job_id),
+      ].slice(0, 25));
+      if (isProductionTerminal(response.job.status)) {
+        setProductionBusy(false);
+        await load();
+      }
+    } catch (error) {
+      setProductionBusy(false);
+      if (error.status === 401) {
+        setViewMode(true);
+        setProductionStatus(null);
+        setProductionJobs([]);
+        setProductionJob(null);
+        setProductionError('Your access token is missing or no longer valid. Reconnect in Settings.');
+      } else {
+        setProductionError(error.message);
+        setProductionMissing(Array.isArray(error.data?.missing) ? error.data.missing : []);
+      }
+    }
   }
 
   async function run(event) {
@@ -462,6 +746,15 @@ export default function App() {
   const selectedItemExists = data.items.some((item) => String(item.id) === itemId);
   const hasInput = needsItem ? selectedItemExists : agent === 'optimization' || topic.trim().length > 0;
   const ready = Boolean(configured && !viewMode && hasInput && (!needsItem || itemId) && !busy);
+  const productionPlatformFlag = {
+    'Instagram Reels': 'ENABLE_IG',
+    'YouTube Shorts': 'ENABLE_YT',
+    Facebook: 'ENABLE_FB',
+  }[productionPlatform];
+  const productionReady = Boolean(
+    productionStatus?.production_configured
+    && productionStatus?.platform_flags?.[productionPlatformFlag],
+  );
   const stats = data.stats;
 
   return (
@@ -498,6 +791,142 @@ export default function App() {
         {loadError && (
           <aside className="notice-banner" role="alert"><span>{loadError}</span><button className="text-button" type="button" onClick={() => { load(); checkHealth(); }}>Try again <Icon name="refresh" size={14} /></button></aside>
         )}
+
+        <section className="panel production-panel" aria-labelledby="production-heading">
+          <div className="section-heading production-heading">
+            <div>
+              <p className="eyebrow">AUTONOMOUS VIDEO WORKFLOW</p>
+              <h2 id="production-heading">Auto-produce a short</h2>
+            </div>
+            <span className={`production-mode ${dryRun ? 'mode-dry-run' : 'mode-live'}`}>
+              <span />{dryRun ? 'SAFE DRY RUN' : 'LIVE PUBLISH'}
+            </span>
+          </div>
+
+          <ProductionReadiness status={productionStatus} platform={productionPlatform} />
+
+          <form className="production-form" onSubmit={produce}>
+            <label className="form-field production-niche">
+              <span className="field-label">Niche or topic <span className="required-mark">*</span></span>
+              <textarea
+                className="text-input topic-input"
+                value={niche}
+                onChange={(event) => setNiche(event.target.value)}
+                maxLength={1000}
+                rows={2}
+                placeholder="e.g. beginner home gardening"
+                required
+              />
+              <span className="character-count">{niche.length}/1000</span>
+            </label>
+            <label className="form-field production-platform">
+              <span className="field-label">Target platform</span>
+              <select className="text-input" value={productionPlatform} onChange={(event) => setProductionPlatform(event.target.value)}>
+                {PRODUCTION_PLATFORMS.map((value) => <option key={value} value={value}>{value}</option>)}
+              </select>
+            </label>
+            <label className="dry-run-toggle">
+              <input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} />
+              <span className="toggle-track"><span /></span>
+              <span><strong>Dry Run</strong><small>Default safe mode · no external publish</small></span>
+            </label>
+            <div className="production-submit">
+              {!dryRun && !productionReady && (
+                <p className="production-live-note">Live mode requires every provider and the selected platform to be ready.</p>
+              )}
+              <button
+                className="run-button production-button"
+                type="submit"
+                disabled={productionBusy || viewMode || !niche.trim() || (!dryRun && !productionReady)}
+              >
+                {productionBusy ? <><span className="button-spinner" /> Producing</> : <>Start {dryRun ? 'dry run' : 'live production'} <Icon name="arrow" size={17} /></>}
+              </button>
+            </div>
+          </form>
+
+          {(productionJob || productionError) && (
+            <section className="production-result" aria-live="polite">
+              <div className="section-heading production-result-heading">
+                <div>
+                  <p className="eyebrow">LATEST JOB</p>
+                  <h3>{productionJob ? `Job #${productionJob.job_id}` : 'Production request'}</h3>
+                </div>
+                {productionJob && (
+                  <span className={`recent-job-status ${productionJob.status === 'completed' ? 'is-completed' : ['failed', 'hook_failed'].includes(productionJob.status) ? 'is-failed' : 'is-running'}`}>
+                    {productionJob.status.replace('_', ' ')}
+                  </span>
+                )}
+              </div>
+              {productionJob && <ProductionStageTracker job={productionJob} />}
+              {productionJob?.pipeline_run_id && (
+                <p className="production-run-id">Pipeline run <strong>#{productionJob.pipeline_run_id}</strong></p>
+              )}
+              {productionJob?.status === 'completed' && productionJob.media_url && (
+                <div className="production-media">
+                  {productionJob.media_url.includes('.invalid/') ? (
+                    <p className="production-placeholder">Dry-run media placeholder; no video was rendered or uploaded.</p>
+                  ) : (
+                    <video controls preload="metadata" src={productionJob.media_url}>
+                      <a href={productionJob.media_url} target="_blank" rel="noreferrer">Open generated video</a>
+                    </video>
+                  )}
+                  <a className="text-button" href={productionJob.media_url} target="_blank" rel="noreferrer">Open media URL <Icon name="arrow" size={14} /></a>
+                </div>
+              )}
+              {(productionJob?.error || productionError) && (
+                <div className="production-error" role="alert">
+                  <strong>
+                    {productionJob?.error
+                      ? `Failed at ${stageFromError(productionJob.error) || 'production'}`
+                      : 'Production error'}
+                  </strong>
+                  <span>{productionJob?.error || productionError}</span>
+                </div>
+              )}
+              {productionMissing.length > 0 && (
+                <div className="production-missing">
+                  <strong>Preflight details</strong>
+                  {productionMissing.map((entry) => (
+                    <p key={entry.component}>
+                      {entry.component}: {entry.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {productionError && productionJob && !isProductionTerminal(productionJob.status) && (
+                <button className="text-button production-retry" type="button" onClick={() => { setProductionError(''); setPollVersion((version) => version + 1); }}>
+                  Retry job polling <Icon name="refresh" size={14} />
+                </button>
+              )}
+            </section>
+          )}
+
+          <div className="recent-production">
+            <div className="recent-production-heading">
+              <strong>Recent production jobs</strong>
+              <button className="text-button" type="button" onClick={() => load()}>Refresh <Icon name="refresh" size={13} /></button>
+            </div>
+            {productionJobs.length ? (
+              <div className="recent-production-list">
+                {productionJobs.slice(0, 8).map((job) => (
+                  <RecentProductionJob
+                    key={job.job_id}
+                    job={job}
+                    selected={productionJob?.job_id === job.job_id}
+                    onSelect={() => {
+                      setProductionJob(job);
+                      setProductionBusy(!isProductionTerminal(job.status));
+                      setProductionError('');
+                      setProductionMissing([]);
+                    }}
+                  />
+                ))}
+              </div>
+            ) : (
+              <p className="recent-production-empty">{viewMode ? 'Connect your workspace to view recent jobs.' : 'No production jobs yet. Dry Run is the safe default.'}</p>
+            )}
+          </div>
+        </section>
 
         <section className="metrics-grid" aria-label="Workspace metrics">
           <MetricCard label="Total runs" value={stats.total_runs} icon="sparkles" tone="violet" helper="All-time agent executions" />

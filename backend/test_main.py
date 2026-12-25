@@ -26,7 +26,7 @@ import subprocess
 
 import httpx
 from fastapi.testclient import TestClient
-from sqlalchemy import inspect
+from sqlalchemy import create_engine, inspect, text
 
 import agents
 import db
@@ -67,6 +67,24 @@ SCRIPT = {
 }
 AUTH = {"Authorization": "Bearer t"}
 db.Base.metadata.drop_all(db.engine)
+
+legacy_engine = create_engine("sqlite:///:memory:")
+with legacy_engine.begin() as connection:
+    connection.execute(text(
+        "CREATE TABLE production_jobs (id INTEGER PRIMARY KEY, status VARCHAR(32), updated_at DATETIME)"
+    ))
+    connection.execute(text(
+        "INSERT INTO production_jobs (id, status, updated_at) VALUES (1, 'rendering', '2026-12-25 10:00:00')"
+    ))
+db.ensure_production_job_stage_columns(legacy_engine)
+legacy_columns = {column["name"] for column in inspect(legacy_engine).get_columns("production_jobs")}
+assert {"current_stage", "stage_updated_at"} <= legacy_columns
+with legacy_engine.connect() as connection:
+    migrated_job = connection.execute(text(
+        "SELECT current_stage, stage_updated_at FROM production_jobs WHERE id = 1"
+    )).one()
+    assert migrated_job.current_stage == "tts" and migrated_job.stage_updated_at is not None
+legacy_engine.dispose()
 
 ranked = discovery.rank_video_details([
     {
@@ -117,9 +135,47 @@ grounded_context = agents.video_discovery_context("gardening")
 assert grounded_context["source"] == "gemini_grounding"
 assert grounded_context["videos"][0]["video_id"] == "abc123"
 assert grounding_calls == [{"web_search": True}]
+agents.call_llm = real_call_llm
+
+real_http_post = agents.httpx.post
+real_sleep = agents.time.sleep
+os.environ["GEMINI_API_KEY"] = "mock-gemini-key"
+os.environ["GROQ_API_KEY"] = "mock-groq-key"
+gemini_http_calls = []
+backoff_calls = []
+
+
+def bounded_llm_post(url, **kwargs):
+    request = httpx.Request("POST", url)
+    if "generativelanguage.googleapis.com" in url:
+        gemini_http_calls.append(url)
+        code = 429 if len(gemini_http_calls) == 1 else 503
+        return httpx.Response(code, request=request)
+    return httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": "Groq fallback succeeded"}}]},
+        request=request,
+    )
+
+
+agents.httpx.post = bounded_llm_post
+agents.time.sleep = lambda seconds: backoff_calls.append(seconds)
+try:
+    bounded_result = agents.call_llm(
+        "bounded retry test",
+        gemini_max_attempts=2,
+    )
+    assert bounded_result["provider"] == "groq"
+    assert len(gemini_http_calls) == 2 and len(set(gemini_http_calls)) == 2
+    assert backoff_calls == [0.5]
+finally:
+    agents.httpx.post = real_http_post
+    agents.time.sleep = real_sleep
+    os.environ["GEMINI_API_KEY"] = ""
+    os.environ["GROQ_API_KEY"] = ""
+
 discovery.discover_youtube_shorts = real_discover
 agents.call_llm = real_call_llm
-os.environ["GEMINI_API_KEY"] = ""
 
 dry_media = media_pipeline.get_renderer().render({"scenes": [{}]})
 assert dry_media["status"] == "ready_for_media" and dry_media["media_url"] is None
@@ -147,6 +203,9 @@ ffmpeg_command = media_pipeline.build_ffmpeg_command(
 )
 assert "1080:1920" in " ".join(ffmpeg_command)
 assert "subtitles=" in " ".join(ffmpeg_command)
+assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "veryfast"
+assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "1"
+assert "-movflags" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-movflags") + 1] == "+faststart"
 
 os.environ["TTS_PROVIDER"] = "edge"
 assert media_pipeline.tts_provider() == "edge"
@@ -255,14 +314,21 @@ os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
 try:
     with tempfile.TemporaryDirectory() as workdir:
         photo_path = Path(workdir) / "unsplash-scene.jpg"
-        media_pipeline._download_unsplash_photo("Vertical 9:16 garden planting scene", photo_path)
+        unsplash_heartbeats = []
+        media_pipeline._download_unsplash_photo(
+            "Vertical 9:16 garden planting scene",
+            photo_path,
+            on_heartbeat=lambda: unsplash_heartbeats.append(True),
+        )
         assert photo_path.read_bytes() == b"mock-unsplash-jpeg"
     search_url, search_kwargs = unsplash_calls[0]
     assert search_url == media_pipeline.UNSPLASH_API_URL
     assert search_kwargs["headers"]["Authorization"] == "Client-ID mock-unsplash-key"
     assert search_kwargs["params"]["orientation"] == "portrait"
+    assert search_kwargs["timeout"] == media_pipeline.MEDIA_TIMEOUT
     assert unsplash_calls[1][0] == "https://api.unsplash.com/photos/portrait-photo/download"
     assert unsplash_stream_calls[0][1] == "https://images.unsplash.invalid/photo.jpg"
+    assert len(unsplash_heartbeats) == 6
 finally:
     httpx.get = real_httpx_get
     httpx.stream = real_httpx_stream
@@ -284,9 +350,13 @@ def mock_edge_render(text, destination):
     Path(destination).write_bytes(b"mock-mp3")
 
 
-def mock_scene_photo(prompt, destination):
+def mock_scene_photo(prompt, destination, *, on_heartbeat=None):
     assert "9:16" in prompt
+    if on_heartbeat:
+        on_heartbeat()
     Path(destination).write_bytes(b"mock-jpeg")
+    if on_heartbeat:
+        on_heartbeat()
 
 
 class MockLiveUploader:
@@ -472,8 +542,11 @@ with TestClient(main.app) as client:
             idempotency_key="recent-rendering-startup"
         ).one()
         assert recovered_job.status == "failed"
+        assert recovered_job.current_stage == "failed"
+        assert recovered_job.stage_updated_at is not None
         assert recovered_job.error_message == "Job interrupted by server restart or render timeout"
         assert recent_job.status == "failed"
+        assert recent_job.current_stage == "failed"
         assert recent_job.error_message == "Job interrupted by server restart or render timeout"
 
     timeout_now = db.utcnow()
@@ -803,6 +876,8 @@ with TestClient(main.app) as client:
         f"/pipeline/auto-produce/{production_job_id}", headers=AUTH
     ).json()["job"]
     assert completed_job["status"] == "completed", completed_job
+    assert completed_job["current_stage"] == "completed"
+    assert completed_job["stage_updated_at"] and completed_job["updated_at"]
     assert completed_job["media_url"] == "https://cdn.example.test/mock-production.mp4"
     assert completed_job["result"]["handoff"]["dispatch_status"] == "skipped"
     assert "Dry-run is enabled" in completed_job["result"]["handoff"]["dispatch_reason"]
@@ -810,6 +885,14 @@ with TestClient(main.app) as client:
     assert completed_job["result"]["hook_score"] >= 70
     assert completed_job["result"]["retries_used"] == 0
     assert completed_job["publish_at"] == "2026-12-25T04:30:00Z"
+    recent_jobs_response = client.get("/pipeline/auto-produce?limit=10", headers=AUTH)
+    assert recent_jobs_response.status_code == 200
+    recent_job = next(
+        job for job in recent_jobs_response.json()["jobs"]
+        if job["job_id"] == production_job_id
+    )
+    assert recent_job["current_stage"] == "completed" and recent_job["stage_updated_at"]
+    assert client.get("/pipeline/auto-produce").status_code == 401
     duplicate_job = client.post("/pipeline/auto-produce", json={
         "niche": "a different niche is ignored by idempotency",
         "platform": "Instagram Reels",
@@ -945,22 +1028,48 @@ with TestClient(main.app) as client:
     real_configured_media = production_pipeline.ConfiguredMediaProducer.render_and_upload
     real_storage_uploader = storage_pipeline.get_uploader
     live_handoff_payloads = []
-    production_pipeline.LiveResearchProvider.research = lambda self, niche, platform: {
-        "selected_topic": "mocked live pipeline topic",
-        "angle_summary": "A fully mocked live-mode production path.",
-        "video_context": {},
-    }
-    production_pipeline.LiveScriptProvider.create_script = lambda self, topic, platform, research: agents.parse_script(
-        json.dumps({**SCRIPT, "title": "Mocked Live Pipeline"})
-    )
-    production_pipeline.ConfiguredMediaProducer.render_and_upload = lambda self, script, uploader, *, on_step=None: {
-        "status": "rendered",
-        "media_url": "https://cdn.example.test/mock-live-production.mp4",
-        "duration_seconds": 36,
-    }
+    stage_snapshots = []
+
+    def capture_production_stage(label, expected):
+        with db.Session() as session:
+            snapshot_job = session.get(db.ProductionJob, ready_job["job_id"])
+            assert snapshot_job.current_stage == expected
+            assert snapshot_job.stage_updated_at is not None
+            stage_snapshots.append(label)
+
+    def mock_live_research(self, niche, platform):
+        capture_production_stage("researching", "researching")
+        return {
+            "selected_topic": "mocked live pipeline topic",
+            "angle_summary": "A fully mocked live-mode production path.",
+            "video_context": {},
+        }
+
+    def mock_live_script(self, topic, platform, research):
+        capture_production_stage("scripting", "scripting")
+        return agents.parse_script(json.dumps({**SCRIPT, "title": "Mocked Live Pipeline"}))
+
+    def mock_configured_render(self, script, uploader, *, on_step=None):
+        for stage in ("tts", "visuals", "ffmpeg", "upload"):
+            on_step(f"{stage}_start")
+            capture_production_stage(stage, stage)
+            on_step(f"{stage}_done")
+        return {
+            "status": "rendered",
+            "media_url": "https://cdn.example.test/mock-live-production.mp4",
+            "duration_seconds": 36,
+        }
+
+    def mock_activepieces(payload, webhook_url):
+        capture_production_stage("webhook", "webhook")
+        return {"status": "mock accepted"}
+
+    production_pipeline.LiveResearchProvider.research = mock_live_research
+    production_pipeline.LiveScriptProvider.create_script = mock_live_script
+    production_pipeline.ConfiguredMediaProducer.render_and_upload = mock_configured_render
     storage_pipeline.get_uploader = lambda *, dry_run=False: MockLiveUploader()
     agents.send_to_activepieces = lambda payload, webhook_url: (
-        live_handoff_payloads.append((payload, webhook_url)) or {"status": "mock accepted"}
+        live_handoff_payloads.append((payload, webhook_url)) or mock_activepieces(payload, webhook_url)
     )
     try:
         original_production_worker(ready_job["job_id"])
@@ -974,12 +1083,16 @@ with TestClient(main.app) as client:
         f"/pipeline/auto-produce/{ready_job['job_id']}", headers=AUTH
     ).json()["job"]
     assert completed_live_job["status"] == "completed"
+    assert completed_live_job["current_stage"] == "completed"
     assert completed_live_job["result"]["handoff"]["dispatch_status"] == "sent"
     assert completed_live_job["result"]["media_url"] == "https://cdn.example.test/mock-live-production.mp4"
     assert len(live_handoff_payloads) == 1
     assert live_handoff_payloads[0][0]["dry_run"] is False
     assert live_handoff_payloads[0][0]["media_url"].endswith(".mp4")
     assert live_handoff_payloads[0][1] == "https://pieces.invalid/preflight"
+    assert stage_snapshots == [
+        "researching", "scripting", "tts", "visuals", "ffmpeg", "upload", "webhook",
+    ]
 
     def create_failure_job(key):
         with db.Session() as session:
@@ -1017,6 +1130,8 @@ with TestClient(main.app) as client:
     with db.Session() as session:
         failed_ffmpeg_job = session.get(db.ProductionJob, ffmpeg_failure_id)
         assert failed_ffmpeg_job.status == "failed"
+        assert failed_ffmpeg_job.current_stage == "failed"
+        assert failed_ffmpeg_job.stage_updated_at is not None
         assert failed_ffmpeg_job.error_message == "ffmpeg failed (exit_code=1)"
 
     tts_timeout_id = run_until_stage_failure("tts", TimeoutError("do not expose token=secret"))

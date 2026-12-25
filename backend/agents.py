@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import time
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -80,48 +81,79 @@ def _groq_models() -> list[str]:
     return seen
 
 
-def _call_gemini(prompt: str, *, as_json: bool, web_search: bool, errors: list[str]) -> dict | None:
+def _call_gemini(
+    prompt: str,
+    *,
+    as_json: bool,
+    web_search: bool,
+    errors: list[str],
+    max_attempts: int | None = None,
+) -> dict | None:
     api_key = env("GEMINI_API_KEY")
     if not api_key:
         return None
 
-    for model in _gemini_models():
+    models = _gemini_models()
+    if max_attempts is not None and web_search:
+        attempt_order = [(model, True) for model in models] + [(model, False) for model in models]
+    else:
         search_modes = [True, False] if web_search else [False]
-        for use_search in search_modes:
-            payload: dict = {"contents": [{"parts": [{"text": prompt}]}]}
-            if use_search:
-                payload["tools"] = [{"google_search": {}}]
-            if as_json:
-                payload["generationConfig"] = {"responseMimeType": "application/json"}
+        attempt_order = [(model, use_search) for model in models for use_search in search_modes]
 
-            response = _post(
-                "Gemini",
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                LLM_TIMEOUT,
-                headers={"x-goog-api-key": api_key},
-                json=payload,
-            )
-            if response.status_code in (400, 404, 429, 500, 503):
-                errors.append(f"gemini/{model}(search={use_search}): HTTP {response.status_code}")
-                continue
-            if not response.is_success:
-                raise AgentError(f"Gemini returned HTTP {response.status_code}: {response.text[:500]}")
+    attempts = 0
+    for model, use_search in attempt_order:
+        if max_attempts is not None and attempts >= max_attempts:
+            return None
+        attempts += 1
+        payload: dict = {"contents": [{"parts": [{"text": prompt}]}]}
+        if use_search:
+            payload["tools"] = [{"google_search": {}}]
+        if as_json:
+            payload["generationConfig"] = {"responseMimeType": "application/json"}
 
-            try:
-                data = response.json()
-                candidate = data["candidates"][0]
-                text = "".join(
-                    p.get("text", "") for p in candidate["content"]["parts"] if not p.get("thought")
+        response = _post(
+            "Gemini",
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            LLM_TIMEOUT,
+            headers={"x-goog-api-key": api_key},
+            json=payload,
+        )
+        if response.status_code in (400, 404, 429, 500, 503):
+            errors.append(f"gemini/{model}(search={use_search}): HTTP {response.status_code}")
+            if (
+                response.status_code in (429, 503)
+                and max_attempts is not None
+                and attempts < max_attempts
+            ):
+                delay = min(0.5 * attempts, 1.0)
+                log.info(
+                    "llm_retry provider=gemini model=%s status=%s attempt=%s max_attempts=%s backoff_seconds=%s",
+                    model,
+                    response.status_code,
+                    attempts,
+                    max_attempts,
+                    delay,
                 )
-                chunks = candidate.get("groundingMetadata", {}).get("groundingChunks", [])
-                sources = [c["web"] for c in chunks if "web" in c]
-            except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-                errors.append(f"gemini/{model}(search={use_search}): unusable response")
-                continue
+                time.sleep(delay)
+            continue
+        if not response.is_success:
+            raise AgentError(f"Gemini returned HTTP {response.status_code}: {response.text[:500]}")
 
-            if text and text.strip():
-                return {"provider": "gemini", "model": model, "text": text, "sources": sources}
-            errors.append(f"gemini/{model}(search={use_search}): empty response")
+        try:
+            data = response.json()
+            candidate = data["candidates"][0]
+            text = "".join(
+                p.get("text", "") for p in candidate["content"]["parts"] if not p.get("thought")
+            )
+            chunks = candidate.get("groundingMetadata", {}).get("groundingChunks", [])
+            sources = [c["web"] for c in chunks if "web" in c]
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            errors.append(f"gemini/{model}(search={use_search}): unusable response")
+            continue
+
+        if text and text.strip():
+            return {"provider": "gemini", "model": model, "text": text, "sources": sources}
+        errors.append(f"gemini/{model}(search={use_search}): empty response")
     return None
 
 
@@ -160,12 +192,26 @@ def _call_groq(prompt: str, *, as_json: bool, errors: list[str]) -> dict | None:
     return None
 
 
-def call_llm(prompt: str, *, as_json: bool = False, web_search: bool = False) -> dict:
+def call_llm(
+    prompt: str,
+    *,
+    as_json: bool = False,
+    web_search: bool = False,
+    gemini_max_attempts: int | None = None,
+) -> dict:
     if not llm_provider():
         raise AgentError("Set GEMINI_API_KEY or GROQ_API_KEY on the backend", 503)
+    if gemini_max_attempts is not None and not 1 <= gemini_max_attempts <= 3:
+        raise ValueError("gemini_max_attempts must be between 1 and 3")
 
     errors: list[str] = []
-    gemini_result = _call_gemini(prompt, as_json=as_json, web_search=web_search, errors=errors)
+    gemini_result = _call_gemini(
+        prompt,
+        as_json=as_json,
+        web_search=web_search,
+        errors=errors,
+        max_attempts=gemini_max_attempts,
+    )
     if gemini_result is not None:
         return gemini_result
 
@@ -347,7 +393,7 @@ def _grounded_video_items(sources: list[dict], topic: str) -> list[dict]:
     return videos
 
 
-def video_discovery_context(topic: str) -> dict:
+def video_discovery_context(topic: str, *, gemini_max_attempts: int | None = None) -> dict:
     try:
         return {
             "source": "youtube_data_api_v3",
@@ -363,13 +409,20 @@ def video_discovery_context(topic: str) -> dict:
         return {"source": "unavailable", "videos": [], "grounded_summary": ""}
 
     try:
-        fallback = call_llm(
+        prompt = (
             f"Find recent YouTube Shorts about: {topic}\n"
             "Use Google Search grounding. Identify only video links that appear to be Shorts. "
             "Summarize high-level hook, pacing, and visual patterns; do not reproduce dialogue "
-            "or copy titles.",
-            web_search=True,
+            "or copy titles."
         )
+        if gemini_max_attempts is not None:
+            fallback = call_llm(
+                prompt,
+                web_search=True,
+                gemini_max_attempts=gemini_max_attempts,
+            )
+        else:
+            fallback = call_llm(prompt, web_search=True)
     except AgentError as exc:
         log.warning("Gemini-grounded Shorts fallback failed: %s", exc)
         return {"source": "unavailable", "videos": [], "grounded_summary": ""}
@@ -413,12 +466,13 @@ def content_script(
     *,
     hook_max_words: int | None = None,
     video_context: dict | None = None,
+    gemini_max_attempts: int | None = None,
 ) -> dict:
     hook_guidance = f"The hook must be non-empty and no more than {hook_max_words} words.\n" if hook_max_words else ""
     video_context = video_context or video_discovery_context(topic)
     references = json.dumps(video_context.get("videos", [])[:5], ensure_ascii=False)
     grounded_summary = video_context.get("grounded_summary", "")
-    result = call_llm(
+    prompt = (
         f"Create a faceless vertical short-form video package about: {topic}\nTarget platform: {platform}\n"
         "Use a curiosity-led hook that can be spoken in about 3 seconds. Keep all visual prompts "
         "suitable for 9:16 framing and loop the final narration back to its opening. "
@@ -427,9 +481,16 @@ def content_script(
         f"Ranked reference metadata: {references}\n"
         f"Grounded pattern notes: {grounded_summary}\n"
         f"{hook_guidance}"
-        f"{SCRIPT_SHAPE}",
-        as_json=True,
+        f"{SCRIPT_SHAPE}"
     )
+    if gemini_max_attempts is not None:
+        result = call_llm(
+            prompt,
+            as_json=True,
+            gemini_max_attempts=gemini_max_attempts,
+        )
+    else:
+        result = call_llm(prompt, as_json=True)
     script = parse_script(result["text"])
     result["script"] = script
     result["video_discovery"] = video_context
