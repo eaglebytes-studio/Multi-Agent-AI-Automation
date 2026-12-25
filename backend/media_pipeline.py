@@ -31,6 +31,7 @@ LEGACY_UPLOAD_REQUIRED_ENV = (
 )
 REQUIRED_ENV = (*TTS_REQUIRED_ENV, *VISUAL_REQUIRED_ENV, *LEGACY_UPLOAD_REQUIRED_ENV)
 PEXELS_API_URL = "https://api.pexels.com/v1/search"
+UNSPLASH_API_URL = "https://api.unsplash.com/search/photos"
 
 
 class MediaPipelineError(Exception):
@@ -74,6 +75,10 @@ def pexels_is_configured() -> bool:
     return bool(os.getenv("PEXELS_API_KEY", "").strip())
 
 
+def unsplash_is_configured() -> bool:
+    return bool(os.getenv("UNSPLASH_ACCESS_KEY", "").strip())
+
+
 def visual_provider() -> str | None:
     if video_gen_is_configured():
         return "video_gen"
@@ -81,11 +86,13 @@ def visual_provider() -> str | None:
         return "http"
     if pexels_is_configured():
         return "pexels"
+    if unsplash_is_configured():
+        return "unsplash"
     return None
 
 
 def visuals_are_configured() -> bool:
-    return visual_provider() in {"http", "pexels"}
+    return visual_provider() in {"http", "pexels", "unsplash"}
 
 
 def video_gen_is_configured() -> bool:
@@ -115,7 +122,7 @@ def _download(url: str, destination: Path) -> None:
     destination.write_bytes(response.content)
 
 
-def _pexels_query(prompt: str) -> str:
+def _stock_photo_query(prompt: str) -> str:
     terms = [
         term for term in prompt.replace("9:16", "").replace("/", " ").split()
         if term.lower() not in {"vertical", "portrait", "b-roll", "shot", "scene", "cinematic"}
@@ -129,6 +136,59 @@ def _pexels_query(prompt: str) -> str:
     return query or "nature"
 
 
+def _download_unsplash_photo(prompt: str, destination: Path) -> None:
+    api_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
+    if not api_key:
+        raise MediaPipelineError("Configure UNSPLASH_ACCESS_KEY for stock visuals")
+
+    headers = {"Authorization": f"Client-ID {api_key}"}
+    try:
+        response = httpx.get(
+            UNSPLASH_API_URL,
+            headers=headers,
+            params={"query": _stock_photo_query(prompt), "orientation": "portrait", "per_page": 10},
+            timeout=MEDIA_TIMEOUT,
+        )
+        response.raise_for_status()
+        results = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise MediaPipelineError(f"Unsplash photo search failed ({type(exc).__name__})") from exc
+
+    photos = results.get("results") if isinstance(results, dict) else None
+    portrait_photos = []
+    if isinstance(photos, list):
+        portrait_photos = [
+            photo for photo in photos
+            if isinstance(photo, dict)
+            and isinstance(photo.get("width"), int)
+            and isinstance(photo.get("height"), int)
+            and photo["height"] >= photo["width"]
+        ]
+    if not portrait_photos:
+        raise MediaPipelineError("Unsplash photo search returned no portrait images")
+
+    photo = max(portrait_photos, key=lambda item: item["width"] * item["height"])
+    urls = photo.get("urls")
+    links = photo.get("links")
+    asset_url = None
+    if isinstance(urls, dict):
+        asset_url = urls.get("regular") or urls.get("small")
+    download_location = links.get("download_location") if isinstance(links, dict) else None
+    if not isinstance(asset_url, str) or not asset_url.startswith("https://"):
+        raise MediaPipelineError("Unsplash photo result omitted a public HTTPS image URL")
+    if not isinstance(download_location, str) or not download_location.startswith("https://"):
+        raise MediaPipelineError("Unsplash photo result omitted its download tracking URL")
+
+    try:
+        download_response = httpx.get(download_location, headers=headers, timeout=MEDIA_TIMEOUT)
+        download_response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise MediaPipelineError(f"Unsplash download tracking failed ({type(exc).__name__})") from exc
+    _download(asset_url, destination)
+    if not destination.stat().st_size:
+        raise MediaPipelineError("Unsplash photo download returned an empty image")
+
+
 def _download_pexels_photo(prompt: str, destination: Path) -> None:
     api_key = os.getenv("PEXELS_API_KEY", "").strip()
     if not api_key:
@@ -138,7 +198,7 @@ def _download_pexels_photo(prompt: str, destination: Path) -> None:
         response = httpx.get(
             PEXELS_API_URL,
             headers={"Authorization": api_key},
-            params={"query": _pexels_query(prompt), "orientation": "portrait", "per_page": 10},
+            params={"query": _stock_photo_query(prompt), "orientation": "portrait", "per_page": 10},
             timeout=MEDIA_TIMEOUT,
         )
         response.raise_for_status()
@@ -357,11 +417,13 @@ class ConfiguredMediaRenderer:
             image_paths = []
             for index, scene in enumerate(scenes, 1):
                 use_video_gen = selected_visual == "video_gen"
-                use_pexels = selected_visual == "pexels"
-                extension = ".mp4" if use_video_gen else ".jpg" if use_pexels else ".png"
+                use_stock_photo = selected_visual in {"pexels", "unsplash"}
+                extension = ".mp4" if use_video_gen else ".jpg" if use_stock_photo else ".png"
                 image_path = folder / f"scene-{index:02}{extension}"
-                if use_pexels:
+                if selected_visual == "pexels":
                     _download_pexels_photo(scene["visual"], image_path)
+                elif selected_visual == "unsplash":
+                    _download_unsplash_photo(scene["visual"], image_path)
                 else:
                     _post_asset(
                         video_gen_url if use_video_gen else visual_url,

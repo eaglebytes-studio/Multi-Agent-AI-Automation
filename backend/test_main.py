@@ -8,7 +8,7 @@ for key in (
     "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
     "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
-    "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY",
+    "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY", "UNSPLASH_ACCESS_KEY",
 ):
     os.environ[key] = ""
 os.environ["API_ACCESS_TOKEN"] = "t"
@@ -154,14 +154,22 @@ os.environ["MEDIA_TTS_API_KEY"] = ""
 os.environ["TTS_PROVIDER"] = ""
 os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
 assert media_pipeline.visual_provider() == "pexels"
+os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
+assert media_pipeline.visual_provider() == "pexels"
+os.environ["PEXELS_API_KEY"] = ""
+assert media_pipeline.visual_provider() == "unsplash"
 os.environ["MEDIA_VISUAL_URL"] = "https://visual.example.test/image"
 os.environ["MEDIA_VISUAL_API_KEY"] = "mock-visual-key"
 assert media_pipeline.visual_provider() == "http"
 os.environ["VIDEO_GEN_URL"] = "https://video.example.test/generate"
 os.environ["VIDEO_GEN_API_KEY"] = "mock-video-key"
 assert media_pipeline.visual_provider() == "video_gen"
-for key in ("MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"):
+for key in (
+    "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
+    "UNSPLASH_ACCESS_KEY",
+):
     os.environ[key] = ""
+os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
 
 real_httpx_get = httpx.get
 pexels_calls = []
@@ -191,9 +199,48 @@ try:
 finally:
     httpx.get = real_httpx_get
 
+real_httpx_get = httpx.get
+unsplash_calls = []
+
+
+def mock_unsplash_get(url, **kwargs):
+    unsplash_calls.append((url, kwargs))
+    if url == media_pipeline.UNSPLASH_API_URL:
+        return httpx.Response(200, json={
+            "results": [{
+                "id": "portrait-photo",
+                "width": 1200,
+                "height": 1800,
+                "urls": {"regular": "https://images.unsplash.invalid/photo.jpg"},
+                "links": {"download_location": "https://api.unsplash.com/photos/portrait-photo/download"},
+            }],
+        }, request=httpx.Request("GET", url))
+    if url == "https://api.unsplash.com/photos/portrait-photo/download":
+        return httpx.Response(200, json={}, request=httpx.Request("GET", url))
+    return httpx.Response(200, content=b"mock-unsplash-jpeg", request=httpx.Request("GET", url))
+
+
+httpx.get = mock_unsplash_get
+os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
+try:
+    with tempfile.TemporaryDirectory() as workdir:
+        photo_path = Path(workdir) / "unsplash-scene.jpg"
+        media_pipeline._download_unsplash_photo("Vertical 9:16 garden planting scene", photo_path)
+        assert photo_path.read_bytes() == b"mock-unsplash-jpeg"
+    search_url, search_kwargs = unsplash_calls[0]
+    assert search_url == media_pipeline.UNSPLASH_API_URL
+    assert search_kwargs["headers"]["Authorization"] == "Client-ID mock-unsplash-key"
+    assert search_kwargs["params"]["orientation"] == "portrait"
+    assert unsplash_calls[1][0] == "https://api.unsplash.com/photos/portrait-photo/download"
+    assert unsplash_calls[2][0] == "https://images.unsplash.invalid/photo.jpg"
+finally:
+    httpx.get = real_httpx_get
+    os.environ["UNSPLASH_ACCESS_KEY"] = ""
+
 real_edge_tts_configured = media_pipeline.edge_tts_is_configured
 real_edge_renderer = media_pipeline._render_edge_tts
 real_pexels_renderer = media_pipeline._download_pexels_photo
+real_unsplash_renderer = media_pipeline._download_unsplash_photo
 real_subprocess_run = media_pipeline.subprocess.run
 
 
@@ -227,19 +274,29 @@ def mock_ffmpeg_run(command, **kwargs):
 media_pipeline.edge_tts_is_configured = mock_edge_tts_configured
 media_pipeline._render_edge_tts = mock_edge_render
 media_pipeline._download_pexels_photo = mock_scene_photo
+media_pipeline._download_unsplash_photo = mock_scene_photo
 media_pipeline.subprocess.run = mock_ffmpeg_run
 os.environ["TTS_PROVIDER"] = "edge"
 os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
 try:
     rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(SCRIPT, MockLiveUploader())
     assert rendered["status"] == "rendered" and rendered["media_url"].endswith(".mp4")
+    os.environ["PEXELS_API_KEY"] = ""
+    os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
+    unsplash_rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+        SCRIPT,
+        MockLiveUploader(),
+    )
+    assert unsplash_rendered["status"] == "rendered"
 finally:
     media_pipeline.edge_tts_is_configured = real_edge_tts_configured
     media_pipeline._render_edge_tts = real_edge_renderer
     media_pipeline._download_pexels_photo = real_pexels_renderer
+    media_pipeline._download_unsplash_photo = real_unsplash_renderer
     media_pipeline.subprocess.run = real_subprocess_run
     os.environ["TTS_PROVIDER"] = ""
     os.environ["PEXELS_API_KEY"] = ""
+    os.environ["UNSPLASH_ACCESS_KEY"] = ""
 
 real_cloudinary_post = httpx.post
 cloudinary_results = ["https://res.cloudinary.com/mock/video/upload/v1/generated.mp4"]
@@ -342,6 +399,7 @@ with TestClient(main.app) as client:
     assert initial_production_status["tts_provider"] is None
     assert initial_production_status["visual_provider"] is None
     assert initial_production_status["pexels_configured"] is False
+    assert initial_production_status["unsplash_configured"] is False
     missing_by_component = {
         item["component"]: item for item in initial_production_status["missing"]
     }
@@ -360,6 +418,7 @@ with TestClient(main.app) as client:
     assert [option["required_env"] for option in missing_by_component["visuals_or_video"]["options"]] == [
         ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
         ["PEXELS_API_KEY"],
+        ["UNSPLASH_ACCESS_KEY"],
         ["VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"],
     ]
     assert client.get("/api/production-status").status_code == 401
@@ -667,6 +726,7 @@ with TestClient(main.app) as client:
     assert [option["required_env"] for option in preflight_missing["visuals_or_video"]["options"]] == [
         ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
         ["PEXELS_API_KEY"],
+        ["UNSPLASH_ACCESS_KEY"],
         ["VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"],
     ]
     with db.Session() as session:
@@ -685,6 +745,14 @@ with TestClient(main.app) as client:
     assert built_in_status["visuals_configured"] is True
     assert built_in_status["pexels_configured"] is True and built_in_status["visual_provider"] == "pexels"
     assert built_in_status["production_configured"] is True and built_in_status["missing"] == []
+    os.environ["PEXELS_API_KEY"] = ""
+    os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
+    unsplash_status = client.get("/api/production-status", headers=AUTH).json()
+    assert unsplash_status["visuals_configured"] is True
+    assert unsplash_status["unsplash_configured"] is True
+    assert unsplash_status["visual_provider"] == "unsplash"
+    assert unsplash_status["production_configured"] is True and unsplash_status["missing"] == []
+    os.environ["UNSPLASH_ACCESS_KEY"] = ""
     for key in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET", "TTS_PROVIDER", "PEXELS_API_KEY"):
         os.environ[key] = ""
 

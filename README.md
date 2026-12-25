@@ -159,6 +159,7 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |
 | `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` | No | Optional generic scene-video API; when configured, returns raw MP4 bytes or JSON containing an HTTPS `video_url`. |
 | `PEXELS_API_KEY` | No | Built-in portrait stock-photo fallback when generic visuals/video are not configured. |
+| `UNSPLASH_ACCESS_KEY` | No | Built-in portrait stock-photo fallback after Pexels when generic visuals/video are not configured. |
 | `CLOUDINARY_URL` or `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | No | Preferred public MP4 storage adapter. |
 | `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` | No | Legacy media upload endpoint and bearer key; must return a public HTTPS URL. |
 | `FFMPEG_BIN` | No | FFmpeg executable path; defaults to `ffmpeg`. |
@@ -188,7 +189,7 @@ Viral discovery is advisory: ranked reference metadata and, when available, Gemi
 
 Dry-run is deliberately side-effect-free: it uses mock research and script providers, simulates render/upload with a non-publishable `https://dry-run.invalid/...mp4` URL, and does not create a `pipeline_runs` record or call Activepieces. Live mode must be explicitly requested with `dry_run: false`; before queuing it requires the selected platform flag, the Activepieces webhook, configured TTS plus visuals or video generation, a public-storage adapter, and FFmpeg. Live mode may publish through Activepieces. Persisted job data survives process restarts, but execution uses in-process FastAPI `BackgroundTasks` and can be interrupted by a restart; use a durable worker queue for restart-safe execution.
 
-For the simplest live-provider setup, use Cloudinary, built-in Edge TTS, and Pexels portrait photos. No custom HTTP wrapper services are needed:
+For the simplest live-provider setup, use Cloudinary, built-in Edge TTS, and Unsplash portrait photos (or Pexels if available). No custom HTTP wrapper services are needed:
 
 ```dotenv
 # Public video storage (preferred)
@@ -198,15 +199,16 @@ CLOUDINARY_URL=cloudinary://<api_key>:<api_secret>@<cloud_name>
 TTS_PROVIDER=edge
 TTS_EDGE_VOICE=en-US-AriaNeural
 
-# Pexels API key for portrait stock photos
-PEXELS_API_KEY=<your-pexels-api-key>
+# Choose one portrait stock-photo provider:
+UNSPLASH_ACCESS_KEY=<your-unsplash-access-key>
+# Or PEXELS_API_KEY=<your-pexels-api-key>
 ```
 
-In Render → Environment, set `CLOUDINARY_URL`, `TTS_PROVIDER=edge`, and `PEXELS_API_KEY`; `TTS_EDGE_VOICE` is optional and defaults to `en-US-AriaNeural`. Get the Cloudinary URL and Pexels API key from those providers; never commit them. `CLOUDINARY_URL` can instead be replaced by all three of `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`, or by the legacy `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` pair.
+In Render → Environment, set `CLOUDINARY_URL`, `TTS_PROVIDER=edge`, and either `UNSPLASH_ACCESS_KEY` or `PEXELS_API_KEY`; `TTS_EDGE_VOICE` is optional and defaults to `en-US-AriaNeural`. Get credentials from those providers; never commit them. `CLOUDINARY_URL` can instead be replaced by all three of `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`, or by the legacy `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` pair.
 
-The generic HTTP adapters remain supported and take priority over built-ins when their complete credential pairs are configured: `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` precedes Edge TTS; `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` precedes `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY`, and either generic visual adapter precedes Pexels. Edge TTS and Pexels are fallbacks, not mandatory if generic adapters are configured. The Render Blueprint declares the optional values with `sync: false`. Authenticated `GET /api/production-status` reports selected adapter names and a `missing` array without exposing secrets; live-mode 503 responses return the same missing configuration structure alongside `detail`.
+The generic HTTP adapters remain supported and take priority over built-ins when their complete credential pairs are configured: `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` precedes Edge TTS; `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` precedes `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY`, which precedes Pexels and then Unsplash. If both stock-photo keys are set, Pexels is selected first. Stock-photo keys are optional when a generic visual/video adapter is configured. The Render Blueprint declares the optional values with `sync: false`. Authenticated `GET /api/production-status` reports selected adapter names and a `missing` array without exposing secrets; live-mode 503 responses return the same missing configuration structure alongside `detail`.
 
-After setting the values and redeploying, check authenticated `GET /api/production-status`. `storage_configured`, `tts_configured`, `visuals_configured`, `pexels_configured`, and `production_configured` should be true (assuming research, FFmpeg, webhook, and the selected platform flag are also ready). `video_gen_configured` correctly remains false unless the generic video adapter is configured. Edge TTS requires outbound connectivity to its online service; Pexels uses its API key to search portrait stock photos.
+After setting the values and redeploying, check authenticated `GET /api/production-status`. `storage_configured`, `tts_configured`, `visuals_configured`, the matching `pexels_configured` or `unsplash_configured` boolean, and `production_configured` should be true (assuming research, FFmpeg, webhook, and the selected platform flag are also ready). `video_gen_configured` correctly remains false unless the generic video adapter is configured. Edge TTS requires outbound connectivity to its online service; Unsplash uses its API key to search and retrieve portrait stock photos.
 
 Example safe request:
 
@@ -227,7 +229,7 @@ For the backwards-compatible `/pipeline/run` endpoint, rendering remains opt-in 
 - Visual endpoint: `POST` JSON `{"prompt":"...","aspect_ratio":"9:16","format":"png"}` per scene; return raw image bytes or JSON with an HTTPS `image_url`.
 - Optional generic video endpoint (`VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY`): `POST` per-scene JSON with the visual prompt, 9:16 aspect ratio, MP4 format, and duration; return raw video bytes or JSON with an HTTPS `video_url`.
 - Built-in fallback TTS (`TTS_PROVIDER=edge`) writes MP3 narration using `TTS_EDGE_VOICE`; FFmpeg muxes it with the scene visuals.
-- Built-in Pexels fallback (`PEXELS_API_KEY`) searches portrait stock photos per scene; FFmpeg crops/scales them to 1080x1920. Configured generic HTTP visual/video adapters take priority.
+- Built-in Pexels (`PEXELS_API_KEY`) and Unsplash (`UNSPLASH_ACCESS_KEY`) fallbacks search portrait stock photos per scene; Pexels is chosen first if both are configured. Unsplash uses `Authorization: Client-ID` and records the selected photo's download through its API before fetching the image. FFmpeg crops/scales stock photos to 1080x1920. Configured generic HTTP visual/video adapters take priority.
 - Cloudinary uploads use `CLOUDINARY_URL` or the explicit cloud-name/key/secret triplet and must return a direct public HTTPS `.mp4`. The legacy `MEDIA_UPLOAD_URL` endpoint accepts a multipart file and must return a public HTTPS `media_url` or `url`.
 
 The renderer builds a 1080x1920 H.264 FFmpeg composition with centered high-contrast captions in a lower safe-zone and a 30–45 second target duration. `FFMPEG_BIN` selects the executable. `render.yaml` declares optional credential values as `sync: false`; configure them in Render's environment instead of committing secrets.

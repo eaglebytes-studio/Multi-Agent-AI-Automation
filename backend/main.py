@@ -269,6 +269,7 @@ def _production_missing(*, platform: str | None = None) -> list[dict]:
             (
                 ("MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"),
                 ("PEXELS_API_KEY",),
+                ("UNSPLASH_ACCESS_KEY",),
                 ("VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"),
             ),
         ))
@@ -976,6 +977,7 @@ def production_status():
         "visuals_configured": media_pipeline.visuals_are_configured(),
         "visual_provider": media_pipeline.visual_provider(),
         "pexels_configured": media_pipeline.pexels_is_configured(),
+        "unsplash_configured": media_pipeline.unsplash_is_configured(),
         "video_gen_configured": media_pipeline.video_gen_is_configured(),
         "ffmpeg_configured": _ffmpeg_available(),
         "webhook_configured": bool(agents.env("ACTIVEPIECES_WEBHOOK_URL")),
