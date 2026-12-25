@@ -8,6 +8,7 @@ for key in (
     "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
     "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
+    "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY",
 ):
     os.environ[key] = ""
 os.environ["API_ACCESS_TOKEN"] = "t"
@@ -143,6 +144,142 @@ ffmpeg_command = media_pipeline.build_ffmpeg_command(
 assert "1080:1920" in " ".join(ffmpeg_command)
 assert "subtitles=" in " ".join(ffmpeg_command)
 
+os.environ["TTS_PROVIDER"] = "edge"
+assert media_pipeline.tts_provider() == "edge"
+os.environ["MEDIA_TTS_URL"] = "https://tts.example.test/speech"
+os.environ["MEDIA_TTS_API_KEY"] = "mock-tts-key"
+assert media_pipeline.tts_provider() == "http"
+os.environ["MEDIA_TTS_URL"] = ""
+os.environ["MEDIA_TTS_API_KEY"] = ""
+os.environ["TTS_PROVIDER"] = ""
+os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
+assert media_pipeline.visual_provider() == "pexels"
+os.environ["MEDIA_VISUAL_URL"] = "https://visual.example.test/image"
+os.environ["MEDIA_VISUAL_API_KEY"] = "mock-visual-key"
+assert media_pipeline.visual_provider() == "http"
+os.environ["VIDEO_GEN_URL"] = "https://video.example.test/generate"
+os.environ["VIDEO_GEN_API_KEY"] = "mock-video-key"
+assert media_pipeline.visual_provider() == "video_gen"
+for key in ("MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"):
+    os.environ[key] = ""
+
+real_httpx_get = httpx.get
+pexels_calls = []
+
+
+def mock_pexels_get(url, **kwargs):
+    pexels_calls.append((url, kwargs))
+    if url == media_pipeline.PEXELS_API_URL:
+        return httpx.Response(200, json={
+            "photos": [{
+                "width": 1200,
+                "height": 1800,
+                "src": {"portrait": "https://images.pexels.invalid/portrait.jpg"},
+            }],
+        }, request=httpx.Request("GET", url))
+    return httpx.Response(200, content=b"mock-jpeg", request=httpx.Request("GET", url))
+
+
+httpx.get = mock_pexels_get
+try:
+    with tempfile.TemporaryDirectory() as workdir:
+        photo_path = Path(workdir) / "scene.jpg"
+        media_pipeline._download_pexels_photo("Vertical 9:16 garden planting scene", photo_path)
+        assert photo_path.read_bytes() == b"mock-jpeg"
+    assert pexels_calls[0][1]["headers"]["Authorization"] == "mock-pexels-key"
+    assert pexels_calls[0][1]["params"]["orientation"] == "portrait"
+finally:
+    httpx.get = real_httpx_get
+
+real_edge_tts_configured = media_pipeline.edge_tts_is_configured
+real_edge_renderer = media_pipeline._render_edge_tts
+real_pexels_renderer = media_pipeline._download_pexels_photo
+real_subprocess_run = media_pipeline.subprocess.run
+
+
+def mock_edge_tts_configured():
+    return os.getenv("TTS_PROVIDER", "").strip().lower() == "edge"
+
+
+def mock_edge_render(text, destination):
+    assert text == SCRIPT["voiceover"]
+    Path(destination).write_bytes(b"mock-mp3")
+
+
+def mock_scene_photo(prompt, destination):
+    assert "9:16" in prompt
+    Path(destination).write_bytes(b"mock-jpeg")
+
+
+class MockLiveUploader:
+    def upload(self, file_path, title, *, dry_run=False):
+        assert file_path.is_file() and dry_run is False
+        return "https://cdn.example.test/built-in-adapters.mp4"
+
+
+def mock_ffmpeg_run(command, **kwargs):
+    command_text = " ".join(command)
+    assert "voiceover.mp3" in command_text and "scene-01.jpg" in command_text
+    assert "scale=1080:1920" in command_text
+    Path(command[-1]).write_bytes(b"mock-mp4")
+
+
+media_pipeline.edge_tts_is_configured = mock_edge_tts_configured
+media_pipeline._render_edge_tts = mock_edge_render
+media_pipeline._download_pexels_photo = mock_scene_photo
+media_pipeline.subprocess.run = mock_ffmpeg_run
+os.environ["TTS_PROVIDER"] = "edge"
+os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
+try:
+    rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(SCRIPT, MockLiveUploader())
+    assert rendered["status"] == "rendered" and rendered["media_url"].endswith(".mp4")
+finally:
+    media_pipeline.edge_tts_is_configured = real_edge_tts_configured
+    media_pipeline._render_edge_tts = real_edge_renderer
+    media_pipeline._download_pexels_photo = real_pexels_renderer
+    media_pipeline.subprocess.run = real_subprocess_run
+    os.environ["TTS_PROVIDER"] = ""
+    os.environ["PEXELS_API_KEY"] = ""
+
+real_cloudinary_post = httpx.post
+cloudinary_results = ["https://res.cloudinary.com/mock/video/upload/v1/generated.mp4"]
+
+
+def mock_cloudinary_post(url, **kwargs):
+    return httpx.Response(
+        200,
+        json={"secure_url": cloudinary_results[0]},
+        request=httpx.Request("POST", url),
+    )
+
+
+httpx.post = mock_cloudinary_post
+os.environ["CLOUDINARY_CLOUD_NAME"] = "mock-cloud"
+os.environ["CLOUDINARY_API_KEY"] = "mock-key"
+os.environ["CLOUDINARY_API_SECRET"] = "mock-secret"
+os.environ["MEDIA_UPLOAD_URL"] = "https://legacy.example.test/upload"
+os.environ["MEDIA_UPLOAD_API_KEY"] = "mock-legacy-key"
+try:
+    assert isinstance(storage_pipeline.get_uploader(), storage_pipeline.CloudinaryUploader)
+    with tempfile.TemporaryDirectory() as workdir:
+        video_path = Path(workdir) / "rendered.mp4"
+        video_path.write_bytes(b"mock-mp4")
+        cloudinary_url = storage_pipeline.CloudinaryUploader().upload(video_path, "A test video")
+        assert cloudinary_url == cloudinary_results[0]
+        cloudinary_results[0] = "https://res.cloudinary.com/mock/video/upload/v1/not-a-video.mov"
+        try:
+            storage_pipeline.CloudinaryUploader().upload(video_path, "A test video")
+            raise AssertionError("Cloudinary accepted a non-MP4 URL")
+        except storage_pipeline.StorageError:
+            pass
+finally:
+    httpx.post = real_cloudinary_post
+    for key in (
+        "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
+        "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY",
+    ):
+        os.environ[key] = ""
+
 
 def reply(status, payload):
     return lambda url, **kw: httpx.Response(status, json=payload, request=httpx.Request("POST", url))
@@ -202,6 +339,9 @@ with TestClient(main.app) as client:
     assert agent_config["webhook_configured"] is False
     initial_production_status = client.get("/api/production-status", headers=AUTH).json()
     assert initial_production_status["storage_configured"] is False
+    assert initial_production_status["tts_provider"] is None
+    assert initial_production_status["visual_provider"] is None
+    assert initial_production_status["pexels_configured"] is False
     missing_by_component = {
         item["component"]: item for item in initial_production_status["missing"]
     }
@@ -215,8 +355,11 @@ with TestClient(main.app) as client:
     assert missing_by_component["tts"]["options"][0]["required_env"] == [
         "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY",
     ]
+    assert missing_by_component["tts"]["options"][1]["required_env"] == ["TTS_PROVIDER"]
+    assert missing_by_component["tts"]["options"][1]["required_values"] == {"TTS_PROVIDER": "edge"}
     assert [option["required_env"] for option in missing_by_component["visuals_or_video"]["options"]] == [
         ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
+        ["PEXELS_API_KEY"],
         ["VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"],
     ]
     assert client.get("/api/production-status").status_code == 401
@@ -519,10 +662,31 @@ with TestClient(main.app) as client:
     assert preflight_missing["tts"]["options"][0]["missing_env"] == [
         "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY",
     ]
+    assert preflight_missing["tts"]["options"][1]["missing_env"] == ["TTS_PROVIDER"]
+    assert preflight_missing["tts"]["options"][1]["required_values"] == {"TTS_PROVIDER": "edge"}
+    assert [option["required_env"] for option in preflight_missing["visuals_or_video"]["options"]] == [
+        ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
+        ["PEXELS_API_KEY"],
+        ["VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"],
+    ]
     with db.Session() as session:
         assert session.query(db.ProductionJob).filter_by(
             idempotency_key="missing-provider-preflight"
         ).count() == 0
+
+    os.environ["CLOUDINARY_CLOUD_NAME"] = "mock-cloud"
+    os.environ["CLOUDINARY_API_KEY"] = "mock-key"
+    os.environ["CLOUDINARY_API_SECRET"] = "mock-secret"
+    os.environ["TTS_PROVIDER"] = "edge"
+    os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
+    built_in_status = client.get("/api/production-status", headers=AUTH).json()
+    assert built_in_status["storage_configured"] is True
+    assert built_in_status["tts_configured"] is True and built_in_status["tts_provider"] == "edge"
+    assert built_in_status["visuals_configured"] is True
+    assert built_in_status["pexels_configured"] is True and built_in_status["visual_provider"] == "pexels"
+    assert built_in_status["production_configured"] is True and built_in_status["missing"] == []
+    for key in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET", "TTS_PROVIDER", "PEXELS_API_KEY"):
+        os.environ[key] = ""
 
     os.environ["CLOUDINARY_CLOUD_NAME"] = "mock-cloud"
     os.environ["CLOUDINARY_API_KEY"] = "mock-key"
@@ -533,6 +697,8 @@ with TestClient(main.app) as client:
     os.environ["MEDIA_VISUAL_API_KEY"] = "mock-visual-key"
     ready_status = client.get("/api/production-status", headers=AUTH).json()
     assert ready_status["production_configured"] is True
+    assert ready_status["tts_provider"] == "http"
+    assert ready_status["visual_provider"] == "http"
     assert ready_status["missing"] == []
 
     queued_live_jobs = []
@@ -549,6 +715,47 @@ with TestClient(main.app) as client:
     assert live_ready_response.status_code == 200
     ready_job = live_ready_response.json()["job"]
     assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
+
+    real_live_research = production_pipeline.LiveResearchProvider.research
+    real_live_script = production_pipeline.LiveScriptProvider.create_script
+    real_configured_media = production_pipeline.ConfiguredMediaProducer.render_and_upload
+    real_storage_uploader = storage_pipeline.get_uploader
+    live_handoff_payloads = []
+    production_pipeline.LiveResearchProvider.research = lambda self, niche, platform: {
+        "selected_topic": "mocked live pipeline topic",
+        "angle_summary": "A fully mocked live-mode production path.",
+        "video_context": {},
+    }
+    production_pipeline.LiveScriptProvider.create_script = lambda self, topic, platform, research: agents.parse_script(
+        json.dumps({**SCRIPT, "title": "Mocked Live Pipeline"})
+    )
+    production_pipeline.ConfiguredMediaProducer.render_and_upload = lambda self, script, uploader: {
+        "status": "rendered",
+        "media_url": "https://cdn.example.test/mock-live-production.mp4",
+        "duration_seconds": 36,
+    }
+    storage_pipeline.get_uploader = lambda *, dry_run=False: MockLiveUploader()
+    agents.send_to_activepieces = lambda payload, webhook_url: (
+        live_handoff_payloads.append((payload, webhook_url)) or {"status": "mock accepted"}
+    )
+    try:
+        original_production_worker(ready_job["job_id"])
+    finally:
+        production_pipeline.LiveResearchProvider.research = real_live_research
+        production_pipeline.LiveScriptProvider.create_script = real_live_script
+        production_pipeline.ConfiguredMediaProducer.render_and_upload = real_configured_media
+        storage_pipeline.get_uploader = real_storage_uploader
+        agents.send_to_activepieces = original_send_to_activepieces
+    completed_live_job = client.get(
+        f"/pipeline/auto-produce/{ready_job['job_id']}", headers=AUTH
+    ).json()["job"]
+    assert completed_live_job["status"] == "completed"
+    assert completed_live_job["result"]["handoff"]["dispatch_status"] == "sent"
+    assert completed_live_job["result"]["media_url"] == "https://cdn.example.test/mock-live-production.mp4"
+    assert len(live_handoff_payloads) == 1
+    assert live_handoff_payloads[0][0]["dry_run"] is False
+    assert live_handoff_payloads[0][0]["media_url"].endswith(".mp4")
+    assert live_handoff_payloads[0][1] == "https://pieces.invalid/preflight"
 
     os.environ["ENABLE_IG"] = "false"
     disabled_platform_response = client.post("/pipeline/auto-produce", json={

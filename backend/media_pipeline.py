@@ -1,4 +1,6 @@
 """Opt-in adapters for speech, vertical scene images, FFmpeg assembly, and public upload."""
+import asyncio
+import importlib.util
 import math
 import os
 import subprocess
@@ -28,6 +30,7 @@ LEGACY_UPLOAD_REQUIRED_ENV = (
     "MEDIA_UPLOAD_API_KEY",
 )
 REQUIRED_ENV = (*TTS_REQUIRED_ENV, *VISUAL_REQUIRED_ENV, *LEGACY_UPLOAD_REQUIRED_ENV)
+PEXELS_API_URL = "https://api.pexels.com/v1/search"
 
 
 class MediaPipelineError(Exception):
@@ -48,12 +51,41 @@ def _has_env(names: tuple[str, ...]) -> bool:
     return all(os.getenv(name, "").strip() for name in names)
 
 
+def edge_tts_is_configured() -> bool:
+    return (
+        os.getenv("TTS_PROVIDER", "").strip().lower() == "edge"
+        and importlib.util.find_spec("edge_tts") is not None
+    )
+
+
+def tts_provider() -> str | None:
+    if _has_env(TTS_REQUIRED_ENV):
+        return "http"
+    if edge_tts_is_configured():
+        return "edge"
+    return None
+
+
 def tts_is_configured() -> bool:
-    return _has_env(TTS_REQUIRED_ENV)
+    return tts_provider() is not None
+
+
+def pexels_is_configured() -> bool:
+    return bool(os.getenv("PEXELS_API_KEY", "").strip())
+
+
+def visual_provider() -> str | None:
+    if video_gen_is_configured():
+        return "video_gen"
+    if _has_env(VISUAL_REQUIRED_ENV):
+        return "http"
+    if pexels_is_configured():
+        return "pexels"
+    return None
 
 
 def visuals_are_configured() -> bool:
-    return _has_env(VISUAL_REQUIRED_ENV)
+    return visual_provider() in {"http", "pexels"}
 
 
 def video_gen_is_configured() -> bool:
@@ -63,7 +95,7 @@ def video_gen_is_configured() -> bool:
 def is_configured() -> bool:
     return (
         tts_is_configured()
-        and (visuals_are_configured() or video_gen_is_configured())
+        and visual_provider() is not None
         and storage_pipeline.is_configured()
     )
 
@@ -81,6 +113,87 @@ def _download(url: str, destination: Path) -> None:
     except httpx.HTTPError as exc:
         raise MediaPipelineError(f"Media asset download failed ({type(exc).__name__})") from exc
     destination.write_bytes(response.content)
+
+
+def _pexels_query(prompt: str) -> str:
+    terms = [
+        term for term in prompt.replace("9:16", "").replace("/", " ").split()
+        if term.lower() not in {"vertical", "portrait", "b-roll", "shot", "scene", "cinematic"}
+    ]
+    query = ""
+    for term in terms[:12]:
+        candidate = f"{query} {term}".strip()
+        if len(candidate) > 100:
+            break
+        query = candidate
+    return query or "nature"
+
+
+def _download_pexels_photo(prompt: str, destination: Path) -> None:
+    api_key = os.getenv("PEXELS_API_KEY", "").strip()
+    if not api_key:
+        raise MediaPipelineError("Configure PEXELS_API_KEY for stock visuals")
+
+    try:
+        response = httpx.get(
+            PEXELS_API_URL,
+            headers={"Authorization": api_key},
+            params={"query": _pexels_query(prompt), "orientation": "portrait", "per_page": 10},
+            timeout=MEDIA_TIMEOUT,
+        )
+        response.raise_for_status()
+        results = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise MediaPipelineError(f"Pexels photo search failed ({type(exc).__name__})") from exc
+
+    photos = results.get("photos") if isinstance(results, dict) else None
+    if not isinstance(photos, list):
+        raise MediaPipelineError("Pexels photo search returned invalid results")
+    portrait_photos = [
+        photo for photo in photos
+        if isinstance(photo, dict)
+        and isinstance(photo.get("width"), int)
+        and isinstance(photo.get("height"), int)
+        and photo["height"] >= photo["width"]
+    ]
+    if not portrait_photos:
+        raise MediaPipelineError("Pexels photo search returned no portrait images")
+
+    photo = max(portrait_photos, key=lambda item: item["width"] * item["height"])
+    sources = photo.get("src")
+    asset_url = None
+    if isinstance(sources, dict):
+        asset_url = sources.get("portrait") or sources.get("large2x") or sources.get("large")
+    if not isinstance(asset_url, str) or not asset_url.startswith("https://"):
+        raise MediaPipelineError("Pexels photo result omitted a public HTTPS image URL")
+    _download(asset_url, destination)
+    if not destination.stat().st_size:
+        raise MediaPipelineError("Pexels photo download returned an empty image")
+
+
+def _render_edge_tts(text: str, destination: Path) -> None:
+    try:
+        import aiohttp
+        import edge_tts
+        from edge_tts.exceptions import EdgeTTSException
+    except ImportError as exc:
+        raise MediaPipelineError("Install the edge-tts dependency to use TTS_PROVIDER=edge") from exc
+
+    voice = os.getenv("TTS_EDGE_VOICE", "").strip() or "en-US-AriaNeural"
+    communicate = edge_tts.Communicate(
+        text,
+        voice,
+        connect_timeout=15,
+        receive_timeout=120,
+        max_retries=2,
+        retry_delay=1,
+    )
+    try:
+        asyncio.run(asyncio.wait_for(communicate.save(str(destination)), timeout=MEDIA_TIMEOUT.read))
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, EdgeTTSException) as exc:
+        raise MediaPipelineError(f"Edge TTS request failed ({type(exc).__name__})") from exc
+    if not destination.is_file() or not destination.stat().st_size:
+        raise MediaPipelineError("Edge TTS returned an empty audio file")
 
 
 def _post_asset(
@@ -211,9 +324,13 @@ class ConfiguredMediaRenderer:
         return self.render_with_uploader(script, storage_pipeline.get_uploader())
 
     def render_with_uploader(self, script: dict, uploader, *, dry_run: bool = False) -> dict:
-        tts_url = os.environ["MEDIA_TTS_URL"].strip()
-        tts_key = os.environ["MEDIA_TTS_API_KEY"].strip()
-        use_video_gen = video_gen_is_configured()
+        selected_tts = tts_provider()
+        selected_visual = visual_provider()
+        if selected_tts is None or selected_visual is None:
+            raise MediaPipelineError("Configure TTS and a visual or video provider before rendering")
+
+        tts_url = os.getenv("MEDIA_TTS_URL", "").strip()
+        tts_key = os.getenv("MEDIA_TTS_API_KEY", "").strip()
         visual_url = os.getenv("MEDIA_VISUAL_URL", "").strip()
         visual_key = os.getenv("MEDIA_VISUAL_API_KEY", "").strip()
         video_gen_url = os.getenv("VIDEO_GEN_URL", "").strip()
@@ -222,34 +339,42 @@ class ConfiguredMediaRenderer:
 
         with tempfile.TemporaryDirectory(prefix="shorts-media-") as workdir:
             folder = Path(workdir)
-            audio_path = folder / "voiceover.wav"
-            _post_asset(
-                tts_url,
-                tts_key,
-                {"text": script["voiceover"], "format": "wav"},
-                audio_path,
-                url_field="audio_url",
-            )
+            audio_path = folder / ("voiceover.mp3" if selected_tts == "edge" else "voiceover.wav")
+            if selected_tts == "edge":
+                _render_edge_tts(script["voiceover"], audio_path)
+            else:
+                _post_asset(
+                    tts_url,
+                    tts_key,
+                    {"text": script["voiceover"], "format": "wav"},
+                    audio_path,
+                    url_field="audio_url",
+                )
 
             scenes = script["scenes"]
             target_duration = min(45, max(30, math.ceil(len(script["voiceover"].split()) / 2.5)))
             scene_duration = target_duration / len(scenes)
             image_paths = []
             for index, scene in enumerate(scenes, 1):
-                extension = ".mp4" if use_video_gen else ".png"
+                use_video_gen = selected_visual == "video_gen"
+                use_pexels = selected_visual == "pexels"
+                extension = ".mp4" if use_video_gen else ".jpg" if use_pexels else ".png"
                 image_path = folder / f"scene-{index:02}{extension}"
-                _post_asset(
-                    video_gen_url if use_video_gen else visual_url,
-                    video_gen_key if use_video_gen else visual_key,
-                    {
-                        "prompt": scene["visual"],
-                        "aspect_ratio": "9:16",
-                        "format": "mp4" if use_video_gen else "png",
-                        "duration_seconds": scene_duration,
-                    },
-                    image_path,
-                    url_field="video_url" if use_video_gen else "image_url",
-                )
+                if use_pexels:
+                    _download_pexels_photo(scene["visual"], image_path)
+                else:
+                    _post_asset(
+                        video_gen_url if use_video_gen else visual_url,
+                        video_gen_key if use_video_gen else visual_key,
+                        {
+                            "prompt": scene["visual"],
+                            "aspect_ratio": "9:16",
+                            "format": "mp4" if use_video_gen else "png",
+                            "duration_seconds": scene_duration,
+                        },
+                        image_path,
+                        url_field="video_url" if use_video_gen else "image_url",
+                    )
                 image_paths.append(image_path)
 
             captions_path = folder / "captions.srt"

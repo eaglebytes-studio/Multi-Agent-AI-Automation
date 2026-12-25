@@ -34,9 +34,15 @@ services:
         sync: false
       - key: MEDIA_TTS_API_KEY
         sync: false
+      - key: TTS_PROVIDER
+        sync: false
+      - key: TTS_EDGE_VOICE
+        sync: false
       - key: MEDIA_VISUAL_URL
         sync: false
       - key: MEDIA_VISUAL_API_KEY
+        sync: false
+      - key: PEXELS_API_KEY
         sync: false
       - key: VIDEO_GEN_URL
         sync: false

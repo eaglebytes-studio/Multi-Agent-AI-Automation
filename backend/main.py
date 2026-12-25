@@ -208,17 +208,37 @@ def _ffmpeg_available() -> bool:
     return shutil.which(configured) is not None
 
 
-def _missing_group(component: str, options: tuple[tuple[str, ...], ...]) -> dict:
+def _missing_group(
+    component: str,
+    options: tuple[tuple[str, ...], ...],
+    *,
+    required_values: dict[tuple[str, ...], dict[str, str]] | None = None,
+) -> dict:
     return {
         "component": component,
         "options": [
-            {
-                "required_env": list(option),
-                "missing_env": [name for name in option if not agents.env(name)] or list(option),
-            }
+            _missing_option(option, (required_values or {}).get(option, {}))
             for option in options
         ],
     }
+
+
+def _missing_option(option: tuple[str, ...], required_values: dict[str, str]) -> dict:
+    missing_env = [
+        name for name in option
+        if not agents.env(name)
+        or (
+            name in required_values
+            and agents.env(name).lower() != required_values[name].lower()
+        )
+    ]
+    result = {
+        "required_env": list(option),
+        "missing_env": missing_env or list(option),
+    }
+    if required_values:
+        result["required_values"] = required_values
+    return result
 
 
 def _production_missing(*, platform: str | None = None) -> list[dict]:
@@ -235,12 +255,20 @@ def _production_missing(*, platform: str | None = None) -> list[dict]:
             ),
         ))
     if not media_pipeline.tts_is_configured():
-        missing.append(_missing_group("tts", (("MEDIA_TTS_URL", "MEDIA_TTS_API_KEY"),)))
+        missing.append(_missing_group(
+            "tts",
+            (
+                ("MEDIA_TTS_URL", "MEDIA_TTS_API_KEY"),
+                ("TTS_PROVIDER",),
+            ),
+            required_values={("TTS_PROVIDER",): {"TTS_PROVIDER": "edge"}},
+        ))
     if not media_pipeline.visuals_are_configured() and not media_pipeline.video_gen_is_configured():
         missing.append(_missing_group(
             "visuals_or_video",
             (
                 ("MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"),
+                ("PEXELS_API_KEY",),
                 ("VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"),
             ),
         ))
@@ -944,7 +972,10 @@ def production_status():
         "cloudinary_configured": storage_pipeline.is_cloudinary_configured(),
         "legacy_upload_configured": storage_pipeline.is_legacy_upload_configured(),
         "tts_configured": media_pipeline.tts_is_configured(),
+        "tts_provider": media_pipeline.tts_provider(),
         "visuals_configured": media_pipeline.visuals_are_configured(),
+        "visual_provider": media_pipeline.visual_provider(),
+        "pexels_configured": media_pipeline.pexels_is_configured(),
         "video_gen_configured": media_pipeline.video_gen_is_configured(),
         "ffmpeg_configured": _ffmpeg_available(),
         "webhook_configured": bool(agents.env("ACTIVEPIECES_WEBHOOK_URL")),

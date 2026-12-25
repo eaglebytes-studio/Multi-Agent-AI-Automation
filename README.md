@@ -154,8 +154,11 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `ENABLE_IG` | No | Enable `Instagram Reels` pipeline runs; Render Blueprint sets this to `true`, while the local `.env.example` defaults to `false`. |
 | `ENABLE_FB` | No | Enable `Facebook` pipeline runs; Render Blueprint sets this to `true`, while the local `.env.example` defaults to `false`. |
 | `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` | No | TTS adapter endpoint and bearer key. |
+| `TTS_PROVIDER` | No | Set to `edge` to use the built-in Edge TTS adapter when `MEDIA_TTS_*` is not configured. |
+| `TTS_EDGE_VOICE` | No | Optional Edge TTS voice; defaults to `en-US-AriaNeural`. |
 | `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |
 | `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` | No | Optional generic scene-video API; when configured, returns raw MP4 bytes or JSON containing an HTTPS `video_url`. |
+| `PEXELS_API_KEY` | No | Built-in portrait stock-photo fallback when generic visuals/video are not configured. |
 | `CLOUDINARY_URL` or `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | No | Preferred public MP4 storage adapter. |
 | `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` | No | Legacy media upload endpoint and bearer key; must return a public HTTPS URL. |
 | `FFMPEG_BIN` | No | FFmpeg executable path; defaults to `ffmpeg`. |
@@ -185,27 +188,25 @@ Viral discovery is advisory: ranked reference metadata and, when available, Gemi
 
 Dry-run is deliberately side-effect-free: it uses mock research and script providers, simulates render/upload with a non-publishable `https://dry-run.invalid/...mp4` URL, and does not create a `pipeline_runs` record or call Activepieces. Live mode must be explicitly requested with `dry_run: false`; before queuing it requires the selected platform flag, the Activepieces webhook, configured TTS plus visuals or video generation, a public-storage adapter, and FFmpeg. Live mode may publish through Activepieces. Persisted job data survives process restarts, but execution uses in-process FastAPI `BackgroundTasks` and can be interrupted by a restart; use a durable worker queue for restart-safe execution.
 
-For live-provider setup, use these exact variable groups in `backend/.env` or Render → Environment:
+For the simplest live-provider setup, use Cloudinary, built-in Edge TTS, and Pexels portrait photos. No custom HTTP wrapper services are needed:
 
 ```dotenv
-# Choose one storage option:
+# Public video storage (preferred)
 CLOUDINARY_URL=cloudinary://<api_key>:<api_secret>@<cloud_name>
-# Or use all three: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET
-# Or use both legacy adapter variables: MEDIA_UPLOAD_URL, MEDIA_UPLOAD_API_KEY
 
-# Required TTS pair:
-MEDIA_TTS_URL=https://<your-tts-provider>/speech
-MEDIA_TTS_API_KEY=<your-tts-api-key>
+# Built-in online TTS; no separate TTS key
+TTS_PROVIDER=edge
+TTS_EDGE_VOICE=en-US-AriaNeural
 
-# Choose one visual-generation pair:
-MEDIA_VISUAL_URL=https://<your-image-provider>/images
-MEDIA_VISUAL_API_KEY=<your-image-api-key>
-# Or use both video-generation variables instead:
-VIDEO_GEN_URL=https://<your-video-provider>/generate
-VIDEO_GEN_API_KEY=<your-video-api-key>
+# Pexels API key for portrait stock photos
+PEXELS_API_KEY=<your-pexels-api-key>
 ```
 
-The Cloudinary `CLOUDINARY_URL` form is an alternative to the three individual Cloudinary variables, not an additional requirement. Likewise, `MEDIA_VISUAL_*` and `VIDEO_GEN_*` are alternatives; configure both pairs only if you intend to use both. The adapters are generic HTTP interfaces, not preconfigured vendor integrations. In Render, these variables are declared `sync: false`, so set their values in the dashboard. Authenticated `GET /api/production-status` returns a `missing` array: each component lists its `required_env` alternatives and the currently `missing_env` names. Live-mode 503 responses use the same structure alongside `detail`.
+In Render → Environment, set `CLOUDINARY_URL`, `TTS_PROVIDER=edge`, and `PEXELS_API_KEY`; `TTS_EDGE_VOICE` is optional and defaults to `en-US-AriaNeural`. Get the Cloudinary URL and Pexels API key from those providers; never commit them. `CLOUDINARY_URL` can instead be replaced by all three of `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`, or by the legacy `MEDIA_UPLOAD_URL` / `MEDIA_UPLOAD_API_KEY` pair.
+
+The generic HTTP adapters remain supported and take priority over built-ins when their complete credential pairs are configured: `MEDIA_TTS_URL` / `MEDIA_TTS_API_KEY` precedes Edge TTS; `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` precedes `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY`, and either generic visual adapter precedes Pexels. Edge TTS and Pexels are fallbacks, not mandatory if generic adapters are configured. The Render Blueprint declares the optional values with `sync: false`. Authenticated `GET /api/production-status` reports selected adapter names and a `missing` array without exposing secrets; live-mode 503 responses return the same missing configuration structure alongside `detail`.
+
+After setting the values and redeploying, check authenticated `GET /api/production-status`. `storage_configured`, `tts_configured`, `visuals_configured`, `pexels_configured`, and `production_configured` should be true (assuming research, FFmpeg, webhook, and the selected platform flag are also ready). `video_gen_configured` correctly remains false unless the generic video adapter is configured. Edge TTS requires outbound connectivity to its online service; Pexels uses its API key to search portrait stock photos.
 
 Example safe request:
 
@@ -220,11 +221,13 @@ Example safe request:
 
 ### Optional media renderer
 
-For the backwards-compatible `/pipeline/run` endpoint, rendering remains opt-in via `auto_render`; its existing explicit `media_url` request flow is unchanged. The new `/pipeline/auto-produce` endpoint uses the same HTTP media adapters and storage providers:
+For the backwards-compatible `/pipeline/run` endpoint, rendering remains opt-in via `auto_render`; its existing explicit `media_url` request flow is unchanged. The new `/pipeline/auto-produce` endpoint supports these media sources:
 
 - TTS endpoint: `POST` JSON `{"text":"...","format":"wav"}`; return raw audio bytes or JSON with an HTTPS `audio_url`.
 - Visual endpoint: `POST` JSON `{"prompt":"...","aspect_ratio":"9:16","format":"png"}` per scene; return raw image bytes or JSON with an HTTPS `image_url`.
 - Optional generic video endpoint (`VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY`): `POST` per-scene JSON with the visual prompt, 9:16 aspect ratio, MP4 format, and duration; return raw video bytes or JSON with an HTTPS `video_url`.
+- Built-in fallback TTS (`TTS_PROVIDER=edge`) writes MP3 narration using `TTS_EDGE_VOICE`; FFmpeg muxes it with the scene visuals.
+- Built-in Pexels fallback (`PEXELS_API_KEY`) searches portrait stock photos per scene; FFmpeg crops/scales them to 1080x1920. Configured generic HTTP visual/video adapters take priority.
 - Cloudinary uploads use `CLOUDINARY_URL` or the explicit cloud-name/key/secret triplet and must return a direct public HTTPS `.mp4`. The legacy `MEDIA_UPLOAD_URL` endpoint accepts a multipart file and must return a public HTTPS `media_url` or `url`.
 
 The renderer builds a 1080x1920 H.264 FFmpeg composition with centered high-contrast captions in a lower safe-zone and a 30–45 second target duration. `FFMPEG_BIN` selects the executable. `render.yaml` declares optional credential values as `sync: false`; configure them in Render's environment instead of committing secrets.
@@ -325,7 +328,7 @@ In the Render service environment, set:
 - `DATABASE_URL` to the Neon connection string.
 - `GEMINI_API_KEY` and/or `GROQ_API_KEY`.
 - `YOUTUBE_API_KEY` for YouTube Data API discovery (optional; Gemini grounding remains the fallback).
-- `MEDIA_TTS_*`, either `MEDIA_VISUAL_*` or `VIDEO_GEN_*`, and Cloudinary credentials (or the legacy `MEDIA_UPLOAD_*` pair), plus an installed FFmpeg executable, only if enabling live auto-production/rendering.
+- For the recommended live auto-production setup, `CLOUDINARY_URL`, `TTS_PROVIDER=edge`, and `PEXELS_API_KEY`, plus an installed FFmpeg executable. Generic `MEDIA_TTS_*`, `MEDIA_VISUAL_*`, `VIDEO_GEN_*`, Cloudinary credential-trio, and legacy `MEDIA_UPLOAD_*` adapters remain supported alternatives.
 - `N8N_WEBHOOK_URL` if publishing through n8n.
 - `API_ACCESS_TOKEN` to a strong random token.
 - `CORS_ORIGINS` to the exact Vercel frontend origin(s), comma-separated.
