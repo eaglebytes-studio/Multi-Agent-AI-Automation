@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -7,13 +8,16 @@ import secrets
 import shutil
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Literal
+from urllib.parse import urlencode
 from uuid import uuid4
 
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -27,10 +31,13 @@ from db import (
     IS_SQLITE,
     AgentRun,
     Base,
+    ConnectedAccount,
     ContentItem,
+    OAuthState,
     PipelineRun,
     ProductionJob,
     Session,
+    ensure_tenant_schema,
     ensure_production_job_stage_columns,
     engine,
     recover_stale_production_jobs,
@@ -48,6 +55,7 @@ DEFAULT_ORIGINS = "https://multi-agent-ai-automation.vercel.app,https://frontend
 async def lifespan(_app: FastAPI):
     Base.metadata.create_all(engine)
     ensure_production_job_stage_columns()
+    ensure_tenant_schema()
     stale_after_seconds = _production_job_stale_seconds()
     recovered = recover_stale_production_jobs(
         stale_after_seconds=stale_after_seconds,
@@ -97,19 +105,36 @@ app = FastAPI(title="Multi-Agent AI Automation", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip().rstrip("/") for o in (os.getenv("CORS_ORIGINS") or DEFAULT_ORIGINS).split(",") if o.strip()],
-    allow_methods=["GET", "POST", "PATCH"],
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
     allow_headers=["Authorization", "Content-Type"],
 )
 
 
-def require_token(authorization: str = Header(default="")):
-    token = os.getenv("API_ACCESS_TOKEN", "").strip()
-    if not token:
-        if IS_SQLITE:  # local development
-            return
-        raise HTTPException(503, "Set API_ACCESS_TOKEN on the backend")
-    if not secrets.compare_digest(authorization.encode("utf-8"), f"Bearer {token}".encode("utf-8")):
-        raise HTTPException(401, "Missing or wrong access token")
+def require_token(authorization: str = Header(default="")) -> str:
+    provided = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+    tenant_keys_raw = os.getenv("TENANT_API_KEYS", "").strip()
+    candidates: list[tuple[str, str]] = []
+    default_tenant = os.getenv("DEFAULT_TENANT_ID", "default").strip() or "default"
+    if tenant_keys_raw:
+        try:
+            configured = json.loads(tenant_keys_raw)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(503, "TENANT_API_KEYS must be a JSON object mapping API keys to tenant IDs") from exc
+        if not isinstance(configured, dict) or any(
+            not isinstance(key, str) or not key or not isinstance(value, str) or not value.strip()
+            for key, value in configured.items()
+        ):
+            raise HTTPException(503, "TENANT_API_KEYS must map non-empty API keys to tenant IDs")
+        candidates.extend((key, value.strip()) for key, value in configured.items())
+    legacy_token = os.getenv("API_ACCESS_TOKEN", "").strip()
+    if legacy_token:
+        candidates.append((legacy_token, default_tenant))
+    if not candidates and IS_SQLITE:
+        return default_tenant
+    for candidate, tenant_id in candidates:
+        if secrets.compare_digest(provided.encode("utf-8"), candidate.encode("utf-8")):
+            return tenant_id
+    raise HTTPException(401, "Missing or wrong access token")
 
 
 api = APIRouter(prefix="/api", dependencies=[Depends(require_token)])
@@ -144,6 +169,7 @@ class AutoProduceInput(BaseModel):
     dry_run: bool = True
     idempotency_key: str | None = Field(default=None, max_length=255)
     publish_at: datetime | None = None
+    target_account_ids: list[int] = Field(default_factory=list, max_length=10)
 
     @field_validator("niche", "idempotency_key", mode="before")
     @classmethod
@@ -157,6 +183,209 @@ class ProductionMetricsPatch(BaseModel):
     shares: int | None = Field(default=None, ge=0)
     comments: int | None = Field(default=None, ge=0)
     estimated_earnings_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+OAUTH_PROVIDERS = {
+    "youtube": {
+        "client_id_env": "YOUTUBE_OAUTH_CLIENT_ID",
+        "client_secret_env": "YOUTUBE_OAUTH_CLIENT_SECRET",
+        "authorize_url": "https://accounts.google.com/o/oauth2/v2/auth",
+        "token_url": "https://oauth2.googleapis.com/token",
+        "scopes": "openid email https://www.googleapis.com/auth/youtube.upload",
+        "token_method": "POST",
+    },
+    "instagram": {
+        "client_id_env": "INSTAGRAM_OAUTH_CLIENT_ID",
+        "client_secret_env": "INSTAGRAM_OAUTH_CLIENT_SECRET",
+        "authorize_url": "https://www.facebook.com/v21.0/dialog/oauth",
+        "token_url": "https://graph.facebook.com/v21.0/oauth/access_token",
+        "scopes": "instagram_basic,instagram_content_publish,pages_show_list",
+        "token_method": "GET",
+    },
+    "tiktok": {
+        "client_id_env": "TIKTOK_OAUTH_CLIENT_KEY",
+        "client_secret_env": "TIKTOK_OAUTH_CLIENT_SECRET",
+        "authorize_url": "https://www.tiktok.com/v2/auth/authorize/",
+        "token_url": "https://open.tiktokapis.com/v2/oauth/token/",
+        "scopes": "user.info.basic,video.publish",
+        "token_method": "POST",
+    },
+    "linkedin": {
+        "client_id_env": "LINKEDIN_OAUTH_CLIENT_ID",
+        "client_secret_env": "LINKEDIN_OAUTH_CLIENT_SECRET",
+        "authorize_url": "https://www.linkedin.com/oauth/v2/authorization",
+        "token_url": "https://www.linkedin.com/oauth/v2/accessToken",
+        "scopes": "openid profile w_member_social",
+        "token_method": "POST",
+    },
+}
+
+
+def _oauth_config(platform: str) -> dict:
+    config = OAUTH_PROVIDERS.get(platform)
+    if config is None:
+        raise HTTPException(404, "Unsupported integration platform")
+    client_id = os.getenv(config["client_id_env"], "").strip()
+    client_secret = os.getenv(config["client_secret_env"], "").strip()
+    encryption_key = os.getenv("OAUTH_ENCRYPTION_KEY", "").strip()
+    redirect_base = os.getenv("OAUTH_REDIRECT_BASE_URL", "").strip().rstrip("/")
+    missing = [
+        name for name, value in (
+            (config["client_id_env"], client_id),
+            (config["client_secret_env"], client_secret),
+            ("OAUTH_ENCRYPTION_KEY", encryption_key),
+            ("OAUTH_REDIRECT_BASE_URL", redirect_base),
+        ) if not value
+    ]
+    if missing:
+        raise HTTPException(503, f"Integration is not configured: {', '.join(missing)}")
+    try:
+        Fernet(encryption_key.encode("ascii"))
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise HTTPException(503, "OAUTH_ENCRYPTION_KEY must be a valid Fernet key") from exc
+    return {
+        **config,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": f"{redirect_base}/integrations/{platform}/callback",
+    }
+
+
+def _fernet() -> Fernet:
+    key = os.getenv("OAUTH_ENCRYPTION_KEY", "").strip()
+    if not key:
+        raise HTTPException(503, "OAUTH_ENCRYPTION_KEY is required for connected accounts")
+    try:
+        return Fernet(key.encode("ascii"))
+    except (ValueError, UnicodeEncodeError) as exc:
+        raise HTTPException(503, "OAUTH_ENCRYPTION_KEY must be a valid Fernet key") from exc
+
+
+def _encrypt_oauth_token(token: str) -> str:
+    return _fernet().encrypt(token.encode("utf-8")).decode("ascii")
+
+
+def _decrypt_oauth_token(token: str) -> str:
+    try:
+        return _fernet().decrypt(token.encode("ascii")).decode("utf-8")
+    except (InvalidToken, UnicodeEncodeError) as exc:
+        raise HTTPException(503, "Stored integration token cannot be decrypted; verify OAUTH_ENCRYPTION_KEY") from exc
+
+
+def _oauth_json(method: str, url: str, **kwargs) -> dict:
+    response = httpx.request(method, url, timeout=20, **kwargs)
+    if response.status_code >= 400:
+        raise RuntimeError(f"Provider returned HTTP {response.status_code}")
+    result = response.json()
+    if not isinstance(result, dict):
+        raise RuntimeError("Provider returned an invalid response")
+    return result
+
+
+def _oauth_token_data(platform: str, config: dict, code: str | None = None, refresh_token: str | None = None) -> dict:
+    if platform == "tiktok":
+        payload = {
+            "client_key": config["client_id"],
+            "client_secret": config["client_secret"],
+            "grant_type": "refresh_token" if refresh_token else "authorization_code",
+            "redirect_uri": config["redirect_uri"],
+        }
+        payload["refresh_token" if refresh_token else "code"] = refresh_token or code
+    elif refresh_token:
+        payload = {
+            "client_id": config["client_id"],
+            "client_secret": config["client_secret"],
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        }
+    else:
+        payload = {
+            "client_id": config["client_id"],
+            "client_secret": config["client_secret"],
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": config["redirect_uri"],
+        }
+    method = "GET" if platform == "instagram" and refresh_token else config["token_method"]
+    if method == "GET":
+        if platform == "instagram" and refresh_token:
+            payload = {
+                "grant_type": "fb_exchange_token",
+                "client_id": config["client_id"],
+                "client_secret": config["client_secret"],
+                "fb_exchange_token": refresh_token,
+            }
+        data = _oauth_json(method, config["token_url"], params=payload)
+    else:
+        data = _oauth_json(method, config["token_url"], data=payload)
+    if isinstance(data.get("data"), dict):
+        data = data["data"]
+    if not isinstance(data.get("access_token"), str):
+        raise RuntimeError("Provider response did not contain an access token")
+    return data
+
+
+def _oauth_account_profile(platform: str, access_token: str) -> tuple[str, str]:
+    headers = {"Authorization": f"Bearer {access_token}"}
+    if platform == "youtube":
+        profile = _oauth_json(
+            "GET",
+            "https://www.googleapis.com/youtube/v3/channels",
+            headers=headers,
+            params={"part": "snippet", "mine": "true"},
+        )
+        items = profile.get("items")
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+            raise RuntimeError("No YouTube channel is available to this OAuth account")
+        item = items[0]
+        snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+        external_id, handle = item.get("id"), snippet.get("customUrl") or snippet.get("title")
+    elif platform == "instagram":
+        profile = _oauth_json(
+            "GET", "https://graph.facebook.com/v21.0/me/accounts",
+            headers=headers,
+            params={"fields": "id,name,instagram_business_account{id,username}"},
+        )
+        pages = profile.get("data")
+        linked_account = None
+        if isinstance(pages, list):
+            for page in pages:
+                business_account = page.get("instagram_business_account") if isinstance(page, dict) else None
+                if isinstance(business_account, dict):
+                    linked_account = business_account
+                    break
+        external_id = linked_account.get("id") if linked_account else None
+        handle = linked_account.get("username") if linked_account else None
+    elif platform == "tiktok":
+        profile = _oauth_json(
+            "GET", "https://open.tiktokapis.com/v2/user/info/",
+            headers=headers, params={"fields": "open_id,display_name"},
+        )
+        user = profile.get("data", {}).get("user", {}) if isinstance(profile.get("data"), dict) else {}
+        external_id, handle = user.get("open_id"), user.get("display_name")
+    else:
+        profile = _oauth_json("GET", "https://api.linkedin.com/v2/userinfo", headers=headers)
+        external_id, handle = profile.get("sub"), profile.get("name") or profile.get("email")
+    if not isinstance(external_id, str) or not external_id or not isinstance(handle, str) or not handle:
+        raise RuntimeError("Provider profile did not contain an account identity")
+    return external_id[:255], handle[:255]
+
+
+def _account_status(account: ConnectedAccount) -> str:
+    if account.expires_at and account.expires_at <= utcnow():
+        return "expired"
+    return "connected"
+
+
+def _connected_account_dict(account: ConnectedAccount) -> dict:
+    return {
+        "id": account.id,
+        "platform": account.platform,
+        "handle": account.handle,
+        "status": _account_status(account),
+        "expires_at": _iso_utc(account.expires_at),
+        "connected_at": _iso_utc(account.created_at),
+    }
 
 
 HOOK_WORDS = re.compile(r"\b[\w]+(?:['’][\w]+)?\b")
@@ -202,9 +431,15 @@ def _enabled_platform(platform: str) -> bool:
     return os.getenv(PLATFORM_FLAGS[platform], "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _find_pipeline_duplicate(db, idempotency_key: str, topic_hash: str) -> PipelineRun | None:
-    return db.scalar(select(PipelineRun).where(PipelineRun.idempotency_key == idempotency_key)) or db.scalar(
-        select(PipelineRun).where(PipelineRun.topic_hash == topic_hash)
+def _find_pipeline_duplicate(db, tenant_id: str, idempotency_key: str, topic_hash: str) -> PipelineRun | None:
+    return db.scalar(select(PipelineRun).where(
+        PipelineRun.tenant_id == tenant_id,
+        PipelineRun.idempotency_key == idempotency_key,
+    )) or db.scalar(
+        select(PipelineRun).where(
+            PipelineRun.tenant_id == tenant_id,
+            PipelineRun.topic_hash == topic_hash,
+        )
     )
 
 
@@ -278,6 +513,7 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "idempotency_key": job.idempotency_key,
         "niche": job.niche,
         "platform": job.platform,
+        "target_account_ids": list(job.target_account_ids or []),
         "language": job.language,
         "dry_run": job.dry_run,
         "status": job.status,
@@ -317,12 +553,14 @@ def _update_production_job(job_id: int, **values) -> None:
         db.commit()
 
 
-def _production_metrics(db) -> dict:
-    job_count = db.scalar(select(func.count()).select_from(ProductionJob)) or 0
+def _production_metrics(db, tenant_id: str) -> dict:
+    job_scope = ProductionJob.tenant_id == tenant_id
+    job_count = db.scalar(select(func.count()).select_from(ProductionJob).where(job_scope)) or 0
     published_count = db.scalar(
         select(func.count(ProductionJob.id))
         .join(PipelineRun, ProductionJob.pipeline_run_id == PipelineRun.id)
         .where(
+            job_scope,
             (PipelineRun.status == "posted")
             | (
                 PipelineRun.external_post_id.is_not(None)
@@ -331,11 +569,13 @@ def _production_metrics(db) -> dict:
         )
     ) or 0
     totals = {
-        column: int(db.scalar(select(func.coalesce(func.sum(getattr(ProductionJob, column)), 0))) or 0)
+        column: int(db.scalar(
+            select(func.coalesce(func.sum(getattr(ProductionJob, column)), 0)).where(job_scope)
+        ) or 0)
         for column in ("views", "likes", "shares", "comments")
     }
     earnings = db.scalar(
-        select(func.coalesce(func.sum(ProductionJob.estimated_earnings_usd), 0.0))
+        select(func.coalesce(func.sum(ProductionJob.estimated_earnings_usd), 0.0)).where(job_scope)
     ) or 0.0
     return {
         "jobs": int(job_count),
@@ -429,7 +669,9 @@ def _production_missing(*, platform: str | None = None) -> list[dict]:
 def _handoff_produced_video(
     *,
     job_id: int,
+    tenant_id: str,
     idempotency_key: str,
+    target_account_ids: list[int],
     platform: str,
     publish_at: datetime | None,
     production: dict,
@@ -445,8 +687,25 @@ def _handoff_produced_video(
     topic_hash = _topic_hash(topic)
     existing_result = None
     existing_run_id = None
+    target_accounts = []
     with Session() as db:
-        existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+        if target_account_ids:
+            accounts = db.scalars(select(ConnectedAccount).where(
+                ConnectedAccount.tenant_id == tenant_id,
+                ConnectedAccount.id.in_(target_account_ids),
+            )).all()
+            if len(accounts) != len(target_account_ids) or any(
+                _account_status(account) != "connected" for account in accounts
+            ):
+                return {
+                    "dispatch_status": "skipped",
+                    "dispatch_reason": "A selected connected account was disconnected or expired before publishing.",
+                }
+            target_accounts = [
+                {"account_id": account.id, "platform": account.platform, "handle": account.handle}
+                for account in accounts
+            ]
+        existing = _find_pipeline_duplicate(db, tenant_id, idempotency_key, topic_hash)
         if existing:
             existing_run_id = existing.id
             existing_result = _pipeline_response(
@@ -460,11 +719,13 @@ def _handoff_produced_video(
             )
         else:
             content = ContentItem(
+                tenant_id=tenant_id,
                 title=production["script"]["title"][:300],
                 platform=platform,
                 script_json=production["script"],
             )
             run = PipelineRun(
+                tenant_id=tenant_id,
                 idempotency_key=idempotency_key,
                 topic_hash=topic_hash,
                 platform=platform,
@@ -477,7 +738,7 @@ def _handoff_produced_video(
                 db.commit()
             except IntegrityError:
                 db.rollback()
-                existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+                existing = _find_pipeline_duplicate(db, tenant_id, idempotency_key, topic_hash)
                 if not existing:
                     raise
                 existing_run_id = existing.id
@@ -524,6 +785,7 @@ def _handoff_produced_video(
             publish_at=publish_at,
             dry_run=False,
             hook_score=production["hook_score"],
+            target_accounts=target_accounts,
         )
         response = agents.send_to_activepieces(payload, webhook_url)
         response = response if isinstance(response, dict) else {}
@@ -576,6 +838,8 @@ def _run_production_job(job_id: int) -> None:
         language = job.language
         dry_run = job.dry_run
         idempotency_key = job.idempotency_key
+        tenant_id = job.tenant_id
+        target_account_ids = list(job.target_account_ids or [])
         publish_at = job.publish_at
 
     current_stage = {"name": "researching"}
@@ -686,7 +950,9 @@ def _run_production_job(job_id: int) -> None:
             if dry_run
             else _handoff_produced_video(
                 job_id=job_id,
+                tenant_id=tenant_id,
                 idempotency_key=idempotency_key,
+                target_account_ids=target_account_ids,
                 platform=platform,
                 publish_at=publish_at,
                 production=production,
@@ -805,9 +1071,10 @@ def _activepieces_payload(
     publish_at: datetime | None,
     dry_run: bool,
     hook_score: int,
+    target_accounts: list[dict] | None = None,
 ) -> dict:
     title = script["title"][:300]
-    return {
+    payload = {
         "content_item_id": content_item_id,
         "idempotency_key": idempotency_key,
         "topic_hash": topic_hash,
@@ -825,6 +1092,9 @@ def _activepieces_payload(
         "external_post_id": None,
         "script": script,
     }
+    if target_accounts:
+        payload["target_accounts"] = target_accounts
+    return payload
 
 
 def _render_pipeline_background(
@@ -952,8 +1222,188 @@ def health():
     return {"status": "ok", "database": "connected"}
 
 
+@app.get("/integrations/accounts")
+def list_connected_accounts(tenant_id: str = Depends(require_token)):
+    with Session() as db:
+        accounts = db.scalars(
+            select(ConnectedAccount)
+            .where(ConnectedAccount.tenant_id == tenant_id)
+            .order_by(ConnectedAccount.platform, ConnectedAccount.handle)
+        ).all()
+    return {"accounts": [_connected_account_dict(account) for account in accounts]}
+
+
+@app.get("/integrations/{platform}/connect")
+def start_integration_connect(platform: str, tenant_id: str = Depends(require_token)):
+    config = _oauth_config(platform)
+    state = secrets.token_urlsafe(32)
+    with Session.begin() as db:
+        db.query(OAuthState).filter(
+            OAuthState.tenant_id == tenant_id,
+            OAuthState.created_at < utcnow() - timedelta(minutes=10),
+        ).delete(synchronize_session=False)
+        db.add(OAuthState(
+            state_hash=hashlib.sha256(state.encode("utf-8")).hexdigest(),
+            tenant_id=tenant_id,
+            platform=platform,
+        ))
+    client_key = "client_key" if platform == "tiktok" else "client_id"
+    params = {
+        client_key: config["client_id"],
+        "redirect_uri": config["redirect_uri"],
+        "response_type": "code",
+        "scope": config["scopes"],
+        "state": state,
+    }
+    if platform == "youtube":
+        params.update({"access_type": "offline", "prompt": "consent"})
+    authorization_url = f'{config["authorize_url"]}?{urlencode(params)}'
+    return {"authorization_url": authorization_url}
+
+
+@app.get("/integrations/{platform}/callback")
+def finish_integration_connect(
+    platform: str,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+):
+    frontend = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173").strip().rstrip("/")
+    if not state:
+        return RedirectResponse(f"{frontend}/?integration_result=invalid_state#studio-integrations", status_code=303)
+    state_hash = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    with Session.begin() as db:
+        oauth_state = db.scalar(select(OAuthState).where(
+            OAuthState.state_hash == state_hash,
+            OAuthState.platform == platform,
+            OAuthState.created_at >= utcnow() - timedelta(minutes=10),
+        ))
+        if not oauth_state:
+            return RedirectResponse(f"{frontend}/?integration_result=invalid_state#studio-integrations", status_code=303)
+        tenant_id = oauth_state.tenant_id
+        db.delete(oauth_state)
+    if error or not code:
+        result = "cancelled"
+    else:
+        try:
+            config = _oauth_config(platform)
+            token_data = _oauth_token_data(platform, config, code=code)
+            access_token = token_data["access_token"]
+            external_id, handle = _oauth_account_profile(platform, access_token)
+            expires_in = token_data.get("expires_in")
+            expires_at = utcnow() + timedelta(seconds=max(1, int(expires_in))) if expires_in else None
+            refresh_token = token_data.get("refresh_token")
+            scope = token_data.get("scope")
+            with Session.begin() as db:
+                account = db.scalar(select(ConnectedAccount).where(
+                    ConnectedAccount.tenant_id == tenant_id,
+                    ConnectedAccount.platform == platform,
+                    ConnectedAccount.external_account_id == external_id,
+                ))
+                if account is None:
+                    account = ConnectedAccount(
+                        tenant_id=tenant_id,
+                        platform=platform,
+                        external_account_id=external_id,
+                        handle=handle,
+                        access_token_ciphertext=_encrypt_oauth_token(access_token),
+                    )
+                    db.add(account)
+                account.handle = handle
+                account.access_token_ciphertext = _encrypt_oauth_token(access_token)
+                if isinstance(refresh_token, str) and refresh_token:
+                    account.refresh_token_ciphertext = _encrypt_oauth_token(refresh_token)
+                if isinstance(scope, str):
+                    account.scope = scope
+                account.expires_at = expires_at
+                account.updated_at = utcnow()
+            result = "connected"
+        except (httpx.HTTPError, RuntimeError, ValueError, TypeError) as exc:
+            log.warning("OAuth callback failed platform=%s error_type=%s", platform, type(exc).__name__)
+            result = "provider_error"
+        except HTTPException as exc:
+            log.warning("OAuth callback configuration failed platform=%s status=%s", platform, exc.status_code)
+            result = "configuration_error"
+    return RedirectResponse(f"{frontend}/?integration_result={result}#studio-integrations", status_code=303)
+
+
+@app.post("/integrations/{platform}/accounts/{account_id}/refresh")
+def refresh_connected_account(
+    platform: str,
+    account_id: int,
+    tenant_id: str = Depends(require_token),
+):
+    with Session() as db:
+        account = db.scalar(select(ConnectedAccount).where(
+            ConnectedAccount.id == account_id,
+            ConnectedAccount.platform == platform,
+            ConnectedAccount.tenant_id == tenant_id,
+        ))
+        if not account:
+            raise HTTPException(404, "Connected account not found")
+        account_id_value = account.id
+        encrypted_access = account.access_token_ciphertext
+        encrypted_refresh = account.refresh_token_ciphertext
+        external_id = account.external_account_id
+    config = _oauth_config(platform)
+    try:
+        if platform == "instagram":
+            old_access = _decrypt_oauth_token(encrypted_access)
+            token_data = _oauth_token_data(platform, config, refresh_token=old_access)
+        else:
+            if not encrypted_refresh:
+                raise HTTPException(409, "Provider did not issue a refresh token; reconnect this account")
+            refresh_token = _decrypt_oauth_token(encrypted_refresh)
+            token_data = _oauth_token_data(platform, config, refresh_token=refresh_token)
+        access_token = token_data["access_token"]
+        refreshed_external_id, refreshed_handle = _oauth_account_profile(platform, access_token)
+        if refreshed_external_id != external_id:
+            raise HTTPException(502, "Provider account identity changed; reconnect this account")
+        returned_refresh = token_data.get("refresh_token")
+        expires_in = token_data.get("expires_in")
+        with Session.begin() as db:
+            account = db.scalar(select(ConnectedAccount).where(
+                ConnectedAccount.id == account_id_value,
+                ConnectedAccount.tenant_id == tenant_id,
+            ))
+            if not account:
+                raise HTTPException(404, "Connected account not found")
+            account.handle = refreshed_handle
+            account.access_token_ciphertext = _encrypt_oauth_token(access_token)
+            if isinstance(returned_refresh, str) and returned_refresh:
+                account.refresh_token_ciphertext = _encrypt_oauth_token(returned_refresh)
+            if expires_in:
+                account.expires_at = utcnow() + timedelta(seconds=max(1, int(expires_in)))
+            account.updated_at = utcnow()
+            result = _connected_account_dict(account)
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, RuntimeError, ValueError, TypeError) as exc:
+        log.warning("OAuth refresh failed platform=%s account_id=%s error_type=%s", platform, account_id, type(exc).__name__)
+        raise HTTPException(502, "Provider token refresh failed; reconnect this account") from exc
+    return {"account": result}
+
+
+@app.delete("/integrations/{platform}/accounts/{account_id}")
+def disconnect_connected_account(
+    platform: str,
+    account_id: int,
+    tenant_id: str = Depends(require_token),
+):
+    with Session.begin() as db:
+        account = db.scalar(select(ConnectedAccount).where(
+            ConnectedAccount.id == account_id,
+            ConnectedAccount.platform == platform,
+            ConnectedAccount.tenant_id == tenant_id,
+        ))
+        if not account:
+            raise HTTPException(404, "Connected account not found")
+        db.delete(account)
+    return {"disconnected": True}
+
+
 @app.post("/pipeline/auto-produce", dependencies=[Depends(require_token)])
-def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
+def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks, tenant_id: str = Depends(require_token)):
     niche = " ".join(normalize_text(data.niche).split())
     if not niche:
         raise HTTPException(422, "niche is required")
@@ -974,14 +1424,30 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
                 status_code=503,
             )
 
+    target_account_ids = sorted(set(data.target_account_ids))
+    if len(target_account_ids) != len(data.target_account_ids):
+        raise HTTPException(422, "target_account_ids must not contain duplicates")
     with Session() as db:
+        selected_accounts = db.scalars(select(ConnectedAccount).where(
+            ConnectedAccount.tenant_id == tenant_id,
+            ConnectedAccount.id.in_(target_account_ids) if target_account_ids else text("1=0"),
+        )).all()
+        if len(selected_accounts) != len(target_account_ids):
+            raise HTTPException(404, "One or more selected connected accounts were not found")
+        if any(_account_status(account) != "connected" for account in selected_accounts):
+            raise HTTPException(409, "Reconnect expired accounts before selecting them")
         existing = db.scalar(
-            select(ProductionJob).where(ProductionJob.idempotency_key == idempotency_key)
+            select(ProductionJob).where(
+                ProductionJob.tenant_id == tenant_id,
+                ProductionJob.idempotency_key == idempotency_key,
+            )
         )
         if existing:
             return {"job": _production_job_dict(existing, deduplicated=True)}
         job = ProductionJob(
+            tenant_id=tenant_id,
             idempotency_key=idempotency_key,
+            target_account_ids=target_account_ids,
             niche=niche,
             platform=data.platform,
             language=language,
@@ -998,7 +1464,10 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
         except IntegrityError:
             db.rollback()
             existing = db.scalar(
-                select(ProductionJob).where(ProductionJob.idempotency_key == idempotency_key)
+                select(ProductionJob).where(
+                    ProductionJob.tenant_id == tenant_id,
+                    ProductionJob.idempotency_key == idempotency_key,
+                )
             )
             if existing:
                 return {"job": _production_job_dict(existing, deduplicated=True)}
@@ -1013,30 +1482,34 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
 
 
 @app.get("/pipeline/auto-produce", dependencies=[Depends(require_token)])
-def list_auto_production_jobs(limit: int = Query(default=25, ge=1, le=100)):
+def list_auto_production_jobs(limit: int = Query(default=25, ge=1, le=100), tenant_id: str = Depends(require_token)):
     with Session() as db:
         jobs = db.scalars(
             select(ProductionJob)
+            .where(ProductionJob.tenant_id == tenant_id)
             .order_by(ProductionJob.created_at.desc(), ProductionJob.id.desc())
             .limit(limit)
         ).all()
         return {
             "jobs": [_production_job_dict(job) for job in jobs],
-            "totals": _production_metrics(db),
+            "totals": _production_metrics(db, tenant_id),
         }
 
 
 @app.get("/pipeline/auto-produce/{job_id}", dependencies=[Depends(require_token)])
-def get_auto_production_job(job_id: int):
+def get_auto_production_job(job_id: int, tenant_id: str = Depends(require_token)):
     with Session() as db:
-        job = db.get(ProductionJob, job_id)
+        job = db.scalar(select(ProductionJob).where(
+            ProductionJob.id == job_id,
+            ProductionJob.tenant_id == tenant_id,
+        ))
         if not job:
             raise HTTPException(404, "Auto-production job not found")
         return {"job": _production_job_dict(job)}
 
 
 @app.patch("/pipeline/auto-produce/{job_id}/metrics", dependencies=[Depends(require_token)])
-def patch_auto_production_metrics(job_id: int, data: ProductionMetricsPatch):
+def patch_auto_production_metrics(job_id: int, data: ProductionMetricsPatch, tenant_id: str = Depends(require_token)):
     values = {
         key: value
         for key, value in data.model_dump(exclude_unset=True).items()
@@ -1046,7 +1519,10 @@ def patch_auto_production_metrics(job_id: int, data: ProductionMetricsPatch):
         raise HTTPException(422, "Provide at least one non-negative production metric")
 
     with Session() as db:
-        job = db.get(ProductionJob, job_id)
+        job = db.scalar(select(ProductionJob).where(
+            ProductionJob.id == job_id,
+            ProductionJob.tenant_id == tenant_id,
+        ))
         if not job:
             raise HTTPException(404, "Auto-production job not found")
         for key, value in values.items():
@@ -1058,7 +1534,7 @@ def patch_auto_production_metrics(job_id: int, data: ProductionMetricsPatch):
 
 
 @app.post("/pipeline/run", dependencies=[Depends(require_token)])
-def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
+def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks, tenant_id: str = Depends(require_token)):
     topic = " ".join(normalize_text(data.topic).split())
     if not topic:
         raise HTTPException(422, "topic is required")
@@ -1068,7 +1544,7 @@ def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
     topic_hash = _topic_hash(topic)
 
     with Session() as db:
-        existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+        existing = _find_pipeline_duplicate(db, tenant_id, idempotency_key, topic_hash)
         if existing:
             return _pipeline_response(
                 existing, dry_run=data.dry_run, retries_used=0,
@@ -1078,6 +1554,7 @@ def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
             )
 
         run = PipelineRun(
+            tenant_id=tenant_id,
             idempotency_key=idempotency_key,
             topic_hash=topic_hash,
             platform=data.platform,
@@ -1088,7 +1565,7 @@ def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
             db.commit()
         except IntegrityError:
             db.rollback()
-            existing = _find_pipeline_duplicate(db, idempotency_key, topic_hash)
+            existing = _find_pipeline_duplicate(db, tenant_id, idempotency_key, topic_hash)
             if existing:
                 return _pipeline_response(
                     existing, dry_run=data.dry_run, retries_used=0,
@@ -1157,7 +1634,7 @@ def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
 
     title = script["title"][:300]
     with Session() as db:
-        content = ContentItem(title=title, platform=data.platform, script_json=script)
+        content = ContentItem(tenant_id=tenant_id, title=title, platform=data.platform, script_json=script)
         db.add(content)
         db.flush()
         content_item_id = content.id
@@ -1259,9 +1736,12 @@ def run_pipeline(data: PipelineInput, background_tasks: BackgroundTasks):
 
 
 @app.get("/pipeline/runs/{run_id}", dependencies=[Depends(require_token)])
-def get_pipeline_run(run_id: int):
+def get_pipeline_run(run_id: int, tenant_id: str = Depends(require_token)):
     with Session() as db:
-        run = db.get(PipelineRun, run_id)
+        run = db.scalar(select(PipelineRun).where(
+            PipelineRun.id == run_id,
+            PipelineRun.tenant_id == tenant_id,
+        ))
         if not run:
             raise HTTPException(404, "Pipeline run not found")
         return {
@@ -1354,7 +1834,7 @@ def execute(name: str, data: RunInput, item: ContentItem | None) -> dict:
 
 
 @api.post("/agents/{agent_name}/run")
-def run_agent(agent_name: str, data: RunInput):
+def run_agent(agent_name: str, data: RunInput, tenant_id: str = Depends(require_token)):
     if agent_name not in AGENTS:
         raise HTTPException(404, f"Unknown agent. Choose one of: {', '.join(AGENTS)}")
     data.topic = normalize_text(data.topic.strip())
@@ -1367,12 +1847,15 @@ def run_agent(agent_name: str, data: RunInput):
         if data.content_item_id is None:
             raise HTTPException(422, "content_item_id is required")
         with Session() as db:
-            item = db.get(ContentItem, data.content_item_id)
+            item = db.scalar(select(ContentItem).where(
+                ContentItem.id == data.content_item_id,
+                ContentItem.tenant_id == tenant_id,
+            ))
         if not item:
             raise HTTPException(404, "Content item not found")
 
     with Session() as db:
-        run = AgentRun(agent_name=agent_name, status="running", input_payload=data.model_dump())
+        run = AgentRun(tenant_id=tenant_id, agent_name=agent_name, status="running", input_payload=data.model_dump())
         db.add(run)
         db.commit()  # releases the connection while the slow call runs
 
@@ -1393,6 +1876,7 @@ def run_agent(agent_name: str, data: RunInput):
 
         if output and "script" in output:
             new_item = ContentItem(
+                tenant_id=tenant_id,
                 title=output["script"]["title"][:300],
                 platform=item.platform if item else data.platform,
                 script_json=output["script"],
@@ -1413,26 +1897,43 @@ def run_agent(agent_name: str, data: RunInput):
 
 
 @api.get("/runs")
-def list_runs(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0)):
+def list_runs(limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), tenant_id: str = Depends(require_token)):
     with Session() as db:
-        rows = db.scalars(select(AgentRun).order_by(AgentRun.id.desc()).limit(limit).offset(offset))
+        rows = db.scalars(
+            select(AgentRun)
+            .where(AgentRun.tenant_id == tenant_id)
+            .order_by(AgentRun.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
         return [run_dict(r) for r in rows]
 
 
 @api.get("/content")
-def list_content(limit: int = Query(50, ge=1, le=200)):
+def list_content(limit: int = Query(50, ge=1, le=200), tenant_id: str = Depends(require_token)):
     with Session() as db:
-        rows = db.scalars(select(ContentItem).order_by(ContentItem.id.desc()).limit(limit))
+        rows = db.scalars(
+            select(ContentItem)
+            .where(ContentItem.tenant_id == tenant_id)
+            .order_by(ContentItem.id.desc())
+            .limit(limit)
+        )
         return [item_dict(c) for c in rows]
 
 
 @api.get("/dashboard/stats")
-def stats():
+def stats(tenant_id: str = Depends(require_token)):
     with Session() as db:
-        by_status = dict(db.execute(select(AgentRun.status, func.count()).group_by(AgentRun.status)).all())
-        average = db.scalar(select(func.avg(AgentRun.latency_ms)))
-        content = db.scalar(select(func.count()).select_from(ContentItem))
-        production_metrics = _production_metrics(db)
+        by_status = dict(db.execute(
+            select(AgentRun.status, func.count())
+            .where(AgentRun.tenant_id == tenant_id)
+            .group_by(AgentRun.status)
+        ).all())
+        average = db.scalar(select(func.avg(AgentRun.latency_ms)).where(AgentRun.tenant_id == tenant_id))
+        content = db.scalar(
+            select(func.count()).select_from(ContentItem).where(ContentItem.tenant_id == tenant_id)
+        )
+        production_metrics = _production_metrics(db, tenant_id)
     success, errors = by_status.get("success", 0), by_status.get("error", 0)
     finished = success + errors
     return {

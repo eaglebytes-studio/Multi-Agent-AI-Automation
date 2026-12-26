@@ -13,10 +13,16 @@ for key in (
     "FFMPEG_TIMEOUT_SECONDS",
     "WATERMARK_TEXT", "WATERMARK_IMAGE_PATH", "WATERMARK_IMAGE_URL",
     "WATERMARK_POSITION", "WATERMARK_OPACITY",
+    "TENANT_API_KEYS", "OAUTH_ENCRYPTION_KEY", "OAUTH_REDIRECT_BASE_URL", "FRONTEND_BASE_URL",
+    "YOUTUBE_OAUTH_CLIENT_ID", "YOUTUBE_OAUTH_CLIENT_SECRET",
+    "INSTAGRAM_OAUTH_CLIENT_ID", "INSTAGRAM_OAUTH_CLIENT_SECRET",
+    "TIKTOK_OAUTH_CLIENT_KEY", "TIKTOK_OAUTH_CLIENT_SECRET",
+    "LINKEDIN_OAUTH_CLIENT_ID", "LINKEDIN_OAUTH_CLIENT_SECRET",
 ):
     os.environ[key] = ""
 os.environ["PRODUCTION_JOB_STALE_SECONDS"] = "600"
 os.environ["API_ACCESS_TOKEN"] = "t"
+os.environ["TENANT_API_KEYS"] = ""
 os.environ["ENABLE_IG"] = " TRUE "
 os.environ["ENABLE_YT"] = " YeS "
 os.environ["ENABLE_FB"] = " false "
@@ -28,6 +34,7 @@ from pathlib import Path
 import subprocess
 
 import httpx
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
 
@@ -810,6 +817,221 @@ with TestClient(main.app) as client:
         return client.post(f"/api/agents/{agent}/run", json=body, headers=AUTH)
 
     assert client.get("/health").json() == {"status": "ok", "database": "connected"}
+    tenant_a_headers = {"Authorization": "Bearer tenant-a-key"}
+    tenant_b_headers = {"Authorization": "Bearer tenant-b-key"}
+    os.environ["TENANT_API_KEYS"] = json.dumps({
+        "tenant-a-key": "tenant-a",
+        "tenant-b-key": "tenant-b",
+    })
+    os.environ["OAUTH_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")
+    os.environ["OAUTH_REDIRECT_BASE_URL"] = "http://backend.example.test"
+    os.environ["FRONTEND_BASE_URL"] = "http://studio.example.test"
+
+    with db.Session() as session:
+        account_a = db.ConnectedAccount(
+            tenant_id="tenant-a",
+            platform="youtube",
+            external_account_id="tenant-a-channel",
+            handle="@tenant-a",
+            access_token_ciphertext=main._encrypt_oauth_token("tenant-a-secret"),
+            refresh_token_ciphertext=main._encrypt_oauth_token("tenant-a-refresh-secret"),
+        )
+        account_b = db.ConnectedAccount(
+            tenant_id="tenant-b",
+            platform="youtube",
+            external_account_id="tenant-b-channel",
+            handle="@tenant-b",
+            access_token_ciphertext=main._encrypt_oauth_token("tenant-b-secret"),
+        )
+        job_a = db.ProductionJob(
+            tenant_id="tenant-a", idempotency_key="shared-key",
+            niche="Tenant A topic", platform="YouTube Shorts",
+        )
+        job_b = db.ProductionJob(
+            tenant_id="tenant-b", idempotency_key="shared-key",
+            niche="Tenant B topic", platform="YouTube Shorts",
+        )
+        run_a = db.AgentRun(
+            tenant_id="tenant-a", agent_name="content-script", status="success",
+            input_payload={}, latency_ms=35,
+        )
+        content_a = db.ContentItem(
+            tenant_id="tenant-a", title="Tenant A content",
+            platform="YouTube Shorts", script_json={},
+        )
+        session.add_all((account_a, account_b, job_a, job_b, run_a, content_a))
+        session.commit()
+        account_a_id = account_a.id
+        account_b_id = account_b.id
+        job_a_id, job_b_id = job_a.id, job_b.id
+
+    accounts_a = client.get("/integrations/accounts", headers=tenant_a_headers)
+    accounts_b = client.get("/integrations/accounts", headers=tenant_b_headers)
+    assert accounts_a.status_code == accounts_b.status_code == 200
+    assert [row["handle"] for row in accounts_a.json()["accounts"]] == ["@tenant-a"]
+    assert [row["handle"] for row in accounts_b.json()["accounts"]] == ["@tenant-b"]
+    assert "tenant-a-secret" not in accounts_a.text and "access_token" not in accounts_a.text
+    assert client.get("/pipeline/auto-produce", headers=tenant_a_headers).json()["jobs"][0]["niche"] == "Tenant A topic"
+    assert client.get("/pipeline/auto-produce", headers=tenant_b_headers).json()["jobs"][0]["niche"] == "Tenant B topic"
+    assert client.get(f"/pipeline/auto-produce/{job_b_id}", headers=tenant_a_headers).status_code == 404
+    assert client.patch(
+        f"/pipeline/auto-produce/{job_b_id}/metrics",
+        json={"views": 90},
+        headers=tenant_a_headers,
+    ).status_code == 404
+    assert client.get("/api/content", headers=tenant_a_headers).json()[0]["title"] == "Tenant A content"
+    assert client.get("/api/content", headers=tenant_b_headers).json() == []
+    tenant_a_stats = client.get("/api/dashboard/stats", headers=tenant_a_headers).json()
+    assert tenant_a_stats["total_runs"] == 1 and tenant_a_stats["content_items"] == 1
+    assert tenant_a_stats["jobs"] == 1
+    tenant_b_stats = client.get("/api/dashboard/stats", headers=tenant_b_headers).json()
+    assert tenant_b_stats["total_runs"] == tenant_b_stats["content_items"] == 0
+    assert tenant_b_stats["jobs"] == 1
+    invalid_target = client.post(
+        "/pipeline/auto-produce",
+        json={
+            "tenant_id": "tenant-b",
+            "niche": "do not trust a body tenant",
+            "platform": "YouTube Shorts",
+            "target_account_ids": [account_b_id],
+        },
+        headers=tenant_a_headers,
+    )
+    assert invalid_target.status_code == 404
+    assert client.delete(
+        f"/integrations/youtube/accounts/{account_b_id}",
+        headers=tenant_a_headers,
+    ).status_code == 404
+
+    with db.Session() as session:
+        handoff_job = db.ProductionJob(
+            tenant_id="tenant-a",
+            idempotency_key="tenant-account-handoff",
+            niche="tenant account payload test",
+            platform="YouTube Shorts",
+            dry_run=False,
+        )
+        session.add(handoff_job)
+        session.commit()
+        handoff_job_id = handoff_job.id
+    real_send_to_activepieces = agents.send_to_activepieces
+    original_webhook_url = os.environ.get("ACTIVEPIECES_WEBHOOK_URL")
+    os.environ["ACTIVEPIECES_WEBHOOK_URL"] = "https://hooks.example.test/tenant"
+    captured_handoffs = []
+    agents.send_to_activepieces = lambda payload, url: (
+        captured_handoffs.append((payload, url)) or {"status": "dispatched"}
+    )
+    try:
+        handoff_result = main._handoff_produced_video(
+            job_id=handoff_job_id,
+            tenant_id="tenant-a",
+            idempotency_key="tenant-account-handoff",
+            target_account_ids=[account_a_id],
+            platform="YouTube Shorts",
+            publish_at=None,
+            production={
+                "selected_topic": "Tenant-specific publish",
+                "script": {
+                    "title": "Tenant-specific publish",
+                    "description": "A test description",
+                    "hashtags": ["#test"],
+                    "pinned_comment": "Test",
+                },
+                "media_url": "https://cdn.example.test/tenant.mp4",
+                "hook_score": 90,
+                "retries_used": 0,
+            },
+        )
+    finally:
+        agents.send_to_activepieces = real_send_to_activepieces
+        if original_webhook_url is None:
+            os.environ.pop("ACTIVEPIECES_WEBHOOK_URL", None)
+        else:
+            os.environ["ACTIVEPIECES_WEBHOOK_URL"] = original_webhook_url
+    assert handoff_result["dispatch_status"] == "sent"
+    assert captured_handoffs[0][0]["target_accounts"] == [{
+        "account_id": account_a_id,
+        "platform": "youtube",
+        "handle": "@tenant-a",
+    }]
+    assert "tenant-a-secret" not in json.dumps(captured_handoffs[0][0])
+
+    os.environ["YOUTUBE_OAUTH_CLIENT_ID"] = "youtube-client"
+    os.environ["YOUTUBE_OAUTH_CLIENT_SECRET"] = "youtube-client-secret"
+    connect_response = client.get("/integrations/youtube/connect", headers=tenant_a_headers)
+    assert connect_response.status_code == 200
+    authorization_url = connect_response.json()["authorization_url"]
+    from urllib.parse import parse_qs, urlparse
+    query = parse_qs(urlparse(authorization_url).query)
+    assert query["client_id"] == ["youtube-client"]
+    assert query["redirect_uri"] == ["http://backend.example.test/integrations/youtube/callback"]
+    oauth_state = query["state"][0]
+    original_oauth_request = main.httpx.request
+    oauth_http_calls = []
+
+    def fake_oauth_request(method, url, **kwargs):
+        oauth_http_calls.append((method, url, kwargs))
+        if url == "https://oauth2.googleapis.com/token":
+            token_payload = kwargs["data"]
+            if token_payload.get("grant_type") == "refresh_token":
+                return httpx.Response(200, json={
+                    "access_token": "rotated-access-secret",
+                    "refresh_token": "rotated-refresh-secret",
+                    "expires_in": 3600,
+                })
+            return httpx.Response(200, json={
+                "access_token": "oauth-access-secret",
+                "refresh_token": "oauth-refresh-secret",
+                "expires_in": 3600,
+                "scope": "youtube.upload",
+            })
+        if url == "https://www.googleapis.com/youtube/v3/channels":
+            return httpx.Response(200, json={
+                "items": [{"id": "oauth-channel", "snippet": {"title": "@oauth-channel"}}],
+            })
+        raise AssertionError(f"Unexpected OAuth request URL: {url}")
+
+    main.httpx.request = fake_oauth_request
+    try:
+        callback = client.get(
+            "/integrations/youtube/callback",
+            params={"code": "authorization-code", "state": oauth_state},
+            headers=tenant_a_headers,
+            follow_redirects=False,
+        )
+        assert callback.status_code == 303
+        assert "integration_result=connected" in callback.headers["location"]
+        replay = client.get(
+            "/integrations/youtube/callback",
+            params={"code": "authorization-code", "state": oauth_state},
+            follow_redirects=False,
+        )
+        assert "integration_result=invalid_state" in replay.headers["location"]
+        oauth_account = next(
+            row for row in client.get("/integrations/accounts", headers=tenant_a_headers).json()["accounts"]
+            if row["handle"] == "@oauth-channel"
+        )
+        assert "oauth-access-secret" not in json.dumps(oauth_account)
+        with db.Session() as session:
+            stored_oauth_account = session.get(db.ConnectedAccount, oauth_account["id"])
+            assert "oauth-access-secret" not in stored_oauth_account.access_token_ciphertext
+            assert main._decrypt_oauth_token(stored_oauth_account.access_token_ciphertext) == "oauth-access-secret"
+        refreshed = client.post(
+            f"/integrations/youtube/accounts/{oauth_account['id']}/refresh",
+            headers=tenant_a_headers,
+        )
+        assert refreshed.status_code == 200
+        assert refreshed.json()["account"]["status"] == "connected"
+        assert "rotated-access-secret" not in refreshed.text
+        disconnected = client.delete(
+            f"/integrations/youtube/accounts/{oauth_account['id']}",
+            headers=tenant_a_headers,
+        )
+        assert disconnected.json() == {"disconnected": True}
+        assert all(call[1] for call in oauth_http_calls)
+    finally:
+        main.httpx.request = original_oauth_request
+
     with db.Session() as session:
         recovered_job = session.query(db.ProductionJob).filter_by(
             idempotency_key="stale-rendering-startup"
@@ -855,16 +1077,18 @@ with TestClient(main.app) as client:
         ).one().status == "rendering"
     columns = inspect(db.engine).get_columns("pipeline_runs")
     assert [column["name"] for column in columns] == [
-        "id", "idempotency_key", "topic_hash", "platform", "hook_score", "video_url",
+        "id", "tenant_id", "idempotency_key", "topic_hash", "platform", "hook_score", "video_url",
         "status", "external_post_id", "views_24h", "created_at",
     ]
     assert "production_jobs" in inspect(db.engine).get_table_names()
     unique_columns = {
-        name
+        tuple(constraint["column_names"])
         for constraint in inspect(db.engine).get_unique_constraints("pipeline_runs")
-        for name in constraint["column_names"]
     }
-    assert {"idempotency_key", "topic_hash"} <= unique_columns
+    assert {
+        ("tenant_id", "idempotency_key"),
+        ("tenant_id", "topic_hash"),
+    } <= unique_columns
     assert main._score_hook("Save 20% with this simple garden trick") == 100
     assert main._score_hook("Save 20 percent today by growing fresh herbs indoors in one small sunny kitchen garden") == 85
     assert main._score_hook("TBD") < 70

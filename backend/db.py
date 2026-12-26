@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
-from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, String, Text, create_engine, inspect, text, update
+from sqlalchemy import JSON, Boolean, DateTime, Float, Integer, MetaData, String, Text, UniqueConstraint, create_engine, inspect, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
@@ -44,6 +44,7 @@ class Base(DeclarativeBase):
 class AgentRun(Base):
     __tablename__ = "agent_runs"
     id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default", server_default=text("'default'"), index=True)
     agent_name: Mapped[str] = mapped_column(String(64), index=True)
     status: Mapped[str] = mapped_column(String(16))  # running | success | error
     input_payload: Mapped[dict] = mapped_column(JSON)
@@ -56,6 +57,7 @@ class AgentRun(Base):
 class ContentItem(Base):
     __tablename__ = "content_items"
     id: Mapped[int] = mapped_column(primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default", server_default=text("'default'"), index=True)
     title: Mapped[str] = mapped_column(String(300))
     platform: Mapped[str] = mapped_column(String(40))
     script_json: Mapped[dict] = mapped_column(JSON)
@@ -65,11 +67,16 @@ class ContentItem(Base):
 
 class PipelineRun(Base):
     __tablename__ = "pipeline_runs"
-    __table_args__ = {"sqlite_autoincrement": True}
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_pipeline_runs_tenant_idempotency"),
+        UniqueConstraint("tenant_id", "topic_hash", name="uq_pipeline_runs_tenant_topic"),
+        {"sqlite_autoincrement": True},
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
-    topic_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default", server_default=text("'default'"), index=True)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    topic_hash: Mapped[str] = mapped_column(Text, nullable=False)
     platform: Mapped[str] = mapped_column(Text, nullable=False)
     hook_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     video_url: Mapped[str | None] = mapped_column(Text)
@@ -81,9 +88,14 @@ class PipelineRun(Base):
 
 class ProductionJob(Base):
     __tablename__ = "production_jobs"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_production_jobs_tenant_idempotency"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, default="default", server_default=text("'default'"), index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_account_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list, server_default=text("'[]'"))
     niche: Mapped[str] = mapped_column(Text, nullable=False)
     platform: Mapped[str] = mapped_column(String(40), nullable=False)
     language: Mapped[str] = mapped_column(String(10), nullable=False, default="en-US", server_default=text("'en-US'"))
@@ -106,6 +118,112 @@ class ProductionJob(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class ConnectedAccount(Base):
+    __tablename__ = "connected_accounts"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "platform", "external_account_id", name="uq_connected_accounts_identity"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    external_account_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    handle: Mapped[str] = mapped_column(String(255), nullable=False)
+    access_token_ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    refresh_token_ciphertext: Mapped[str | None] = mapped_column(Text)
+    scope: Mapped[str | None] = mapped_column(Text)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class OAuthState(Base):
+    __tablename__ = "oauth_states"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    state_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+
+
+def ensure_tenant_schema(bind: Engine | None = None) -> None:
+    """Add tenant ownership to legacy tables and replace global dedupe constraints."""
+    target = bind or engine
+    inspector = inspect(target)
+    additions = {
+        "agent_runs": {"tenant_id": "VARCHAR(128) DEFAULT 'default' NOT NULL"},
+        "content_items": {"tenant_id": "VARCHAR(128) DEFAULT 'default' NOT NULL"},
+        "pipeline_runs": {"tenant_id": "VARCHAR(128) DEFAULT 'default' NOT NULL"},
+        "production_jobs": {
+            "tenant_id": "VARCHAR(128) DEFAULT 'default' NOT NULL",
+            "target_account_ids": "JSON DEFAULT '[]' NOT NULL",
+        },
+    }
+    for table_name, columns in additions.items():
+        if not inspector.has_table(table_name):
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table_name)}
+        with target.begin() as connection:
+            for name, definition in columns.items():
+                if name not in existing:
+                    connection.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {name} {definition}"))
+
+    for model in (ProductionJob, PipelineRun):
+        table = model.__table__
+        unique_columns = {
+            tuple(constraint["column_names"])
+            for constraint in inspect(target).get_unique_constraints(table.name)
+        }
+        old_global_unique = any(
+            len(columns) == 1 and columns[0] in {"idempotency_key", "topic_hash"}
+            for columns in unique_columns
+        )
+        if old_global_unique and target.dialect.name == "sqlite":
+            metadata = MetaData()
+            replacement = table.to_metadata(metadata, name=f"_tenant_upgrade_{table.name}")
+            replacement.indexes.clear()
+            with target.begin() as connection:
+                replacement.create(connection)
+                old_columns = {column["name"] for column in inspect(connection).get_columns(table.name)}
+                shared = [column.name for column in table.columns if column.name in old_columns]
+                names = ", ".join(f'"{name}"' for name in shared)
+                connection.execute(text(
+                    f'INSERT INTO "{replacement.name}" ({names}) SELECT {names} FROM "{table.name}"'
+                ))
+                connection.execute(text(f'DROP TABLE "{table.name}"'))
+                connection.execute(text(
+                    f'ALTER TABLE "{replacement.name}" RENAME TO "{table.name}"'
+                ))
+                for index in table.indexes:
+                    index.create(connection, checkfirst=True)
+        elif old_global_unique and target.dialect.name == "postgresql":
+            preparer = target.dialect.identifier_preparer
+            with target.begin() as connection:
+                for constraint in inspect(target).get_unique_constraints(table.name):
+                    columns = tuple(constraint["column_names"])
+                    if len(columns) != 1 or columns[0] not in {"idempotency_key", "topic_hash"}:
+                        continue
+                    constraint_name = constraint.get("name")
+                    if constraint_name:
+                        connection.execute(text(
+                            f"ALTER TABLE {preparer.quote(table.name)} DROP CONSTRAINT "
+                            f"{preparer.quote(constraint_name)}"
+                        ))
+                for constraint in table.constraints:
+                    if isinstance(constraint, UniqueConstraint):
+                        column_names = tuple(column.name for column in constraint.columns)
+                        if len(column_names) > 1:
+                            connection.execute(text(
+                                f"ALTER TABLE {preparer.quote(table.name)} ADD CONSTRAINT "
+                                f"{preparer.quote(constraint.name)} UNIQUE "
+                                f"({', '.join(preparer.quote(name) for name in column_names)})"
+                            ))
+    for model in (AgentRun, ContentItem, PipelineRun, ProductionJob, ConnectedAccount, OAuthState):
+        for index in model.__table__.indexes:
+            index.create(target, checkfirst=True)
 
 
 def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:

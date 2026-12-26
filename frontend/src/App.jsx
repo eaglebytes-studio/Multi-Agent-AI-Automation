@@ -154,8 +154,14 @@ const STUDIO_NAV_ITEMS = [
   { id: 'workflows', label: 'Active Workflows', icon: 'workflow', target: 'production-workflow' },
   { id: 'agents', label: 'AI Agents', icon: 'users', target: 'production-workflow' },
   { id: 'logs', label: 'Execution Logs', icon: 'activity', target: 'studio-preview' },
-  { id: 'integrations', label: 'Integrations', icon: 'plug', target: 'production-readiness' },
+  { id: 'integrations', label: 'Integrations', icon: 'plug', target: 'studio-integrations' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
+];
+const SOCIAL_PLATFORMS = [
+  { id: 'youtube', label: 'YouTube Shorts', mark: 'YT' },
+  { id: 'instagram', label: 'Instagram Reels', mark: 'IG' },
+  { id: 'tiktok', label: 'TikTok', mark: 'TT' },
+  { id: 'linkedin', label: 'LinkedIn', mark: 'in' },
 ];
 const STUDIO_DOCK_ITEMS = [
   { label: 'Canvas', target: 'production-workflow', icon: 'layers' },
@@ -711,6 +717,46 @@ function MetricCard({ label, value, prefix = '', decimals = 0 }) {
   );
 }
 
+function IntegrationPlatformCard({
+  platform,
+  accounts,
+  busyKey,
+  onConnect,
+  onRefresh,
+  onDisconnect,
+}) {
+  const platformAccounts = accounts.filter((account) => account.platform === platform.id);
+  const connectedCount = platformAccounts.filter((account) => account.status === 'connected').length;
+  const expiredCount = platformAccounts.length - connectedCount;
+  return (
+    <article className="integration-platform-card">
+      <header className="integration-platform-heading">
+        <span className={`integration-mark mark-${platform.id}`}>{platform.mark}</span>
+        <span className="integration-platform-name"><strong>{platform.label}</strong><small>Social publishing account</small></span>
+        <span className={`integration-status ${connectedCount ? 'status-connected' : expiredCount ? 'status-expired' : 'status-empty'}`}><i />{connectedCount ? `${connectedCount} connected${expiredCount ? ` · ${expiredCount} expired` : ''}` : expiredCount ? 'reconnect required' : 'not connected'}</span>
+      </header>
+      {platformAccounts.length > 0 ? (
+        <div className="integration-account-list">
+          {platformAccounts.map((account) => (
+            <div className="integration-account-row" key={account.id}>
+              <span className="integration-account-handle" title={account.handle}>{account.handle}</span>
+              <span className={`integration-status status-${account.status}`}><i />{account.status}</span>
+              <div className="integration-account-actions">
+                {account.status === 'expired' && <button type="button" onClick={() => onRefresh(platform.id, account.id)} disabled={busyKey === `refresh-${account.id}`}>{busyKey === `refresh-${account.id}` ? 'Refreshing…' : 'Refresh'}</button>}
+                <button type="button" onClick={() => onConnect(platform.id)} disabled={busyKey === `connect-${platform.id}`}>Reconnect</button>
+                <button type="button" onClick={() => onDisconnect(platform.id, account.id)} disabled={busyKey === `disconnect-${account.id}`}>Disconnect</button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : <p className="integration-card-empty">Connect an account to include it in a production handoff.</p>}
+      <button className="integration-connect-button" type="button" onClick={() => onConnect(platform.id)} disabled={busyKey === `connect-${platform.id}`}>
+        <Icon name="plus" size={14} />{busyKey === `connect-${platform.id}` ? 'Opening provider…' : platformAccounts.length ? 'Connect another account' : 'Connect account'}
+      </button>
+    </article>
+  );
+}
+
 function CompactStudio() {
   const [token, setToken] = useState(readToken);
   const [health, setHealth] = useState('waking');
@@ -733,6 +779,11 @@ function CompactStudio() {
   const [loadError, setLoadError] = useState('');
   const [missing, setMissing] = useState([]);
   const [stats, setStats] = useState(EMPTY_STATS);
+  const [connectedAccounts, setConnectedAccounts] = useState([]);
+  const [selectedAccountIds, setSelectedAccountIds] = useState([]);
+  const [integrationBusy, setIntegrationBusy] = useState('');
+  const [integrationError, setIntegrationError] = useState('');
+  const [integrationMessage, setIntegrationMessage] = useState('');
 
   function scrollToSection(target) {
     document.getElementById(target)?.scrollIntoView({
@@ -749,6 +800,78 @@ function CompactStudio() {
       scrollToSection(item.target);
     }
     if (window.matchMedia?.('(max-width: 900px)').matches) setSidebarExpanded(false);
+  }
+
+  const loadConnectedAccounts = useCallback(async () => {
+    try {
+      const result = await request('/integrations/accounts', token);
+      const accounts = Array.isArray(result?.accounts) ? result.accounts : [];
+      setConnectedAccounts(accounts);
+      setSelectedAccountIds((current) => current.filter((id) => accounts.some((account) => account.id === id && account.status === 'connected')));
+      setIntegrationError('');
+    } catch (loadErrorValue) {
+      setConnectedAccounts([]);
+      setSelectedAccountIds([]);
+      setIntegrationError(loadErrorValue.status === 401 ? '' : loadErrorValue.message);
+    }
+  }, [token]);
+
+  useEffect(() => { loadConnectedAccounts(); }, [loadConnectedAccounts]);
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get('integration_result');
+    if (!result) return;
+    setIntegrationMessage({
+      connected: 'Social account connected.',
+      cancelled: 'Account connection was cancelled.',
+      invalid_state: 'That connection link expired or was already used. Please try again.',
+      provider_error: 'The provider could not complete the connection. Please retry.',
+      configuration_error: 'OAuth is not fully configured on the backend.',
+    }[result] || 'Integration connection finished.');
+    params.delete('integration_result');
+    const remaining = params.toString();
+    window.history.replaceState(null, '', `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`);
+  }, []);
+
+  async function connectAccount(platform) {
+    setIntegrationBusy(`connect-${platform}`);
+    setIntegrationError('');
+    try {
+      const result = await request(`/integrations/${platform}/connect`, token);
+      if (typeof result?.authorization_url !== 'string') throw new Error('Backend did not return an OAuth authorization URL.');
+      window.location.assign(result.authorization_url);
+    } catch (connectError) {
+      if (connectError.status === 401) setViewMode(true);
+      setIntegrationError(connectError.message);
+      setIntegrationBusy('');
+    }
+  }
+
+  async function refreshAccount(platform, accountId) {
+    setIntegrationBusy(`refresh-${accountId}`);
+    setIntegrationError('');
+    try {
+      await request(`/integrations/${platform}/accounts/${accountId}/refresh`, token, undefined, undefined, 30000, 'POST');
+      await loadConnectedAccounts();
+    } catch (refreshError) {
+      setIntegrationError(refreshError.message);
+    } finally {
+      setIntegrationBusy('');
+    }
+  }
+
+  async function disconnectAccount(platform, accountId) {
+    setIntegrationBusy(`disconnect-${accountId}`);
+    setIntegrationError('');
+    try {
+      await request(`/integrations/${platform}/accounts/${accountId}`, token, undefined, undefined, 30000, 'DELETE');
+      setSelectedAccountIds((current) => current.filter((id) => id !== accountId));
+      await loadConnectedAccounts();
+    } catch (disconnectError) {
+      setIntegrationError(disconnectError.message);
+    } finally {
+      setIntegrationBusy('');
+    }
   }
 
   const load = useCallback(async () => {
@@ -865,6 +988,7 @@ function CompactStudio() {
         niche: niche.trim(),
         platform,
         ...(language ? { language } : {}),
+        target_account_ids: selectedAccountIds,
         dry_run: dryRun,
         idempotency_key: `${dryRun ? 'dry-run' : 'live'}-${id}`,
       });
@@ -979,10 +1103,60 @@ function CompactStudio() {
           <MetricCard label="Est. earnings" value={stats.estimated_earnings_usd} prefix="$" decimals={2} />
         </section>
         <p className="metrics-sync-note">Verified results sync via webhook or authenticated metrics update.</p>
+        <section id="studio-integrations" className="panel integrations-hub">
+          <div className="section-heading">
+            <div><p className="eyebrow">INTEGRATIONS</p><h2>Connected social accounts</h2></div>
+            <span className="integration-security-note"><Icon name="check" size={13} /> OAuth tokens encrypted</span>
+          </div>
+          {integrationMessage && <p className="integration-notice">{integrationMessage}</p>}
+          {integrationError && <p className="integration-error" role="alert">{integrationError}</p>}
+          <div className="integration-platform-grid">
+            {SOCIAL_PLATFORMS.map((platformItem) => (
+              <IntegrationPlatformCard
+                key={platformItem.id}
+                platform={platformItem}
+                accounts={connectedAccounts}
+                busyKey={integrationBusy}
+                onConnect={connectAccount}
+                onRefresh={refreshAccount}
+                onDisconnect={disconnectAccount}
+              />
+            ))}
+          </div>
+          <p className="integration-footnote">Account credentials are stored per workspace and are never returned by the API.</p>
+        </section>
         <section className="studio-workspace">
           <article id="studio-form" className="panel studio-form-panel">
             <div className="section-heading"><div><p className="eyebrow">CREATE</p><h2>Create branded short</h2></div><span className={`production-mode ${dryRun ? 'mode-dry-run' : 'mode-live'}`}><i />{dryRun ? 'DRY RUN' : 'LIVE'}</span></div>
             <div id="production-readiness"><ProductionReadiness status={productionStatus} platform={platform} /></div>
+            <div className="connected-channels">
+              <div className="connected-channels-heading"><span><strong>Connected channels</strong><small>Select one or more accounts for this handoff.</small></span><button type="button" onClick={() => scrollToSection('studio-integrations')}>Manage</button></div>
+              {connectedAccounts.filter((account) => account.status === 'connected').length > 0 ? (
+                <div className="connected-channel-options">
+                  {connectedAccounts.filter((account) => account.status === 'connected').map((account) => {
+                    const socialPlatform = SOCIAL_PLATFORMS.find((entry) => entry.id === account.platform);
+                    return (
+                      <label className={`connected-channel-option ${selectedAccountIds.includes(account.id) ? 'is-selected' : ''}`} key={account.id}>
+                        <input
+                          type="checkbox"
+                          checked={selectedAccountIds.includes(account.id)}
+                          onChange={(event) => setSelectedAccountIds((current) => event.target.checked ? [...current, account.id] : current.filter((id) => id !== account.id))}
+                        />
+                        <span className={`integration-mark mark-${account.platform}`}>{socialPlatform?.mark || '?'}</span>
+                        <span><strong>{account.handle}</strong><small>{socialPlatform?.label || account.platform}</small></span>
+                        <i />
+                      </label>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="connected-channel-empty">
+                  <span>No connected channels yet. Dry Run stays available; render a preview and use Copy URL to share it.</span>
+                  <button type="button" onClick={() => scrollToSection('studio-integrations')}>Connect an account</button>
+                </div>
+              )}
+              {connectedAccounts.some((account) => account.status === 'expired') && <p className="expired-channel-note">Some accounts expired. Reconnect them in Integrations before selecting.</p>}
+            </div>
             <form className="production-form" onSubmit={produce}>
               <label className="form-field production-niche"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={3} placeholder="e.g. beginner home gardening" required /><span className="character-count">{niche.length}/1000</span></label>
               <div className="studio-form-row">
