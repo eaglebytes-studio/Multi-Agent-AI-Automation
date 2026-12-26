@@ -4,6 +4,7 @@ import importlib.util
 import logging
 import math
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -284,6 +285,46 @@ def _stock_photo_query(prompt: str) -> str:
     return query or "nature"
 
 
+def _broaden_stock_photo_query(prompt: str) -> str:
+    subject = normalize_text(prompt).split("Genre direction:", 1)[0]
+    subject = re.sub(r"^\s*scene\s*:\s*", "", subject, flags=re.IGNORECASE)
+    subject = re.split(r"[.!?;,:]", subject, maxsplit=1)[0]
+    ignored_terms = {
+        "scene", "faceless", "vertical", "portrait", "composition", "show",
+        "hands", "objects", "over", "shoulder", "views", "environment",
+        "visible", "face", "direct", "readable", "text", "logos", "broll",
+        "cinematic", "natural", "lighting", "realistic", "materials",
+        "restrained", "depth", "field", "format",
+    }
+    keywords = []
+    for term in re.findall(r"[A-Za-z0-9]+", subject.casefold()):
+        if len(term) > 2 and term not in ignored_terms and term not in keywords:
+            keywords.append(term)
+        if len(keywords) == 4:
+            break
+    return " ".join(keywords) or _stock_photo_query(prompt)
+
+
+def _write_visual_fallback_frame(destination: Path, format_length: str) -> None:
+    width, height = (1080, 1920) if format_length == "short" else (1280, 720)
+    image = Image.new("RGB", (width, height), (8, 10, 17))
+    draw = ImageDraw.Draw(image)
+    for y in range(height):
+        blend = y / max(1, height - 1)
+        color = (
+            round(8 + 8 * blend),
+            round(10 + 9 * blend),
+            round(17 + 20 * blend),
+        )
+        draw.line((0, y, width, y), fill=color)
+    draw.ellipse(
+        (round(width * 0.2), round(height * 0.28), round(width * 0.8), round(height * 0.72)),
+        fill=(17, 26, 43),
+    )
+    # The final FFmpeg compositor applies the single Eaglebytes watermark pass.
+    image.save(destination, format="JPEG", quality=88, optimize=True)
+
+
 def visual_style_prompt(
     prompt: str,
     visual_style: str,
@@ -444,42 +485,84 @@ def _download_unsplash_photo(
     destination: Path,
     *,
     on_heartbeat: Callable[[], None] | None = None,
-) -> None:
+    format_length: str = "short",
+) -> dict:
     api_key = os.getenv("UNSPLASH_ACCESS_KEY", "").strip()
     if not api_key:
         raise MediaPipelineError("Configure UNSPLASH_ACCESS_KEY for stock visuals")
 
     headers = {"Authorization": f"Client-ID {api_key}"}
-    try:
-        if on_heartbeat:
-            on_heartbeat()
-        response = httpx.get(
-            UNSPLASH_API_URL,
-            headers=headers,
-            params={"query": _stock_photo_query(prompt), "orientation": "portrait", "per_page": 10},
-            timeout=MEDIA_TIMEOUT,
-        )
-        response.raise_for_status()
-        results = response.json()
-        if on_heartbeat:
-            on_heartbeat()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise MediaPipelineError(f"Unsplash photo search failed ({type(exc).__name__})") from exc
+    full_query = normalize_text(prompt)
+    broad_query = _broaden_stock_photo_query(prompt)
+    search_attempts = (
+        (full_query, "portrait"),
+        (broad_query, "portrait"),
+        (broad_query, None),
+    )
+    fallback_events = []
+    photo = None
+    for attempt_index, (query, orientation) in enumerate(search_attempts):
+        params = {"query": query, "per_page": 10}
+        if orientation:
+            params["orientation"] = orientation
+        try:
+            if on_heartbeat:
+                on_heartbeat()
+            response = httpx.get(
+                UNSPLASH_API_URL,
+                headers=headers,
+                params=params,
+                timeout=MEDIA_TIMEOUT,
+            )
+            response.raise_for_status()
+            results = response.json()
+            if on_heartbeat:
+                on_heartbeat()
+        except (httpx.HTTPError, ValueError) as exc:
+            fallback_events.append(f"search attempt {attempt_index + 1} failed ({type(exc).__name__})")
+            continue
 
-    photos = results.get("results") if isinstance(results, dict) else None
-    portrait_photos = []
-    if isinstance(photos, list):
+        photos = results.get("results") if isinstance(results, dict) else None
+        valid_photos = [
+            item for item in photos
+            if isinstance(item, dict)
+            and isinstance(item.get("width"), int)
+            and isinstance(item.get("height"), int)
+            and item["width"] > 0
+            and item["height"] > 0
+        ] if isinstance(photos, list) else []
         portrait_photos = [
-            photo for photo in photos
-            if isinstance(photo, dict)
-            and isinstance(photo.get("width"), int)
-            and isinstance(photo.get("height"), int)
-            and photo["height"] >= photo["width"]
+            item for item in valid_photos
+            if item["height"] >= item["width"]
         ]
-    if not portrait_photos:
-        raise MediaPipelineError("Unsplash photo search returned no portrait images")
+        if portrait_photos:
+            photo = max(portrait_photos, key=lambda item: item["width"] * item["height"])
+            if attempt_index:
+                fallback_events.append(
+                    "recovered with a broadened portrait search"
+                    if orientation
+                    else "recovered with an unrestricted search"
+                )
+            break
+        fallback_events.append(
+            f"portrait search attempt {attempt_index + 1} returned no portrait images"
+            if orientation
+            else "unrestricted search returned no portrait images"
+        )
+        if attempt_index == len(search_attempts) - 1 and valid_photos:
+            photo = max(valid_photos, key=lambda item: item["width"] * item["height"])
+            fallback_events.append("using a landscape or square image with FFmpeg crop and motion")
 
-    photo = max(portrait_photos, key=lambda item: item["width"] * item["height"])
+    def use_fallback_frame(reason: str) -> dict:
+        destination.unlink(missing_ok=True)
+        _write_visual_fallback_frame(destination, format_length)
+        log.warning("visual_fallback provider=unsplash reason=%s", reason)
+        return {"visual_fallback": True, "reason": reason}
+
+    if photo is None:
+        reason = "; ".join(fallback_events) or "Unsplash returned no usable photos"
+        return use_fallback_frame(reason)
+
     urls = photo.get("urls")
     links = photo.get("links")
     asset_url = None
@@ -487,9 +570,9 @@ def _download_unsplash_photo(
         asset_url = urls.get("regular") or urls.get("small")
     download_location = links.get("download_location") if isinstance(links, dict) else None
     if not isinstance(asset_url, str) or not asset_url.startswith("https://"):
-        raise MediaPipelineError("Unsplash photo result omitted a public HTTPS image URL")
+        return use_fallback_frame("selected Unsplash result omitted a public HTTPS image URL")
     if not isinstance(download_location, str) or not download_location.startswith("https://"):
-        raise MediaPipelineError("Unsplash photo result omitted its download tracking URL")
+        return use_fallback_frame("selected Unsplash result omitted its download tracking URL")
 
     try:
         if on_heartbeat:
@@ -498,15 +581,24 @@ def _download_unsplash_photo(
         download_response.raise_for_status()
         if on_heartbeat:
             on_heartbeat()
-    except httpx.HTTPError as exc:
-        raise MediaPipelineError(f"Unsplash download tracking failed ({type(exc).__name__})") from exc
-    if on_heartbeat:
-        on_heartbeat()
-    _download(asset_url, destination)
-    if on_heartbeat:
-        on_heartbeat()
-    if not destination.stat().st_size:
-        raise MediaPipelineError("Unsplash photo download returned an empty image")
+        if on_heartbeat:
+            on_heartbeat()
+        _download(asset_url, destination)
+        if on_heartbeat:
+            on_heartbeat()
+        if not destination.stat().st_size:
+            raise MediaPipelineError("Unsplash photo download returned an empty image")
+    except (httpx.HTTPError, MediaPipelineError, ValueError) as exc:
+        reason = f"Unsplash asset retrieval failed ({type(exc).__name__})"
+        if fallback_events:
+            reason = f"{'; '.join(fallback_events)}; {reason}"
+        return use_fallback_frame(reason)
+
+    if fallback_events:
+        reason = "; ".join(fallback_events)
+        log.warning("visual_fallback provider=unsplash reason=%s", reason)
+        return {"visual_fallback": True, "reason": reason}
+    return {"visual_fallback": False, "reason": None}
 
 
 def _download_pexels_photo(prompt: str, destination: Path) -> None:
@@ -825,7 +917,7 @@ def build_ffmpeg_command(
         SCENE_TRANSITION_SECONDS * (scene_count - 1) / scene_count
     )
     frame_count = max(1, math.ceil(clip_duration * VIDEO_FPS))
-    width, height = (720, 1280) if format_length == "short" else (1920, 1080)
+    width, height = (1080, 1920) if format_length == "short" else (1920, 1080)
     grades = {
         "real_cinematic": ("eq=contrast=1.04:saturation=1.08", 0.08),
         "3d_animated": ("eq=contrast=1.1:saturation=1.2", 0.06),
@@ -1006,6 +1098,7 @@ class ConfiguredMediaRenderer:
             target_duration = target_duration_seconds(format_length, len(script["voiceover"].split()))
             scene_duration = target_duration / len(scenes)
             image_paths = []
+            visual_fallback_reasons = []
             with _tracked_stage("visuals", on_step), _tracked_agent("scene_director", on_agent):
                 visuals_heartbeat = (
                     (lambda: on_step("visuals_progress"))
@@ -1028,11 +1121,16 @@ class ConfiguredMediaRenderer:
                     if selected_visual == "pexels":
                         _download_pexels_photo(visual_prompt, image_path)
                     elif selected_visual == "unsplash":
-                        _download_unsplash_photo(
+                        visual_result = _download_unsplash_photo(
                             visual_prompt,
                             image_path,
                             on_heartbeat=visuals_heartbeat,
+                            format_length=format_length,
                         )
+                        if visual_result.get("visual_fallback") and on_agent:
+                            visual_fallback_reasons.append(
+                                str(visual_result.get("reason") or "stock visual fallback used")
+                            )
                     else:
                         _post_asset(
                             video_gen_url if use_video_gen else visual_url,
@@ -1047,6 +1145,13 @@ class ConfiguredMediaRenderer:
                             url_field="video_url" if use_video_gen else "image_url",
                         )
                     image_paths.append(image_path)
+            if visual_fallback_reasons and on_agent:
+                on_agent(
+                    "scene_director",
+                    "completed",
+                    None,
+                    "visual_fallback: " + "; ".join(visual_fallback_reasons)[:900],
+                )
 
             captions_path = folder / "captions.srt"
             with _tracked_stage("caption_sync", on_step), _tracked_agent("caption_sync", on_agent):
@@ -1123,8 +1228,8 @@ class ConfiguredMediaRenderer:
                 "media_url": media_url,
                 "reason": None,
                 "dry_run": dry_run,
-                "width": 720 if format_length == "short" else 1920,
-                "height": 1280 if format_length == "short" else 1080,
+                "width": 1080 if format_length == "short" else 1920,
+                "height": 1920 if format_length == "short" else 1080,
                 "format_length": format_length,
                 "duration_seconds": target_duration,
             }

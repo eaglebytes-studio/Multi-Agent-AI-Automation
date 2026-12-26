@@ -704,6 +704,11 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
                     if item.get("hook_quality_warning") is True
                     else {}
                 ),
+                **(
+                    {"visual_fallback": True}
+                    if item.get("visual_fallback") is True
+                    else {}
+                ),
             })
         result["agent_trace"] = public_trace
     return {
@@ -1157,6 +1162,8 @@ def _run_production_job(job_id: int) -> None:
             entry["latency_ms"] = max(0, int(latency_ms))
         if detail:
             entry["detail"] = detail
+            if detail.startswith("visual_fallback:"):
+                entry["visual_fallback"] = True
         if status == "running":
             agent_started_at[agent_id] = time.monotonic()
         else:

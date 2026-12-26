@@ -371,7 +371,7 @@ ffmpeg_command = media_pipeline.build_ffmpeg_command(
     Path("captions.srt"),
     Path("short.mp4"),
 )
-assert "720:1280" in " ".join(ffmpeg_command)
+assert "1080:1920" in " ".join(ffmpeg_command)
 assert "subtitles=" in " ".join(ffmpeg_command)
 assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "veryfast"
 assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "1"
@@ -426,7 +426,7 @@ assert image_watermark_command[image_watermark_command.index("-pix_fmt") + 1] ==
 assert image_watermark_command[image_watermark_command.index("-movflags") + 1] == "+faststart"
 assert str(media_pipeline.WATERMARK_DEFAULT_PATH) in image_watermark_command
 assert "zoompan=" in image_watermark_filter
-assert "d=180:s=720x1280:fps=30" in image_watermark_filter
+assert "d=180:s=1080x1920:fps=30" in image_watermark_filter
 assert "eq=contrast=1.04:saturation=1.08" in image_watermark_filter
 assert "MarginV=520" in image_watermark_filter and "Shadow=2" in image_watermark_filter
 logo_filter = image_watermark_filter.split(";")[-1].split("[watermark]", 1)[0]
@@ -647,6 +647,67 @@ finally:
     httpx.stream = real_httpx_stream
     os.environ["UNSPLASH_ACCESS_KEY"] = ""
 
+real_httpx_get = httpx.get
+real_httpx_stream = httpx.stream
+unsplash_fallback_searches = []
+
+
+def mock_unsplash_with_landscape_fallback(url, **kwargs):
+    if url == media_pipeline.UNSPLASH_API_URL:
+        params = kwargs["params"]
+        unsplash_fallback_searches.append(dict(params))
+        results = [] if params.get("orientation") == "portrait" else [{
+            "id": "landscape-photo",
+            "width": 1800,
+            "height": 1200,
+            "urls": {"regular": "https://images.unsplash.invalid/landscape.jpg"},
+            "links": {"download_location": "https://api.unsplash.com/photos/landscape-photo/download"},
+        }]
+        return httpx.Response(200, json={"results": results}, request=httpx.Request("GET", url))
+    return httpx.Response(200, json={}, request=httpx.Request("GET", url))
+
+
+httpx.get = mock_unsplash_with_landscape_fallback
+httpx.stream = mock_unsplash_stream
+os.environ["UNSPLASH_ACCESS_KEY"] = "mock-unsplash-key"
+try:
+    prompt = "Scene: Antarctica snow radar, distant icy horizon. Genre direction: documentary."
+    with tempfile.TemporaryDirectory() as workdir:
+        landscape_path = Path(workdir) / "landscape-fallback.jpg"
+        landscape_result = media_pipeline._download_unsplash_photo(prompt, landscape_path)
+        assert landscape_path.read_bytes() == b"mock-unsplash-jpeg"
+        assert landscape_result["visual_fallback"] is True
+        assert "landscape or square" in landscape_result["reason"]
+        assert unsplash_fallback_searches[0]["query"] == prompt
+        assert unsplash_fallback_searches[0]["orientation"] == "portrait"
+        assert unsplash_fallback_searches[1]["query"] == "antarctica snow radar"
+        assert unsplash_fallback_searches[1]["orientation"] == "portrait"
+        assert unsplash_fallback_searches[2] == {
+            "query": "antarctica snow radar",
+            "per_page": 10,
+        }
+
+    unsplash_fallback_searches.clear()
+    httpx.get = lambda url, **kwargs: (
+        unsplash_fallback_searches.append(dict(kwargs.get("params", {})))
+        or httpx.Response(200, json={"results": []}, request=httpx.Request("GET", url))
+    )
+    with tempfile.TemporaryDirectory() as workdir:
+        fallback_frame = Path(workdir) / "dark-fallback.jpg"
+        fallback_result = media_pipeline._download_unsplash_photo(
+            prompt,
+            fallback_frame,
+            format_length="short",
+        )
+        assert fallback_result["visual_fallback"] is True
+        with media_pipeline.Image.open(fallback_frame) as image:
+            assert image.size == (1080, 1920)
+        assert len(unsplash_fallback_searches) == 3
+finally:
+    httpx.get = real_httpx_get
+    httpx.stream = real_httpx_stream
+    os.environ["UNSPLASH_ACCESS_KEY"] = ""
+
 real_edge_tts_configured = media_pipeline.edge_tts_is_configured
 real_edge_renderer = media_pipeline._render_edge_tts
 real_pexels_renderer = media_pipeline._download_pexels_photo
@@ -668,13 +729,14 @@ def mock_edge_render(text, destination, language=None):
     Path(destination).write_bytes(b"mock-mp3")
 
 
-def mock_scene_photo(prompt, destination, *, on_heartbeat=None):
+def mock_scene_photo(prompt, destination, *, on_heartbeat=None, format_length="short"):
     assert "9:16" in prompt
     if on_heartbeat:
         on_heartbeat()
     Path(destination).write_bytes(b"mock-jpeg")
     if on_heartbeat:
         on_heartbeat()
+    return {"visual_fallback": False, "reason": None}
 
 
 class MockLiveUploader:
@@ -687,7 +749,7 @@ def mock_ffmpeg_run(command, **kwargs):
     command_text = " ".join(command)
     assert "voiceover.mp3" in command_text
     assert "scene-01.jpg" in command_text or "scene-01.mp4" in command_text
-    assert "scale=720:1280" in command_text
+    assert "scale=1080:1920" in command_text
     Path(command[-1]).write_bytes(b"mock-mp4")
 
 
@@ -729,6 +791,33 @@ try:
         MockLiveUploader(),
     )
     assert unsplash_rendered["status"] == "rendered"
+
+    def mock_scene_visual_fallback(prompt, destination, *, on_heartbeat=None, format_length="short"):
+        if on_heartbeat:
+            on_heartbeat()
+        Path(destination).write_bytes(b"mock-dark-fallback")
+        if on_heartbeat:
+            on_heartbeat()
+        return {
+            "visual_fallback": True,
+            "reason": "portrait searches were empty; generated dark fallback frame",
+        }
+
+    media_pipeline._download_unsplash_photo = mock_scene_visual_fallback
+    visual_fallback_events = []
+    media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+        SCRIPT,
+        MockLiveUploader(),
+        on_agent=lambda agent_id, status, latency_ms, detail: visual_fallback_events.append(
+            (agent_id, status, latency_ms, detail)
+        ),
+    )
+    assert any(
+        event[0] == "scene_director"
+        and isinstance(event[3], str)
+        and event[3].startswith("visual_fallback:")
+        for event in visual_fallback_events
+    )
 
     video_asset_calls = []
 
