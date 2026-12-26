@@ -28,51 +28,51 @@ const AGENT_PIPELINE_NODES = [
   },
   {
     id: 'trend_scout', title: 'Trend Scout', description: 'Find 3–5 timely angles suited to this niche and platform.',
-    x: 50, y: 170, width: 340, height: 104, icon: 'search', tone: 'purple', tier: 'research',
+    x: 50, y: 177, width: 340, height: 104, icon: 'search', tone: 'purple', tier: 'research',
   },
   {
     id: 'competitor_analyzer', title: 'Competitor Analyzer', description: 'Identify strong hook patterns and filter out tired clichés.',
-    x: 430, y: 170, width: 340, height: 104, icon: 'chart', tone: 'purple', tier: 'research',
+    x: 430, y: 177, width: 340, height: 104, icon: 'chart', tone: 'purple', tier: 'research',
   },
   {
     id: 'topic_ranker', title: 'Topic Ranker', description: 'Choose one promising topic and summarize its angle.',
-    x: 810, y: 170, width: 340, height: 104, icon: 'layers', tone: 'purple', tier: 'research',
+    x: 810, y: 177, width: 340, height: 104, icon: 'layers', tone: 'purple', tier: 'research',
   },
   {
     id: 'hook_writer', title: 'Hook Writer', description: 'Draft three concise opening hooks built around a curiosity loop.',
-    x: 50, y: 335, width: 340, height: 104, icon: 'sparkles', tone: 'amber', tier: 'script',
+    x: 50, y: 337, width: 340, height: 104, icon: 'sparkles', tone: 'amber', tier: 'script',
   },
   {
     id: 'script_architect', title: 'Script Architect', description: 'Build the narration, scene beats, and a clear audience CTA.',
-    x: 430, y: 335, width: 340, height: 104, icon: 'script', tone: 'indigo', tier: 'script',
+    x: 430, y: 337, width: 340, height: 104, icon: 'script', tone: 'indigo', tier: 'script',
   },
   {
     id: 'retention_optimizer', title: 'Retention Optimizer', description: 'Score hooks, retry weak drafts, and package SEO metadata.',
-    x: 810, y: 335, width: 340, height: 104, icon: 'chart', tone: 'indigo', tier: 'script',
+    x: 810, y: 337, width: 340, height: 104, icon: 'chart', tone: 'indigo', tier: 'script',
   },
   {
     id: 'voiceover_producer', title: 'Voiceover Producer', description: 'Generate the selected language voiceover with neural TTS.',
-    x: 58, y: 500, width: 220, height: 120, icon: 'voice', tone: 'cyan', tier: 'production', lane: 'Audio Lane',
+    x: 58, y: 497, width: 220, height: 120, icon: 'voice', tone: 'cyan', tier: 'production', lane: 'Audio Lane',
   },
   {
     id: 'caption_sync', title: 'Caption Sync', description: 'Time short, readable caption chunks to the scene pacing.',
-    x: 323, y: 500, width: 220, height: 120, icon: 'script', tone: 'emerald', tier: 'production', lane: 'Audio Lane',
+    x: 323, y: 497, width: 220, height: 120, icon: 'script', tone: 'emerald', tier: 'production', lane: 'Audio Lane',
   },
   {
     id: 'scene_director', title: 'Scene Director', description: 'Source portrait visuals that match each scripted scene.',
-    x: 657, y: 500, width: 220, height: 120, icon: 'visuals', tone: 'cyan', tier: 'production', lane: 'Visual Lane',
+    x: 657, y: 497, width: 220, height: 120, icon: 'visuals', tone: 'cyan', tier: 'production', lane: 'Visual Lane',
   },
   {
     id: 'brand_compositor', title: 'Render & Eaglebytes Watermark', description: 'Assemble the vertical short and apply one Eaglebytes brand mark.',
-    x: 922, y: 500, width: 220, height: 120, icon: 'render', tone: 'emerald', tier: 'production', lane: 'Visual Lane',
+    x: 922, y: 497, width: 220, height: 120, icon: 'render', tone: 'emerald', tier: 'production', lane: 'Visual Lane',
   },
   {
     id: 'publish_dispatcher', title: 'Publish Dispatcher', description: 'Send eligible live jobs to the configured publishing webhook.',
-    x: 300, y: 665, width: 260, height: 105, icon: 'publish', tone: 'green', tier: 'completion',
+    x: 300, y: 673, width: 260, height: 105, icon: 'publish', tone: 'green', tier: 'completion',
   },
   {
     id: 'analytics_tracker', title: 'Analytics & Earnings Tracker', description: 'Show verified metrics only; sync results via webhook or metrics update.',
-    x: 640, y: 665, width: 260, height: 105, icon: 'chart', tone: 'green', tier: 'completion',
+    x: 640, y: 673, width: 260, height: 105, icon: 'chart', tone: 'green', tier: 'completion',
   },
 ];
 const AGENT_PIPELINE_NODE_BY_ID = Object.fromEntries(
@@ -80,14 +80,15 @@ const AGENT_PIPELINE_NODE_BY_ID = Object.fromEntries(
 );
 const AGENT_PIPELINE_EDGES = [
   ...['trend_scout', 'competitor_analyzer', 'topic_ranker'].map((to) => ({ from: 'brief', to })),
-  ...['trend_scout', 'competitor_analyzer', 'topic_ranker'].flatMap((from) => (
-    ['hook_writer', 'script_architect', 'retention_optimizer'].map((to) => ({ from, to }))
-  )),
-  ...['hook_writer', 'script_architect', 'retention_optimizer'].flatMap((from) => (
-    ['voiceover_producer', 'scene_director'].map((to) => ({ from, to }))
-  )),
-  { from: 'voiceover_producer', to: 'caption_sync' },
-  { from: 'scene_director', to: 'brand_compositor' },
+  { from: 'trend_scout', to: 'hook_writer' },
+  { from: 'competitor_analyzer', to: 'script_architect' },
+  { from: 'topic_ranker', to: 'retention_optimizer' },
+  { from: 'hook_writer', to: 'voiceover_producer' },
+  { from: 'script_architect', to: 'caption_sync', pulseLane: 'audio' },
+  { from: 'script_architect', to: 'scene_director', pulseLane: 'visual' },
+  { from: 'retention_optimizer', to: 'brand_compositor' },
+  { from: 'voiceover_producer', to: 'caption_sync', horizontal: true, pulseLane: 'audio' },
+  { from: 'scene_director', to: 'brand_compositor', horizontal: true, pulseLane: 'visual' },
   { from: 'caption_sync', to: 'publish_dispatcher' },
   { from: 'brand_compositor', to: 'publish_dispatcher' },
   { from: 'publish_dispatcher', to: 'analytics_tracker', horizontal: true },
@@ -149,12 +150,10 @@ const STACK_REFERENCES = [
   ['Vercel', 'https://vercel.com/docs'],
 ];
 const STUDIO_NAV_ITEMS = [
-  { id: 'dashboard', label: 'Dashboard', icon: 'grid', target: 'studio-dashboard' },
-  { id: 'automation', label: 'Automation', icon: 'sparkles', target: 'studio-form' },
-  { id: 'workflows', label: 'Active Workflows', icon: 'workflow', target: 'production-workflow' },
-  { id: 'agents', label: 'AI Agents', icon: 'users', target: 'production-workflow' },
-  { id: 'logs', label: 'Execution Logs', icon: 'activity', target: 'studio-preview' },
-  { id: 'integrations', label: 'Integrations', icon: 'plug', target: 'studio-integrations' },
+  { id: 'dashboard', label: 'Dashboard', icon: 'grid' },
+  { id: 'automation', label: 'Automation', icon: 'sparkles' },
+  { id: 'agents', label: 'AI Agents', icon: 'users' },
+  { id: 'integrations', label: 'Integrations', icon: 'plug' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
 ];
 const SOCIAL_PLATFORMS = [
@@ -164,10 +163,10 @@ const SOCIAL_PLATFORMS = [
   { id: 'linkedin', label: 'LinkedIn', mark: 'in' },
 ];
 const STUDIO_DOCK_ITEMS = [
-  { label: 'Canvas', target: 'production-workflow', icon: 'layers' },
-  { label: 'Studio Form', target: 'studio-form', icon: 'sparkles' },
-  { label: 'Preview', target: 'studio-preview', icon: 'play' },
-  { label: 'Metrics', target: 'studio-metrics', icon: 'chart' },
+  { label: 'Dashboard', view: 'dashboard', icon: 'grid' },
+  { label: 'Automation', view: 'automation', icon: 'sparkles' },
+  { label: 'AI Agents', view: 'agents', icon: 'users' },
+  { label: 'Integrations', view: 'integrations', icon: 'plug' },
 ];
 
 class ApiError extends Error {
@@ -352,7 +351,7 @@ function ProductionWorkflow({ job }) {
           <div className="agent-tier-label completion-tier">05 · COMPLETION</div>
           <div className="agent-lane-label audio-lane-label">AUDIO LANE</div>
           <div className="agent-lane-label visual-lane-label">VISUAL LANE</div>
-          <svg className="agent-flow-svg" viewBox="0 0 1200 790" aria-hidden="true">
+          <svg className="agent-flow-svg" viewBox="0 0 1200 810" aria-hidden="true">
             <defs>
               <linearGradient id="agent-flow-gradient" x1="0" x2="1">
                 <stop offset="0" stopColor="#a78bfa" />
@@ -383,14 +382,16 @@ function ProductionWorkflow({ job }) {
                 <g key={`${edge.from}-${edge.to}`}>
                   <path className="agent-flow-track" d={path} markerEnd="url(#agent-flow-arrow)" />
                   <path className={`agent-flow-dash ${energized ? 'is-energized' : ''}`} d={path} />
-                  <circle
-                    className={`agent-flow-pulse ${energized ? 'is-energized' : ''}`}
-                    cx={reducedMotion ? (startX + endX) / 2 : 0}
-                    cy={reducedMotion ? (startY + endY) / 2 : 0}
-                    r="3"
-                  >
-                    {!reducedMotion && <animateMotion dur={energized ? '1.8s' : '3.2s'} repeatCount="indefinite" path={path} />}
-                  </circle>
+                  {edge.pulseLane && edge.horizontal && (
+                    <circle
+                      className={`agent-flow-pulse lane-${edge.pulseLane} ${energized ? 'is-energized' : ''}`}
+                      cx={reducedMotion ? (startX + endX) / 2 : 0}
+                      cy={reducedMotion ? (startY + endY) / 2 : 0}
+                      r="3"
+                    >
+                      {!reducedMotion && <animateMotion dur={energized ? '2.2s' : '4s'} repeatCount="indefinite" path={path} />}
+                    </circle>
+                  )}
                 </g>
               );
             })}
@@ -439,6 +440,38 @@ function Count({ value, prefix = '', suffix = '', decimals = 0 }) {
   const count = useCountUp(value);
   if (count === null) return <>{'—'}</>;
   return <>{prefix}{count.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}{suffix}</>;
+}
+
+function AgentStatusTable({ job }) {
+  const trace = Array.isArray(job?.result?.agent_trace) ? job.result.agent_trace : [];
+  const traceById = Object.fromEntries(trace.map((entry) => [entry.agent_id, entry]));
+  const agents = AGENT_PIPELINE_NODES.filter((node) => node.id !== 'brief');
+  return (
+    <div className="agent-status-table-wrap">
+      <table className="agent-status-table">
+        <thead><tr><th>Agent</th><th>Role</th><th>Status</th><th>Latency</th><th>Last execution</th></tr></thead>
+        <tbody>
+          {agents.map((agent) => {
+            const entry = traceById[agent.id];
+            const rawStatus = entry?.status;
+            const status = rawStatus === 'completed' ? 'done'
+              : ['idle', 'pending', 'skipped'].includes(rawStatus) ? 'idle'
+                : ['running', 'done', 'failed'].includes(rawStatus) ? rawStatus
+                  : job?.status === 'completed' && agent.id !== 'analytics_tracker' ? 'done' : 'idle';
+            return (
+              <tr key={agent.id}>
+                <td><span className={`agent-table-icon tone-${agent.tone}`}><Icon name={agent.icon} size={14} /></span><strong>{agent.title}</strong></td>
+                <td>{entry?.role || agent.lane || agent.tier}</td>
+                <td><span className={`agent-table-status state-${status}`}><i />{status}</span></td>
+                <td className="agent-table-latency">{entry?.latency_ms == null ? '—' : `${entry.latency_ms} ms`}</td>
+                <td className="agent-table-log">{entry?.detail || (job ? `Job #${job.job_id} · ${status}` : 'No execution recorded')}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
 function CopyButton({ value }) {
@@ -784,21 +817,35 @@ function CompactStudio() {
   const [integrationBusy, setIntegrationBusy] = useState('');
   const [integrationError, setIntegrationError] = useState('');
   const [integrationMessage, setIntegrationMessage] = useState('');
+  const [autopilotEnabled, setAutopilotEnabled] = useState(() => {
+    try { return window.localStorage.getItem('eaglebytes_autopilot_enabled') !== 'false'; }
+    catch { return true; }
+  });
+  const [autopilotSchedule, setAutopilotSchedule] = useState(() => {
+    try { return window.localStorage.getItem('eaglebytes_autopilot_schedule') || 'manual'; }
+    catch { return 'manual'; }
+  });
 
-  function scrollToSection(target) {
-    document.getElementById(target)?.scrollIntoView({
-      behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
-      block: 'start',
-    });
-  }
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('eaglebytes_autopilot_enabled', String(autopilotEnabled));
+      window.localStorage.setItem('eaglebytes_autopilot_schedule', autopilotSchedule);
+    } catch {
+      setError('Autopilot preferences could not be saved in this browser.');
+    }
+  }, [autopilotEnabled, autopilotSchedule]);
 
   function navigateSidebar(item) {
-    setActiveNav(item.id);
     if (item.id === 'settings') {
       setSettingsOpen(true);
-    } else if (item.target) {
-      scrollToSection(item.target);
+    } else {
+      setActiveNav(item.id);
     }
+    if (window.matchMedia?.('(max-width: 900px)').matches) setSidebarExpanded(false);
+  }
+
+  function navigateToView(view) {
+    setActiveNav(view);
     if (window.matchMedia?.('(max-width: 900px)').matches) setSidebarExpanded(false);
   }
 
@@ -1024,6 +1071,12 @@ function CompactStudio() {
     catch { setError('Could not access the clipboard.'); }
   };
   const hookScore = job?.hook_score ?? job?.result?.hook_score;
+  const viewTitles = {
+    dashboard: 'Your production studio',
+    automation: 'Automation workspace',
+    agents: 'AI agent operations',
+    integrations: 'Connected platforms',
+  };
 
   return (
     <div className={`flowforge-shell ${sidebarExpanded ? 'sidebar-expanded' : 'sidebar-collapsed'}`}>
@@ -1052,152 +1105,141 @@ function CompactStudio() {
             </button>
           ))}
         </nav>
-        <div className="sidebar-footer"><i />{viewMode ? 'PUBLIC SHOWCASE' : 'WORKSPACE READY'}</div>
+        <div className="sidebar-footer"><i />{viewMode ? 'PUBLIC SHOWCASE' : health === 'connected' ? 'WORKSPACE READY' : health === 'waking' ? 'BACKEND WAKING' : 'BACKEND OFFLINE'}</div>
       </aside>
       {sidebarExpanded && <button className="sidebar-backdrop" type="button" aria-label="Close navigation" onClick={() => setSidebarExpanded(false)} />}
       <div className="app-shell">
         <header className="topbar">
-          <div className="workspace-title"><small>VIDEO FACTORY / WORKSPACE</small><strong>Your production studio</strong></div>
+          <div className="workspace-title"><small>VIDEO FACTORY / WORKSPACE</small><strong>{viewTitles[activeNav] || viewTitles.dashboard}</strong></div>
           <div className="topbar-right">
             <HealthPill status={health} onRefresh={checkHealth} />
             <div className="topbar-actions">
-              <button className="topbar-action topbar-action-primary" type="button" onClick={() => { setActiveNav('automation'); scrollToSection('studio-form'); }}><Icon name="plus" size={15} /><span>New Short</span></button>
-              <button className="topbar-action" type="button" onClick={() => { setDryRun(true); setActiveNav('automation'); scrollToSection('studio-form'); }}><Icon name="play" size={14} /><span>Dry Run Test</span></button>
-              <button className="topbar-action topbar-settings" type="button" onClick={() => { setActiveNav('settings'); setSettingsOpen(true); }}><Icon name="settings" size={15} /><span>Settings</span></button>
+              <button className="topbar-action topbar-action-primary" type="button" onClick={() => navigateToView('automation')}><Icon name="plus" size={15} /><span>New Short</span></button>
+              <button className="topbar-action" type="button" onClick={() => { setDryRun(true); navigateToView('automation'); }}><Icon name="play" size={14} /><span>Dry Run Test</span></button>
+              <button className="topbar-action topbar-settings" type="button" onClick={() => setSettingsOpen(true)}><Icon name="settings" size={15} /><span>Settings</span></button>
             </div>
           </div>
         </header>
-        <main id="studio-dashboard" className="dashboard studio-dashboard">
-        <section className="studio-hero">
-          <div><p className="eyebrow">EAGLEBYTES · AI VIDEO FACTORY</p><h1>Make ideas <span>move.</span></h1><p>From a sharp hook to a branded short, in one connected workflow.</p></div>
-          <div className="hero-status"><span className="hero-orbit"><Icon name="sparkles" size={20} /></span><span><strong>Creative studio</strong><small>One pipeline. Ready when you are.</small></span></div>
-        </section>
-        <section className="studio-onboarding" aria-label="How it works">
-          <strong>How it works</strong>
-          <span><i>01</i>Connect token <small>or view showcase</small></span>
-          <Icon name="arrow" size={14} />
-          <span><i>02</i>Enter niche &amp; platform</span>
-          <Icon name="arrow" size={14} />
-          <span><i>03</i>Auto-produce, publish &amp; track</span>
-        </section>
-        <nav className="tech-stack-strip" aria-label="Technology stack">
-          <span>Powered by</span>
-          {STACK_REFERENCES.map(([name, href]) => (
-            <a key={name} href={href} target="_blank" rel="noreferrer">{name}</a>
-          ))}
-        </nav>
-        {loadError && <aside className="notice-banner" role="alert"><span>{loadError}</span><button className="text-button" type="button" onClick={load}>Retry</button></aside>}
-        <div className={`view-inline ${viewMode ? 'is-showcase' : ''}`}>
-          <span>{viewMode ? 'Public read-only showcase · sample job is illustrative' : 'Workspace connected'}</span>
-          {viewMode
-            ? <button type="button" onClick={() => setSettingsOpen(true)}>Connect API token</button>
-            : <button type="button" onClick={() => { setJob(SHOWCASE_JOB); setError(''); }}>View sample job</button>}
-        </div>
-        <ProductionWorkflow job={job} />
-        <section id="studio-metrics" className="metrics-strip" aria-label="Production metrics">
-          <MetricCard label="Jobs" value={stats.jobs} />
-          <MetricCard label="Published" value={stats.published} />
-          <MetricCard label="Views" value={stats.views} />
-          <MetricCard label="Likes" value={stats.likes} />
-          <MetricCard label="Shares" value={stats.shares} />
-          <MetricCard label="Est. earnings" value={stats.estimated_earnings_usd} prefix="$" decimals={2} />
-        </section>
-        <p className="metrics-sync-note">Verified results sync via webhook or authenticated metrics update.</p>
-        <section id="studio-integrations" className="panel integrations-hub">
-          <div className="section-heading">
-            <div><p className="eyebrow">INTEGRATIONS</p><h2>Connected social accounts</h2></div>
-            <span className="integration-security-note"><Icon name="check" size={13} /> OAuth tokens encrypted</span>
-          </div>
-          {integrationMessage && <p className="integration-notice">{integrationMessage}</p>}
-          {integrationError && <p className="integration-error" role="alert">{integrationError}</p>}
-          <div className="integration-platform-grid">
-            {SOCIAL_PLATFORMS.map((platformItem) => (
-              <IntegrationPlatformCard
-                key={platformItem.id}
-                platform={platformItem}
-                accounts={connectedAccounts}
-                busyKey={integrationBusy}
-                onConnect={connectAccount}
-                onRefresh={refreshAccount}
-                onDisconnect={disconnectAccount}
-              />
-            ))}
-          </div>
-          <p className="integration-footnote">Account credentials are stored per workspace and are never returned by the API.</p>
-        </section>
-        <section className="studio-workspace">
-          <article id="studio-form" className="panel studio-form-panel">
-            <div className="section-heading"><div><p className="eyebrow">CREATE</p><h2>Create branded short</h2></div><span className={`production-mode ${dryRun ? 'mode-dry-run' : 'mode-live'}`}><i />{dryRun ? 'DRY RUN' : 'LIVE'}</span></div>
-            <div id="production-readiness"><ProductionReadiness status={productionStatus} platform={platform} /></div>
-            <div className="connected-channels">
-              <div className="connected-channels-heading"><span><strong>Connected channels</strong><small>Select one or more accounts for this handoff.</small></span><button type="button" onClick={() => scrollToSection('studio-integrations')}>Manage</button></div>
-              {connectedAccounts.filter((account) => account.status === 'connected').length > 0 ? (
-                <div className="connected-channel-options">
-                  {connectedAccounts.filter((account) => account.status === 'connected').map((account) => {
-                    const socialPlatform = SOCIAL_PLATFORMS.find((entry) => entry.id === account.platform);
+        <main className={`dashboard studio-dashboard studio-view-${activeNav}`}>
+          {loadError && <aside className="notice-banner" role="alert"><span>{loadError}</span><button className="text-button" type="button" onClick={load}>Retry</button></aside>}
+          {viewMode && <aside className="showcase-access-banner"><span><i />Demo · View mode</span><small>Explore the workflow and illustrative sample without a token.</small><button type="button" onClick={() => setSettingsOpen(true)}>Unlock Live Runs</button></aside>}
+
+          {activeNav === 'dashboard' && (
+            <>
+              <section className="dashboard-hero">
+                <div><p className="eyebrow">EAGLEBYTES · VIDEO FACTORY</p><h1>Make ideas <span>move.</span></h1><p>Your production command center for branded short-form video.</p></div>
+                <div className={`autopilot-status ${autopilotEnabled ? 'is-active' : 'is-paused'}`}><span className="autopilot-status-icon"><Icon name="sparkles" size={18} /></span><span><strong>{autopilotEnabled ? 'Autopilot Active' : 'Autopilot Paused'}</strong><small>Hands-Free production pipeline</small></span><i /></div>
+              </section>
+              <section className="metrics-strip" aria-label="Production metrics">
+                <MetricCard label="Jobs" value={stats.jobs} />
+                <MetricCard label="Published" value={stats.published} />
+                <MetricCard label="Views" value={stats.views} />
+                <MetricCard label="Likes" value={stats.likes} />
+                <MetricCard label="Shares" value={stats.shares} />
+                <MetricCard label="Est. earnings" value={stats.estimated_earnings_usd} prefix="$" decimals={2} />
+              </section>
+              <section className="dashboard-channel-bar" aria-label="Connected channels">
+                <div className="dashboard-subheading"><span><p className="eyebrow">PUBLISH DESTINATIONS</p><h2>Connected channels</h2></span><button type="button" onClick={() => navigateToView('integrations')}>Manage integrations <Icon name="arrow" size={14} /></button></div>
+                <div className="dashboard-channel-grid">
+                  {SOCIAL_PLATFORMS.map((platformItem) => {
+                    const accounts = connectedAccounts.filter((account) => account.platform === platformItem.id);
+                    const connected = accounts.filter((account) => account.status === 'connected');
                     return (
-                      <label className={`connected-channel-option ${selectedAccountIds.includes(account.id) ? 'is-selected' : ''}`} key={account.id}>
-                        <input
-                          type="checkbox"
-                          checked={selectedAccountIds.includes(account.id)}
-                          onChange={(event) => setSelectedAccountIds((current) => event.target.checked ? [...current, account.id] : current.filter((id) => id !== account.id))}
-                        />
-                        <span className={`integration-mark mark-${account.platform}`}>{socialPlatform?.mark || '?'}</span>
-                        <span><strong>{account.handle}</strong><small>{socialPlatform?.label || account.platform}</small></span>
-                        <i />
-                      </label>
+                      <button className="dashboard-channel-card" key={platformItem.id} type="button" onClick={() => navigateToView('integrations')}>
+                        <span className={`integration-mark mark-${platformItem.id}`}>{platformItem.mark}</span>
+                        <span className="dashboard-channel-copy"><strong>{platformItem.label}</strong><small>{connected[0]?.handle || (accounts.length ? 'Reconnect required' : 'Connect an account')}</small></span>
+                        <span className={`dashboard-channel-state ${connected.length ? 'is-connected' : accounts.length ? 'is-expired' : ''}`}><i />{connected.length ? `${connected.length} connected` : accounts.length ? 'Expired' : 'Not connected'}</span>
+                      </button>
                     );
                   })}
                 </div>
-              ) : (
-                <div className="connected-channel-empty">
-                  <span>No connected channels yet. Dry Run stays available; render a preview and use Copy URL to share it.</span>
-                  <button type="button" onClick={() => scrollToSection('studio-integrations')}>Connect an account</button>
+              </section>
+              <section className="dashboard-overview-grid">
+                <article className="panel dashboard-runs-panel">
+                  <div className="section-heading"><div><p className="eyebrow">ACTIVITY</p><h2>Recent autonomous runs</h2></div><button className="text-button" type="button" onClick={load}>Refresh <Icon name="refresh" size={13} /></button></div>
+                  <div className="recent-production-list">{productionJobs.slice(0, 8).map((item) => <RecentProductionJob key={item.job_id} job={item} selected={job?.job_id === item.job_id} onSelect={() => { setJob(item); setBusy(!isProductionTerminal(item.status)); setError(''); }} />)}</div>
+                  {!productionJobs.length && <p className="recent-production-empty">No runs yet. Start with a dry run from Automation.</p>}
+                  <p className="metrics-sync-note">Verified results sync via webhook or authenticated metrics update.</p>
+                </article>
+                <article className="panel preview-panel dashboard-preview-panel">
+                  <div className="section-heading"><div><p className="eyebrow">{job?.is_showcase ? 'PUBLIC SHOWCASE' : 'LIVE OUTPUT'}</p><h2>{job ? job.is_showcase ? 'Sample completed job' : `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.is_showcase ? 'illustrative sample' : job.status.replace('_', ' ')}</span>}</div>
+                  {job && <ProductionStageTracker job={job} />}
+                  <div className="video-preview-frame">
+                    {job?.media_url && !job.media_url.includes('.invalid/') ? <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.is_showcase ? 'ILLUSTRATIVE SHOWCASE' : job?.media_url ? 'Dry-run preview' : '9:16 VIDEO PREVIEW'}</span><small>{job?.is_showcase ? job.script?.title : job?.media_url ? 'No video rendered in dry run' : 'Your rendered short will appear here'}</small></div>}
+                  </div>
+                  {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
+                  {job?.status === 'completed' && job.media_url && !job.is_showcase && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><a className="button button-quiet" href={job.media_url} download>Download MP4 <Icon name="arrow" size={14} /></a><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
+                  {job?.is_showcase && <div className="showcase-data"><span className="showcase-label">ILLUSTRATIVE SAMPLE · NO LIVE METRICS</span><strong>{job.script.title}</strong><p><b>Hook:</b> {job.script.hook}</p><details><summary>Inspect sample job payload</summary><pre>{JSON.stringify({ job_id: job.job_id, status: job.status, niche: job.niche, platform: job.platform, hook_score: job.hook_score, script: job.script, agent_trace: job.result.agent_trace }, null, 2)}</pre></details></div>}
+                  {(error || job?.error) && <div className="production-error" role="alert"><strong>{failed ? `Failed at ${stageFromError(job.error) || 'production'}` : 'Production status'}</strong><span>{job?.error || error}</span></div>}
+                </article>
+              </section>
+              <nav className="tech-stack-strip dashboard-tech-stack" aria-label="Technology stack"><span>Powered by</span>{STACK_REFERENCES.map(([name, href]) => <a key={name} href={href} target="_blank" rel="noreferrer">{name}</a>)}</nav>
+            </>
+          )}
+
+          {activeNav === 'automation' && (
+            <>
+              <section className="autopilot-card">
+                <div className="autopilot-card-copy"><p className="eyebrow">HANDS-FREE WORKFLOW</p><h1>Autopilot Mode</h1><p>AI agents automatically research trends, write scripts, render animated 9:16 shorts, and publish to connected accounts with zero manual work.</p><small>Run creation is available now. Schedule preferences are saved in this browser; recurring execution requires a server-side scheduler, which is not configured by this app.</small></div>
+                <div className="autopilot-controls">
+                  <label className="autopilot-toggle"><input type="checkbox" checked={autopilotEnabled} onChange={(event) => setAutopilotEnabled(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>{autopilotEnabled ? 'Enabled' : 'Paused'}</strong><small>Pipeline mode</small></span></label>
+                  <div className="schedule-control"><span>Schedule preference</span><div>{[['daily', 'Daily'], ['twice_daily', 'Twice Daily'], ['manual', 'Manual']].map(([value, label]) => <button key={value} type="button" className={autopilotSchedule === value ? 'is-selected' : ''} onClick={() => setAutopilotSchedule(value)} aria-pressed={autopilotSchedule === value}>{label}</button>)}</div></div>
                 </div>
-              )}
-              {connectedAccounts.some((account) => account.status === 'expired') && <p className="expired-channel-note">Some accounts expired. Reconnect them in Integrations before selecting.</p>}
-            </div>
-            <form className="production-form" onSubmit={produce}>
-              <label className="form-field production-niche"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={3} placeholder="e.g. beginner home gardening" required /><span className="character-count">{niche.length}/1000</span></label>
-              <div className="studio-form-row">
-                <label className="form-field"><span className="field-label">Platform</span><select className="text-input" value={platform} onChange={(event) => setPlatform(event.target.value)}>{PRODUCTION_PLATFORMS.map((value) => <option key={value}>{value}</option>)}</select></label>
-                <label className="form-field"><span className="field-label">Language</span><select className="text-input" value={language} onChange={(event) => setLanguage(event.target.value)}><option value="">Default ({productionStatus?.tts_default_language || 'en-US'})</option>{PRODUCTION_LANGUAGES.map((value) => <option key={value}>{value}</option>)}</select></label>
-              </div>
-              <div className="watermark-preview"><span className="field-label">Video watermark</span><span className="watermark-preview-card"><BrandLogo className="watermark-preview-logo" /><strong>Eaglebytes</strong><small>BRAND MARK</small></span></div>
-              <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Safe default · builds a preview without publishing</small></span></label>
-              {!dryRun && !liveReady && <p className="production-live-note">Live production needs all providers and this platform enabled.</p>}
-              <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
-            </form>
-          </article>
-          <article id="studio-preview" className="panel preview-panel">
-            <div className="section-heading"><div><p className="eyebrow">{job?.is_showcase ? 'PUBLIC SHOWCASE' : 'LIVE OUTPUT'}</p><h2>{job ? job.is_showcase ? 'Sample completed job' : `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.is_showcase ? 'illustrative sample' : job.status.replace('_', ' ')}</span>}</div>
-            {job && <ProductionStageTracker job={job} />}
-            <div className="video-preview-frame">
-              {job?.media_url && !job.media_url.includes('.invalid/') ? <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.is_showcase ? 'ILLUSTRATIVE SHOWCASE' : job?.media_url ? 'Dry-run preview' : '9:16 VIDEO PREVIEW'}</span><small>{job?.is_showcase ? job.script?.title : job?.media_url ? 'No video rendered in dry run' : 'Your rendered short will appear here'}</small></div>}
-            </div>
-            {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
-            {job?.status === 'completed' && job.media_url && !job.is_showcase && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><a className="button button-quiet" href={job.media_url} download>Download MP4 <Icon name="arrow" size={14} /></a><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
-            {job?.is_showcase && <div className="showcase-data">
-              <span className="showcase-label">ILLUSTRATIVE SAMPLE · NO LIVE METRICS</span>
-              <strong>{job.script.title}</strong>
-              <p><b>Hook:</b> {job.script.hook}</p>
-              <details><summary>Inspect sample job payload</summary><pre>{JSON.stringify({ job_id: job.job_id, status: job.status, niche: job.niche, platform: job.platform, hook_score: job.hook_score, script: job.script, agent_trace: job.result.agent_trace }, null, 2)}</pre></details>
-              <div className="showcase-links"><span>Stack references</span>{STACK_REFERENCES.map(([name, href]) => <a key={name} href={href} target="_blank" rel="noreferrer">{name}</a>)}</div>
-            </div>}
-            {(error || job?.error) && <div className="production-error" role="alert"><strong>{failed ? `Failed at ${stageFromError(job.error) || 'production'}` : 'Production status'}</strong><span>{job?.error || error}</span></div>}
-            {missing.length > 0 && <div className="production-missing"><strong>Setup required</strong>{missing.map((item) => <p key={item.component}>{item.component}: {item.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}</p>)}</div>}
-            <div className="recent-production">
-              <div className="recent-production-heading"><strong>Recent jobs</strong><button className="text-button" type="button" onClick={load}>Refresh <Icon name="refresh" size={13} /></button></div>
-              <div className="recent-production-list">{productionJobs.slice(0, 6).map((item) => <RecentProductionJob key={item.job_id} job={item} selected={job?.job_id === item.job_id} onSelect={() => { setJob(item); setBusy(!isProductionTerminal(item.status)); setError(''); }} />)}</div>
-              {!productionJobs.length && <p className="recent-production-empty">{viewMode ? 'The illustrative sample is available in the showcase.' : 'No jobs yet. Start with a dry run.'}</p>}
-            </div>
-          </article>
-        </section>
-        <footer className="dashboard-footer"><span><BrandLogo className="footer-logo" /> Eaglebytes Video Studio</span><span>Make ideas move.</span></footer>
+              </section>
+              <ProductionWorkflow job={job} />
+              <article id="studio-form" className="panel studio-form-panel automation-create-panel">
+                <div className="section-heading"><div><p className="eyebrow">CREATE</p><h2>Create branded short</h2></div><span className={`production-mode ${dryRun ? 'mode-dry-run' : 'mode-live'}`}><i />{dryRun ? 'DRY RUN' : 'LIVE'}</span></div>
+                <div id="production-readiness"><ProductionReadiness status={productionStatus} platform={platform} /></div>
+                <div className="connected-channels">
+                  <div className="connected-channels-heading"><span><strong>Publish targets</strong><small>Select accounts for this handoff, or use Dry Run.</small></span><button type="button" onClick={() => navigateToView('integrations')}>Manage</button></div>
+                  {connectedAccounts.filter((account) => account.status === 'connected').length ? (
+                    <div className="connected-channel-options">{connectedAccounts.filter((account) => account.status === 'connected').map((account) => {
+                      const socialPlatform = SOCIAL_PLATFORMS.find((entry) => entry.id === account.platform);
+                      return <label className={`connected-channel-option ${selectedAccountIds.includes(account.id) ? 'is-selected' : ''}`} key={account.id}><input type="checkbox" checked={selectedAccountIds.includes(account.id)} onChange={(event) => setSelectedAccountIds((current) => event.target.checked ? [...current, account.id] : current.filter((id) => id !== account.id))} /><span className={`integration-mark mark-${account.platform}`}>{socialPlatform?.mark || '?'}</span><span><strong>{account.handle}</strong><small>{socialPlatform?.label || account.platform}</small></span><i /></label>;
+                    })}</div>
+                  ) : <div className="connected-channel-empty"><span>No connected accounts yet. Dry Run remains available and you can copy a completed video URL.</span><button type="button" onClick={() => navigateToView('integrations')}>Connect an account</button></div>}
+                  {connectedAccounts.some((account) => account.status === 'expired') && <p className="expired-channel-note">Some accounts expired. Reconnect them in Integrations before selecting.</p>}
+                </div>
+                <form className="production-form" onSubmit={produce}>
+                  <label className="form-field production-niche"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={3} placeholder="e.g. beginner home gardening" required /><span className="character-count">{niche.length}/1000</span></label>
+                  <div className="studio-form-row">
+                    <label className="form-field"><span className="field-label">Platform</span><select className="text-input" value={platform} onChange={(event) => setPlatform(event.target.value)}>{PRODUCTION_PLATFORMS.map((value) => <option key={value}>{value}</option>)}</select></label>
+                    <label className="form-field"><span className="field-label">Language</span><select className="text-input" value={language} onChange={(event) => setLanguage(event.target.value)}><option value="">Default ({productionStatus?.tts_default_language || 'en-US'})</option>{PRODUCTION_LANGUAGES.map((value) => <option key={value}>{value}</option>)}</select></label>
+                  </div>
+                  <div className="watermark-preview"><span className="field-label">Video watermark</span><span className="watermark-preview-card"><BrandLogo className="watermark-preview-logo" /><strong>Eaglebytes</strong><small>BRAND MARK</small></span></div>
+                  <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Safe default · builds a preview without publishing</small></span></label>
+                  {!dryRun && !liveReady && <p className="production-live-note">Live production needs all providers and this platform enabled.</p>}
+                  {error && <div className="production-error" role="alert"><strong>Production status</strong><span>{error}</span></div>}
+                  {missing.length > 0 && <div className="production-missing"><strong>Setup required</strong>{missing.map((item) => <p key={item.component}>{item.component}: {item.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}</p>)}</div>}
+                  <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
+                </form>
+              </article>
+            </>
+          )}
+
+          {activeNav === 'agents' && (
+            <section className="panel agent-operations-panel">
+              <div className="section-heading"><div><p className="eyebrow">MULTI-AGENT OPERATIONS</p><h1>AI Agents</h1><p>Live status and execution telemetry from the selected production run.</p></div><span className="agent-run-context">{job ? `${job.is_showcase ? 'Sample' : `Job #${job.job_id}`} · ${job.status}` : 'Waiting for first run'}</span></div>
+              <AgentStatusTable job={job} />
+              <div className="agent-operations-footer"><span>Agent trace updates as the active job is polled.</span><button className="button button-quiet" type="button" onClick={() => navigateToView('automation')}>Open workflow <Icon name="arrow" size={14} /></button></div>
+            </section>
+          )}
+
+          {activeNav === 'integrations' && (
+            <section className="panel integrations-hub">
+              <div className="section-heading"><div><p className="eyebrow">INTEGRATIONS HUB</p><h1>Connected social accounts</h1><p>Connect publishing destinations. Credentials remain encrypted on the backend.</p></div><span className="integration-security-note"><Icon name="check" size={13} /> OAuth tokens encrypted</span></div>
+              {integrationMessage && <p className="integration-notice">{integrationMessage}</p>}
+              {integrationError && integrationError !== loadError && <p className="integration-error" role="alert">{integrationError}</p>}
+              <div className="integration-platform-grid">{SOCIAL_PLATFORMS.map((platformItem) => <IntegrationPlatformCard key={platformItem.id} platform={platformItem} accounts={connectedAccounts} busyKey={integrationBusy} onConnect={connectAccount} onRefresh={refreshAccount} onDisconnect={disconnectAccount} />)}</div>
+              <p className="integration-footnote">YouTube Shorts · Instagram Reels · Facebook · LinkedIn</p>
+            </section>
+          )}
+
+          <footer className="dashboard-footer"><span><BrandLogo className="footer-logo" /> Eaglebytes Video Studio</span><span>Make ideas move.</span></footer>
         </main>
         <nav className="studio-dock" aria-label="Quick navigation">
           {STUDIO_DOCK_ITEMS.map((item) => (
-            <button key={item.target} type="button" onClick={() => scrollToSection(item.target)}><Icon name={item.icon} size={15} /><span>{item.label}</span></button>
+            <button key={item.view} type="button" className={activeNav === item.view ? 'is-active' : ''} aria-current={activeNav === item.view ? 'page' : undefined} onClick={() => navigateToView(item.view)}><Icon name={item.icon} size={15} /><span>{item.label}</span></button>
           ))}
         </nav>
       </div>
