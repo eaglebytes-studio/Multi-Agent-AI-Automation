@@ -371,10 +371,13 @@ ffmpeg_command = media_pipeline.build_ffmpeg_command(
     Path("captions.srt"),
     Path("short.mp4"),
 )
-assert "1080:1920" in " ".join(ffmpeg_command)
+assert "720:1280" in " ".join(ffmpeg_command)
 assert "subtitles=" in " ".join(ffmpeg_command)
 assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "veryfast"
-assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "2"
+assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "1"
+assert ffmpeg_command[ffmpeg_command.index("-b:v") + 1] == "2500k"
+assert ffmpeg_command[ffmpeg_command.index("-maxrate") + 1] == "2500k"
+assert ffmpeg_command[ffmpeg_command.index("-bufsize") + 1] == "5000k"
 assert "-pix_fmt" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-pix_fmt") + 1] == "yuv420p"
 assert "-movflags" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-movflags") + 1] == "+faststart"
 assert "-s" not in ffmpeg_command
@@ -418,12 +421,12 @@ framerates = [
     if value == "-framerate"
 ]
 assert framerates == ["1", "1"]
-assert image_watermark_command[image_watermark_command.index("-threads") + 1] == "2"
+assert image_watermark_command[image_watermark_command.index("-threads") + 1] == "1"
 assert image_watermark_command[image_watermark_command.index("-pix_fmt") + 1] == "yuv420p"
 assert image_watermark_command[image_watermark_command.index("-movflags") + 1] == "+faststart"
 assert str(media_pipeline.WATERMARK_DEFAULT_PATH) in image_watermark_command
 assert "zoompan=" in image_watermark_filter
-assert "d=180:s=1080x1920:fps=30" in image_watermark_filter
+assert "d=180:s=720x1280:fps=30" in image_watermark_filter
 assert "eq=contrast=1.04:saturation=1.08" in image_watermark_filter
 assert "MarginV=520" in image_watermark_filter and "Shadow=2" in image_watermark_filter
 logo_filter = image_watermark_filter.split(";")[-1].split("[watermark]", 1)[0]
@@ -474,7 +477,7 @@ non_brand_image_command = media_pipeline.build_ffmpeg_command(
 non_brand_filter = non_brand_image_command[non_brand_image_command.index("-filter_complex") + 1]
 assert "drawtext=text='Eaglebytes'" in non_brand_filter
 assert "activepieces-logo.png" not in non_brand_image_command
-assert media_pipeline.ffmpeg_timeout_seconds() == 540
+assert media_pipeline.ffmpeg_timeout_seconds() == 180
 os.environ["FFMPEG_TIMEOUT_SECONDS"] = "417"
 assert media_pipeline.ffmpeg_timeout_seconds() == 417
 os.environ["FFMPEG_TIMEOUT_SECONDS"] = "600"
@@ -684,7 +687,7 @@ def mock_ffmpeg_run(command, **kwargs):
     command_text = " ".join(command)
     assert "voiceover.mp3" in command_text
     assert "scene-01.jpg" in command_text or "scene-01.mp4" in command_text
-    assert "scale=1080:1920" in command_text
+    assert "scale=720:1280" in command_text
     Path(command[-1]).write_bytes(b"mock-mp4")
 
 
@@ -804,6 +807,15 @@ def timeout_then_drawtext_succeeds(command, **kwargs):
     Path(command[-1]).write_bytes(b"mock-mp4")
 
 
+def timeout_with_stderr(command, **kwargs):
+    Path(command[-1]).write_bytes(b"partial-mp4")
+    raise subprocess.TimeoutExpired(
+        command,
+        kwargs["timeout"],
+        stderr=b"frame=90 fps=0.2\nlast line: encoder ran out of memory",
+    )
+
+
 media_pipeline.tempfile.TemporaryDirectory = TrackingTemporaryDirectory
 media_pipeline._render_edge_tts = failing_edge_render
 os.environ["TTS_PROVIDER"] = "edge"
@@ -852,12 +864,27 @@ try:
     assert "text='Eaglebytes'" in fallback_filter
     assert all(name not in fallback_filter for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
     assert fallback_command[fallback_command.index("-preset") + 1] == "veryfast"
-    assert fallback_command[fallback_command.index("-threads") + 1] == "2"
+    assert fallback_command[fallback_command.index("-threads") + 1] == "1"
     assert fallback_command[fallback_command.index("-pix_fmt") + 1] == "yuv420p"
     assert fallback_command[fallback_command.index("-movflags") + 1] == "+faststart"
     assert "stderr_tail=overlay stalled" in media_pipeline._ffmpeg_failure_detail(
         subprocess.TimeoutExpired(first_command, 42, stderr=b"overlay stalled")
     )
+    assert temporary_paths[-1].exists() is False
+
+    media_pipeline.subprocess.run = timeout_with_stderr
+    render_agent_trace = []
+    try:
+        media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+            SCRIPT,
+            MockLiveUploader(),
+            on_agent=lambda *entry: render_agent_trace.append(entry),
+        )
+        raise AssertionError("FFmpeg timeout was not raised")
+    except media_pipeline.MediaPipelineError as exc:
+        assert "encoder ran out of memory" in str(exc)
+    assert render_agent_trace[-1][0:2] == ("brand_compositor", "failed")
+    assert "encoder ran out of memory" in render_agent_trace[-1][3]
     assert temporary_paths[-1].exists() is False
 finally:
     media_pipeline.tempfile.TemporaryDirectory = real_temporary_directory

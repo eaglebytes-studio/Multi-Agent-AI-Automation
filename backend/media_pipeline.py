@@ -22,7 +22,7 @@ log = logging.getLogger("media_pipeline")
 MEDIA_TIMEOUT_SECONDS = 120
 MEDIA_CONNECT_TIMEOUT_SECONDS = 15
 MEDIA_TIMEOUT = httpx.Timeout(MEDIA_TIMEOUT_SECONDS, connect=MEDIA_CONNECT_TIMEOUT_SECONDS)
-FFMPEG_TIMEOUT_SECONDS = 540
+FFMPEG_TIMEOUT_SECONDS = 180
 MAX_FFMPEG_TIMEOUT_SECONDS = 1800
 FORMAT_DURATION_BOUNDS = {
     "short": (30, 60, 45),
@@ -132,15 +132,27 @@ def _tracked_stage(stage: str, on_step: Callable[[str], None] | None) -> Iterato
 def _tracked_agent(
     agent_id: str,
     on_agent: Callable[[str, str, int | None, str | None], None] | None,
+    *,
+    include_error_detail: bool = False,
 ) -> Iterator[None]:
     started = time.monotonic()
     if on_agent:
         on_agent(agent_id, "running", None, None)
     try:
         yield
-    except Exception:
+    except Exception as exc:
         if on_agent:
-            on_agent(agent_id, "failed", round((time.monotonic() - started) * 1000), None)
+            detail = (
+                _stderr_tail(str(exc))
+                if include_error_detail and isinstance(exc, MediaPipelineError)
+                else None
+            )
+            on_agent(
+                agent_id,
+                "failed",
+                round((time.monotonic() - started) * 1000),
+                detail,
+            )
         raise
     else:
         if on_agent:
@@ -813,7 +825,7 @@ def build_ffmpeg_command(
         SCENE_TRANSITION_SECONDS * (scene_count - 1) / scene_count
     )
     frame_count = max(1, math.ceil(clip_duration * VIDEO_FPS))
-    width, height = (1080, 1920) if format_length == "short" else (1920, 1080)
+    width, height = (720, 1280) if format_length == "short" else (1920, 1080)
     grades = {
         "real_cinematic": ("eq=contrast=1.04:saturation=1.08", 0.08),
         "3d_animated": ("eq=contrast=1.1:saturation=1.2", 0.06),
@@ -905,7 +917,15 @@ def build_ffmpeg_command(
         "-map", f"{audio_index}:a:0",
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-threads", "2",
+        "-threads", "1",
+    ])
+    if format_length == "short":
+        command.extend([
+            "-b:v", "2500k",
+            "-maxrate", "2500k",
+            "-bufsize", "5000k",
+        ])
+    command.extend([
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-shortest",
@@ -1032,7 +1052,11 @@ class ConfiguredMediaRenderer:
             with _tracked_stage("caption_sync", on_step), _tracked_agent("caption_sync", on_agent):
                 write_captions(script, captions_path, scene_duration)
             output_path = folder / "short.mp4"
-            with _tracked_stage("ffmpeg", on_step), _tracked_agent("brand_compositor", on_agent):
+            with _tracked_stage("ffmpeg", on_step), _tracked_agent(
+                "brand_compositor",
+                on_agent,
+                include_error_detail=True,
+            ):
                 watermark_path = _configured_watermark_path()
                 timeout_seconds = ffmpeg_timeout_seconds()
                 command = build_ffmpeg_command(
@@ -1099,8 +1123,8 @@ class ConfiguredMediaRenderer:
                 "media_url": media_url,
                 "reason": None,
                 "dry_run": dry_run,
-                "width": 1080 if format_length == "short" else 1920,
-                "height": 1920 if format_length == "short" else 1080,
+                "width": 720 if format_length == "short" else 1920,
+                "height": 1280 if format_length == "short" else 1080,
                 "format_length": format_length,
                 "duration_seconds": target_duration,
             }
