@@ -472,6 +472,44 @@ def _connected_account_dict(account: ConnectedAccount) -> dict:
     }
 
 
+INTEGRATION_PUBLISH_ENV = {
+    "youtube": ("ACTIVEPIECES_YOUTUBE_WEBHOOK_URL", "YOUTUBE_PUBLISH_WEBHOOK_URL"),
+    "instagram": ("ACTIVEPIECES_INSTAGRAM_WEBHOOK_URL", "INSTAGRAM_PUBLISH_WEBHOOK_URL"),
+    "facebook": ("ACTIVEPIECES_FACEBOOK_WEBHOOK_URL", "FACEBOOK_PUBLISH_WEBHOOK_URL"),
+    "linkedin": ("ACTIVEPIECES_LINKEDIN_WEBHOOK_URL", "LINKEDIN_PUBLISH_WEBHOOK_URL"),
+}
+
+
+def _integrations_response(tenant_id: str) -> dict:
+    with Session() as db:
+        accounts = db.scalars(
+            select(ConnectedAccount)
+            .where(ConnectedAccount.tenant_id == tenant_id)
+            .order_by(ConnectedAccount.platform, ConnectedAccount.handle)
+        ).all()
+    connected_platforms = {
+        account.platform
+        for account in accounts
+        if _account_status(account) == "connected"
+    }
+    global_publish_webhook = bool(agents.env("ACTIVEPIECES_WEBHOOK_URL"))
+    platforms = []
+    for platform in OAUTH_PROVIDERS:
+        if platform in connected_platforms:
+            status, source = "connected", "oauth"
+        elif global_publish_webhook or any(
+            agents.env(variable) for variable in INTEGRATION_PUBLISH_ENV[platform]
+        ):
+            status, source = "connected", "activepieces"
+        else:
+            status, source = "not_connected", None
+        platforms.append({"platform": platform, "status": status, "source": source})
+    return {
+        "accounts": [_connected_account_dict(account) for account in accounts],
+        "platforms": platforms,
+    }
+
+
 HOOK_WORDS = re.compile(r"\b[\w]+(?:['’][\w]+)?\b")
 HOOK_SPECIFICITY = re.compile(
     r"\b\d+(?:\.\d+)?%?\b|\b(one|two|three|four|five|six|seven|eight|nine|ten|"
@@ -1716,15 +1754,10 @@ def health():
     return {"status": "ok", "database": "connected"}
 
 
+@app.get("/integrations")
 @app.get("/integrations/accounts")
-def list_connected_accounts(tenant_id: str = Depends(require_token)):
-    with Session() as db:
-        accounts = db.scalars(
-            select(ConnectedAccount)
-            .where(ConnectedAccount.tenant_id == tenant_id)
-            .order_by(ConnectedAccount.platform, ConnectedAccount.handle)
-        ).all()
-    return {"accounts": [_connected_account_dict(account) for account in accounts]}
+def list_integrations(tenant_id: str = Depends(require_token)):
+    return _integrations_response(tenant_id)
 
 
 @app.get("/integrations/{platform}/connect")

@@ -763,6 +763,7 @@ function MetricCard({ label, value, prefix = '', decimals = 0 }) {
 function IntegrationPlatformCard({
   platform,
   accounts,
+  platformStatus,
   busyKey,
   onConnect,
   onRefresh,
@@ -771,12 +772,21 @@ function IntegrationPlatformCard({
   const platformAccounts = accounts.filter((account) => account.platform === platform.id);
   const connectedCount = platformAccounts.filter((account) => account.status === 'connected').length;
   const expiredCount = platformAccounts.length - connectedCount;
+  const backendConnected = platformStatus?.status === 'connected';
+  const source = connectedCount ? 'oauth' : backendConnected ? platformStatus.source : null;
+  const connectionLabel = source === 'activepieces'
+    ? 'Connected (Activepieces)'
+    : source === 'oauth'
+      ? 'Connected (OAuth)'
+      : expiredCount
+        ? 'Reconnect required'
+        : 'Not connected';
   return (
     <article className="integration-platform-card">
       <header className="integration-platform-heading">
         <span className={`integration-mark mark-${platform.id}`}>{platform.mark}</span>
         <span className="integration-platform-name"><strong>{platform.label}</strong><small>Social publishing account</small></span>
-        <span className={`integration-status ${connectedCount ? 'status-connected' : expiredCount ? 'status-expired' : 'status-empty'}`}><i />{connectedCount ? `${connectedCount} connected${expiredCount ? ` · ${expiredCount} expired` : ''}` : expiredCount ? 'reconnect required' : 'not connected'}</span>
+        <span className={`integration-status ${source ? 'status-connected' : expiredCount ? 'status-expired' : 'status-empty'}`}><i />{connectionLabel}{connectedCount > 1 ? ` · ${connectedCount} accounts` : ''}{expiredCount > 0 ? ` · ${expiredCount} expired` : ''}</span>
       </header>
       {platformAccounts.length > 0 ? (
         <div className="integration-account-list">
@@ -792,7 +802,7 @@ function IntegrationPlatformCard({
             </div>
           ))}
         </div>
-      ) : <p className="integration-card-empty">Connect an account to include it in a production handoff.</p>}
+      ) : <p className="integration-card-empty">{source === 'activepieces' ? 'Publishing is available through the backend Activepieces workflow. Connect OAuth to bind a channel to your tenant.' : 'Connect an account to include it in a production handoff.'}</p>}
       <button className="integration-connect-button" type="button" onClick={() => onConnect(platform.id)} disabled={busyKey === `connect-${platform.id}`}>
         <Icon name="plus" size={14} />{busyKey === `connect-${platform.id}` ? 'Opening provider…' : platformAccounts.length ? 'Connect another account' : 'Connect account'}
       </button>
@@ -838,6 +848,7 @@ function CompactStudio() {
   const [missing, setMissing] = useState([]);
   const [stats, setStats] = useState(EMPTY_STATS);
   const [connectedAccounts, setConnectedAccounts] = useState([]);
+  const [integrationPlatforms, setIntegrationPlatforms] = useState([]);
   const [selectedAccountIds, setSelectedAccountIds] = useState([]);
   const [integrationBusy, setIntegrationBusy] = useState('');
   const [integrationError, setIntegrationError] = useState('');
@@ -879,10 +890,12 @@ function CompactStudio() {
       const result = await request('/integrations/accounts', token);
       const accounts = Array.isArray(result?.accounts) ? result.accounts : [];
       setConnectedAccounts(accounts);
+      setIntegrationPlatforms(Array.isArray(result?.platforms) ? result.platforms : []);
       setSelectedAccountIds((current) => current.filter((id) => accounts.some((account) => account.id === id && account.status === 'connected')));
       setIntegrationError('');
     } catch (loadErrorValue) {
       setConnectedAccounts([]);
+      setIntegrationPlatforms([]);
       setSelectedAccountIds([]);
       setIntegrationError(loadErrorValue.status === 401 ? '' : loadErrorValue.message);
     }
@@ -1219,11 +1232,14 @@ function CompactStudio() {
                   {SOCIAL_PLATFORMS.map((platformItem) => {
                     const accounts = connectedAccounts.filter((account) => account.platform === platformItem.id);
                     const connected = accounts.filter((account) => account.status === 'connected');
+                    const platformStatus = integrationPlatforms.find((item) => item.platform === platformItem.id);
+                    const activepiecesReady = platformStatus?.status === 'connected' && platformStatus.source === 'activepieces';
+                    const publishingReady = connected.length > 0 || activepiecesReady;
                     return (
                       <button className="dashboard-channel-card" key={platformItem.id} type="button" onClick={() => navigateToView('integrations')}>
                         <span className={`integration-mark mark-${platformItem.id}`}>{platformItem.mark}</span>
-                        <span className="dashboard-channel-copy"><strong>{platformItem.label}</strong><small>{connected[0]?.handle || (accounts.length ? 'Reconnect required' : 'Connect an account')}</small></span>
-                        <span className={`dashboard-channel-state ${connected.length ? 'is-connected' : accounts.length ? 'is-expired' : ''}`}><i />{connected.length ? `${connected.length} connected` : accounts.length ? 'Expired' : 'Not connected'}</span>
+                        <span className="dashboard-channel-copy"><strong>{platformItem.label}</strong><small>{connected[0]?.handle || (activepiecesReady ? 'Backend workflow linked · connect OAuth to bind account' : accounts.length ? 'Reconnect required' : 'Connect an account')}</small></span>
+                        <span className={`dashboard-channel-state ${publishingReady ? 'is-connected' : accounts.length ? 'is-expired' : ''}`}><i />{connected.length ? `Connected (OAuth${connected.length > 1 ? ` · ${connected.length}` : ''})` : activepiecesReady ? 'Connected (Activepieces)' : accounts.length ? 'Expired' : 'Not connected'}</span>
                       </button>
                     );
                   })}
@@ -1340,7 +1356,7 @@ function CompactStudio() {
               <div className="section-heading"><div><p className="eyebrow">INTEGRATIONS HUB</p><h1>Connected social accounts</h1><p>Connect publishing destinations. Credentials remain encrypted on the backend.</p></div><span className="integration-security-note"><Icon name="check" size={13} /> OAuth tokens encrypted</span></div>
               {integrationMessage && <p className="integration-notice">{integrationMessage}</p>}
               {integrationError && integrationError !== loadError && <p className="integration-error" role="alert">{integrationError}</p>}
-              <div className="integration-platform-grid">{SOCIAL_PLATFORMS.map((platformItem) => <IntegrationPlatformCard key={platformItem.id} platform={platformItem} accounts={connectedAccounts} busyKey={integrationBusy} onConnect={connectAccount} onRefresh={refreshAccount} onDisconnect={disconnectAccount} />)}</div>
+              <div className="integration-platform-grid">{SOCIAL_PLATFORMS.map((platformItem) => <IntegrationPlatformCard key={platformItem.id} platform={platformItem} accounts={connectedAccounts} platformStatus={integrationPlatforms.find((item) => item.platform === platformItem.id)} busyKey={integrationBusy} onConnect={connectAccount} onRefresh={refreshAccount} onDisconnect={disconnectAccount} />)}</div>
               <p className="integration-footnote">YouTube Shorts · Instagram Reels · Facebook · LinkedIn</p>
             </section>
           )}

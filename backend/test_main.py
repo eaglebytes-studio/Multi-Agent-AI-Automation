@@ -4,7 +4,11 @@ import tempfile
 
 os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL") or f"sqlite:///{tempfile.mkdtemp()}/test.db"
 for key in (
-    "GEMINI_API_KEY", "GROQ_API_KEY", "N8N_WEBHOOK_URL", "ACTIVEPIECES_WEBHOOK_URL", "YOUTUBE_API_KEY",
+    "GEMINI_API_KEY", "GROQ_API_KEY", "N8N_WEBHOOK_URL", "ACTIVEPIECES_WEBHOOK_URL",
+    "ACTIVEPIECES_YOUTUBE_WEBHOOK_URL", "ACTIVEPIECES_INSTAGRAM_WEBHOOK_URL",
+    "ACTIVEPIECES_FACEBOOK_WEBHOOK_URL", "ACTIVEPIECES_LINKEDIN_WEBHOOK_URL",
+    "YOUTUBE_PUBLISH_WEBHOOK_URL", "INSTAGRAM_PUBLISH_WEBHOOK_URL",
+    "FACEBOOK_PUBLISH_WEBHOOK_URL", "LINKEDIN_PUBLISH_WEBHOOK_URL", "YOUTUBE_API_KEY",
     "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
     "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
@@ -965,6 +969,49 @@ with TestClient(main.app) as client:
     assert [row["handle"] for row in accounts_a.json()["accounts"]] == ["@tenant-a"]
     assert [row["handle"] for row in accounts_b.json()["accounts"]] == ["@tenant-b"]
     assert "tenant-a-secret" not in accounts_a.text and "access_token" not in accounts_a.text
+    tenant_a_integrations = client.get("/integrations", headers=tenant_a_headers)
+    assert tenant_a_integrations.status_code == 200
+    tenant_a_platforms = {
+        item["platform"]: item
+        for item in tenant_a_integrations.json()["platforms"]
+    }
+    assert tenant_a_platforms["youtube"] == {
+        "platform": "youtube", "status": "connected", "source": "oauth",
+    }
+    assert tenant_a_platforms["instagram"]["status"] == "not_connected"
+    assert "tenant-a-secret" not in tenant_a_integrations.text
+
+    os.environ["ACTIVEPIECES_WEBHOOK_URL"] = "https://pieces.example.test/private-route"
+    activepieces_integrations = client.get("/integrations", headers=tenant_b_headers)
+    activepieces_platforms = {
+        item["platform"]: item
+        for item in activepieces_integrations.json()["platforms"]
+    }
+    assert activepieces_platforms["youtube"]["source"] == "oauth"
+    assert all(
+        activepieces_platforms[name]["status"] == "connected"
+        and activepieces_platforms[name]["source"] == "activepieces"
+        for name in ("instagram", "facebook", "linkedin")
+    )
+    assert "private-route" not in activepieces_integrations.text
+    os.environ["ACTIVEPIECES_WEBHOOK_URL"] = ""
+
+    os.environ["ACTIVEPIECES_LINKEDIN_WEBHOOK_URL"] = "https://pieces.example.test/linkedin-secret"
+    platform_webhook_integrations = client.get("/integrations", headers=tenant_b_headers)
+    platform_webhooks = {
+        item["platform"]: item
+        for item in platform_webhook_integrations.json()["platforms"]
+    }
+    assert platform_webhooks["linkedin"] == {
+        "platform": "linkedin", "status": "connected", "source": "activepieces",
+    }
+    assert platform_webhooks["youtube"]["source"] == "oauth"
+    assert all(
+        platform_webhooks[name]["status"] == "not_connected"
+        for name in ("instagram", "facebook")
+    )
+    assert "linkedin-secret" not in platform_webhook_integrations.text
+    os.environ["ACTIVEPIECES_LINKEDIN_WEBHOOK_URL"] = ""
     assert client.get("/pipeline/auto-produce", headers=tenant_a_headers).json()["jobs"][0]["niche"] == "Tenant A topic"
     assert client.get("/pipeline/auto-produce", headers=tenant_b_headers).json()["jobs"][0]["niche"] == "Tenant B topic"
     assert client.get(f"/pipeline/auto-produce/{job_b_id}", headers=tenant_a_headers).status_code == 404
