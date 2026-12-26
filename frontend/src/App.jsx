@@ -864,6 +864,7 @@ function CompactStudio() {
   const [dailySlots, setDailySlots] = useState('09:00, 18:00');
   const [scheduleTimezone, setScheduleTimezone] = useState('Asia/Kolkata');
   const [plannerHorizon, setPlannerHorizon] = useState('7');
+  const [plannerPlatforms, setPlannerPlatforms] = useState(['YouTube Shorts']);
   const [plannerCustomMode, setPlannerCustomMode] = useState('days');
   const [plannerCustomDays, setPlannerCustomDays] = useState('15');
   const [plannerStartDate, setPlannerStartDate] = useState('');
@@ -911,17 +912,18 @@ function CompactStudio() {
       }
     }
     const eligibleWeekdays = plannerHorizon === 'custom' ? plannerWeekdays : ALL_PLANNER_WEEKDAYS;
-    let postCount = 0;
+    let slotsPerPlatform = 0;
     if (days > 0 && days <= 90 && plannerSlots.some(Boolean) && plannerContentMix.length) {
       for (let offset = 0; offset < days; offset += 1) {
         const dayIndex = new Date(`${addISODateDays(startDate, offset)}T00:00:00.000Z`).getUTCDay();
         const slug = PLANNER_WEEKDAYS[(dayIndex + 6) % 7][0];
-        if (eligibleWeekdays.includes(slug)) postCount += plannerSlots.filter(Boolean).length;
+        if (eligibleWeekdays.includes(slug)) slotsPerPlatform += plannerSlots.filter(Boolean).length;
       }
     }
+    const postCount = slotsPerPlatform * plannerPlatforms.length;
     const mixCounts = { video: 0, image: 0 };
-    for (let index = 0; index < postCount; index += 1) {
-      mixCounts[plannerContentMix[index % plannerContentMix.length]] += 1;
+    for (let index = 0; index < slotsPerPlatform; index += 1) {
+      mixCounts[plannerContentMix[index % plannerContentMix.length]] += plannerPlatforms.length;
     }
     return {
       startDate,
@@ -932,7 +934,7 @@ function CompactStudio() {
     };
   }, [
     plannerHorizon, plannerCustomMode, plannerCustomDays, plannerStartDate,
-    plannerEndDate, plannerWeekdays, plannerSlots, plannerContentMix,
+    plannerEndDate, plannerWeekdays, plannerSlots, plannerContentMix, plannerPlatforms,
   ]);
 
   useEffect(() => {
@@ -1220,6 +1222,10 @@ function CompactStudio() {
       setPlannerError('Select at least one weekday and provide unique time slots.');
       return;
     }
+    if (!plannerPlatforms.length) {
+      setPlannerError('Select at least one publishing platform.');
+      return;
+    }
     if (!plannerContentMix.length) {
       setPlannerError('Select video, image, or both for the content mix.');
       return;
@@ -1230,7 +1236,7 @@ function CompactStudio() {
     try {
       const body = {
         niche: niche.trim(),
-        platform,
+        platforms: plannerPlatforms,
         days: plannerWindow.days,
         days_of_week: selectedWeekdays,
         timezone: 'Asia/Kolkata',
@@ -1464,7 +1470,10 @@ function CompactStudio() {
                   {!dryRun && !liveReady && <p className="production-live-note">Live production needs all providers and this platform enabled.</p>}
                   {error && <div className="production-error" role="alert"><strong>Production status</strong><span>{error}</span></div>}
                   {missing.length > 0 && <div className="production-missing"><strong>Setup required</strong>{missing.map((item) => <p key={item.component}>{item.component}: {item.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}</p>)}</div>}
-                  <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
+                  <div className="primary-action-wrap">
+                    <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
+                    {!busy && (viewMode || !niche.trim() || (!dryRun && !liveReady)) && <small className="primary-action-hint">{viewMode ? 'Unlock live runs to produce content' : !niche.trim() ? 'Enter a topic/brief to enable' : 'Complete production setup or switch to Dry Run'}</small>}
+                  </div>
                 </form>
               </article>
               <article className="panel scheduled-queue-panel">
@@ -1490,7 +1499,15 @@ function CompactStudio() {
               <form className="planner-form" onSubmit={generateSchedulePlan}>
                 <div className="planner-brief-row">
                   <label className="form-field"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={2} placeholder="What should the agents create content about?" required /></label>
-                  <label className="form-field"><span className="field-label">Publishing platform</span><select className="text-input" value={platform} onChange={(event) => setPlatform(event.target.value)}>{PRODUCTION_PLATFORMS.map((value) => <option key={value}>{value}</option>)}</select></label>
+                  <div className="form-field planner-platform-field">
+                    <span className="field-label">Publishing platforms</span>
+                    <div className="planner-platform-options" role="group" aria-label="Publishing platforms">
+                      {SOCIAL_PLATFORMS.map(({ label }) => {
+                        const selected = plannerPlatforms.includes(label);
+                        return <button key={label} type="button" className={selected ? 'is-selected' : ''} aria-pressed={selected} onClick={() => setPlannerPlatforms((current) => selected ? current.filter((item) => item !== label) : [...current, label])}><i />{label}</button>;
+                      })}
+                    </div>
+                  </div>
                 </div>
                 <div className="planner-control-group">
                   <span className="field-label">Schedule horizon</span>
@@ -1558,9 +1575,12 @@ function CompactStudio() {
                 </div>
                 {plannerError && <p className="planner-error" role="alert">{plannerError}</p>}
                 {plannerMessage && <p className="planner-message" role="status">{plannerMessage}</p>}
-                <button className="run-button planner-submit" type="submit" disabled={plannerBusy || viewMode || !niche.trim() || plannerWindow.days < 1 || plannerWindow.days > 90 || !plannerWindow.postCount || !plannerContentMix.length}>
-                  {plannerBusy ? <><span className="button-spinner" /> Generating schedule</> : <>Generate schedule <Icon name="arrow" size={16} /></>}
-                </button>
+                <div className="primary-action-wrap">
+                  <button className="run-button planner-submit" type="submit" disabled={plannerBusy || viewMode || !niche.trim() || !plannerPlatforms.length || plannerWindow.days < 1 || plannerWindow.days > 90 || !plannerWindow.postCount || !plannerContentMix.length}>
+                    {plannerBusy ? <><span className="button-spinner" /> Generating schedule</> : <>Generate schedule <Icon name="arrow" size={16} /></>}
+                  </button>
+                  {!plannerBusy && (viewMode || !niche.trim() || !plannerPlatforms.length || !plannerWindow.postCount) && <small className="primary-action-hint">{viewMode ? 'Unlock live runs to generate a schedule' : !niche.trim() ? 'Enter a topic/brief to enable' : !plannerPlatforms.length ? 'Select a platform to enable' : 'Choose at least one posting day and time slot'}</small>}
+                </div>
               </form>
               <div className="planner-queue-preview">
                 <div className="section-heading"><div><p className="eyebrow">PLANNED CONTENT</p><h2>Upcoming queue</h2></div><span className="queue-count">{scheduledPosts.length} queued</span></div>

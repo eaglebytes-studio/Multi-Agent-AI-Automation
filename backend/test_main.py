@@ -2103,6 +2103,30 @@ with TestClient(main.app) as client:
     assert repeated_fifteen_day_plan.status_code == 200
     assert repeated_fifteen_day_plan.json()["deduplicated"] == 15
 
+    multi_platform_plan = client.post("/schedule/generate-plan", headers=planner_headers, json={
+        "niche": "multi-platform planner topic",
+        "platforms": ["Facebook", "LinkedIn"],
+        "days": 2,
+        "start_date": "2031-01-01",
+        "slots": ["09:30"],
+        "content_mix": ["video", "image"],
+    })
+    assert multi_platform_plan.status_code == 200, multi_platform_plan.text
+    multi_platform_posts = multi_platform_plan.json()["scheduled_posts"]
+    assert len(multi_platform_posts) == 4
+    assert {post["platform"] for post in multi_platform_posts} == {"Facebook", "LinkedIn"}
+    assert len({post["idempotency_key"] for post in multi_platform_posts}) == 4
+    repeated_multi_platform_plan = client.post("/schedule/generate-plan", headers=planner_headers, json={
+        "niche": "multi-platform planner topic",
+        "platforms": ["Facebook", "LinkedIn"],
+        "days": 2,
+        "start_date": "2031-01-01",
+        "slots": ["09:30"],
+        "content_mix": ["video", "image"],
+    })
+    assert repeated_multi_platform_plan.status_code == 200
+    assert repeated_multi_platform_plan.json()["deduplicated"] == 4
+
     weekday_plan = client.post("/schedule/generate-plan", headers=planner_headers, json={
         "niche": "weekday filter topic",
         "platform": "Facebook",

@@ -1013,7 +1013,7 @@ select.text-input option { background: #18181b; color: #f4f4f5; }
   .connected-channel-empty { align-items: flex-start; flex-direction: column; }
 }
 
-.flowforge-shell .dashboard.studio-dashboard { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 15px; width: min(1440px, calc(100% - 56px)); padding-top: 25px; padding-bottom: 105px; }
+.flowforge-shell .dashboard.studio-dashboard { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: 15px; width: min(1440px, calc(100% - 56px)); padding-top: 25px; padding-bottom: 112px; }
 .flowforge-shell .studio-view-automation { width: min(1600px, calc(100% - 40px)); }
 .studio-view-automation .workflow-panel { width: 100%; }
 .dashboard-hero { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 20px; }
@@ -1134,7 +1134,7 @@ select.text-input option { background: #18181b; color: #f4f4f5; }
   .autopilot-controls { min-width: 0; grid-template-columns: 1fr; }
 }
 @media (max-width: 650px) {
-  .flowforge-shell .dashboard.studio-dashboard { gap: 12px; width: calc(100% - 24px); padding-top: 18px; padding-bottom: 96px; }
+  .flowforge-shell .dashboard.studio-dashboard { gap: 12px; width: calc(100% - 24px); padding-top: 18px; padding-bottom: 112px; }
   .dashboard-hero { align-items: flex-start; flex-direction: column; gap: 12px; }
   .dashboard-hero h1 { font-size: 25px; }
   .autopilot-status { min-width: 0; width: 100%; }
@@ -1255,4 +1255,28 @@ select.text-input option { background: #18181b; color: #f4f4f5; }
   .planner-slot-input { width: 100%; }
   .planner-weekday-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .planner-weekday-options button { min-width: 0; }
+}
+.automation-create-panel .studio-form-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.automation-create-panel .studio-form-row > .form-field,
+.automation-create-panel .studio-form-row .text-input { min-width: 0; width: 100%; }
+.schedule-editor { grid-template-columns: minmax(0, 1fr); }
+.schedule-mode-options { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; width: 100%; }
+.schedule-mode-options button { min-width: 0; min-height: 40px; padding: 5px 7px; line-height: 1.25; text-align: center; }
+.schedule-timezone { grid-column: 1 / -1; width: 100%; max-width: 280px; min-width: 0; }
+.schedule-timezone .text-input { width: 100%; min-width: 0; }
+.planner-brief-row { grid-template-columns: minmax(0, 1fr); }
+.planner-platform-field { min-width: 0; }
+.planner-platform-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
+.planner-platform-options button { display: inline-flex; min-width: 0; min-height: 38px; align-items: center; justify-content: flex-start; gap: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 0 10px; background: rgba(24, 24, 27, .8); color: var(--muted); font-size: 10px; text-align: left; cursor: pointer; }
+.planner-platform-options button i { width: 12px; height: 12px; flex: 0 0 auto; border: 1px solid var(--line-strong); border-radius: 4px; background: #09090b; }
+.planner-platform-options button.is-selected { border-color: rgba(249, 115, 22, .4); background: rgba(234, 88, 12, .1); color: #ffdec8; }
+.planner-platform-options button.is-selected i { border-color: #fb923c; background: #f97316; box-shadow: inset 0 0 0 3px #351a0c; }
+.primary-action-wrap { display: grid; justify-items: stretch; gap: 7px; }
+.primary-action-hint { color: #a1a1aa; font-size: 10px; line-height: 1.4; }
+.production-button:not(:disabled), .planner-submit:not(:disabled) { border-color: rgba(249, 115, 22, .58); background: linear-gradient(115deg, #f97316, #ea580c); box-shadow: 0 6px 20px rgba(234, 88, 12, .24), inset 0 1px rgba(255, 255, 255, .2); color: #fff; }
+.production-button:not(:disabled):hover, .planner-submit:not(:disabled):hover { border-color: rgba(251, 146, 60, .82); background: linear-gradient(115deg, #fb923c, #f97316); box-shadow: 0 8px 25px rgba(234, 88, 12, .34), inset 0 1px rgba(255, 255, 255, .24); }
+
+@media (max-width: 700px) {
+  .automation-create-panel .studio-form-row { grid-template-columns: minmax(0, 1fr); }
+  .planner-platform-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

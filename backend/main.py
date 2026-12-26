@@ -268,7 +268,10 @@ class AutoProduceInput(BaseModel):
 
 class GenerateSchedulePlanInput(BaseModel):
     niche: str = Field(min_length=1, max_length=1000)
-    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook", "LinkedIn"]
+    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook", "LinkedIn"] | None = None
+    platforms: list[Literal["Instagram Reels", "YouTube Shorts", "Facebook", "LinkedIn"]] | None = Field(
+        default=None, max_length=4,
+    )
     days: int = Field(ge=1, le=90)
     start_date: date | None = None
     end_date: date | None = None
@@ -295,6 +298,13 @@ class GenerateSchedulePlanInput(BaseModel):
     def strip_niche(cls, value):
         return value.strip() if isinstance(value, str) else value
 
+    @field_validator("platforms")
+    @classmethod
+    def validate_platforms(cls, values):
+        if values is not None and (not values or len(set(values)) != len(values)):
+            raise ValueError("platforms must contain unique publishing platforms")
+        return values
+
     @field_validator("days_of_week")
     @classmethod
     def validate_days_of_week(cls, values):
@@ -311,12 +321,18 @@ class GenerateSchedulePlanInput(BaseModel):
 
     @model_validator(mode="after")
     def validate_schedule_fields(self):
+        if not self.platform and not self.platforms:
+            raise ValueError("platform or platforms is required")
         ScheduleInput(mode="cron", timezone=self.timezone, slots=self.slots)
         if self.end_date and self.start_date and self.end_date < self.start_date:
             raise ValueError("end_date must be on or after start_date")
         if self.end_date and self.start_date and (self.end_date - self.start_date).days + 1 > 90:
             raise ValueError("date range must not exceed 90 days")
         return self
+
+    @property
+    def selected_platforms(self) -> list[str]:
+        return self.platforms or ([self.platform] if self.platform else [])
 
 
 class ProductionMetricsPatch(BaseModel):
@@ -2149,43 +2165,51 @@ def generate_schedule_plan(
     }
     now_utc = datetime.now(timezone.utc)
     plan_entries = []
-    slot_index = 0
-    current_date = start_date
-
-    while current_date <= end_date:
-        if current_date.weekday() in {weekday_numbers[day] for day in weekdays}:
-            for slot in sorted(data.slots):
-                hour, minute = (int(part) for part in slot.split(":"))
-                local_slot = datetime.combine(
-                    current_date,
-                    datetime_time(hour, minute),
-                    tzinfo=zone,
-                )
-                slot_utc = local_slot.astimezone(timezone.utc)
-                if slot_utc <= now_utc:
-                    continue
-                content_type = data.content_mix[slot_index % len(data.content_mix)]
-                slot_index += 1
-                idempotency_key = f"planner-{slot_utc.strftime('%Y%m%dT%H%M%SZ')}"
-                post_data = AutoProduceInput(
-                    niche=data.niche,
-                    platform=data.platform,
-                    language=data.language,
-                    dry_run=data.dry_run,
-                    idempotency_key=idempotency_key,
-                    target_account_ids=data.target_account_ids,
-                    schedule=ScheduleInput(
-                        mode="cron",
-                        timezone=data.timezone,
-                        run_at_iso=local_slot,
-                    ),
-                    post_type=content_type,
-                    genre=data.genre,
-                    visual_style=data.visual_style,
-                    format_length=data.format_length,
-                )
-                plan_entries.append((post_data, idempotency_key))
-        current_date += timedelta(days=1)
+    selected_weekday_numbers = {weekday_numbers[day] for day in weekdays}
+    selected_platforms = data.selected_platforms
+    for selected_platform in selected_platforms:
+        slot_index = 0
+        current_date = start_date
+        while current_date <= end_date:
+            if current_date.weekday() in selected_weekday_numbers:
+                for slot in sorted(data.slots):
+                    hour, minute = (int(part) for part in slot.split(":"))
+                    local_slot = datetime.combine(
+                        current_date,
+                        datetime_time(hour, minute),
+                        tzinfo=zone,
+                    )
+                    slot_utc = local_slot.astimezone(timezone.utc)
+                    if slot_utc <= now_utc:
+                        continue
+                    content_type = data.content_mix[slot_index % len(data.content_mix)]
+                    slot_index += 1
+                    slot_suffix = (
+                        f"-{re.sub(r'[^a-z0-9]+', '-', selected_platform.casefold()).strip('-')}"
+                        if len(selected_platforms) > 1 else ""
+                    )
+                    idempotency_key = (
+                        f"planner-{slot_utc.strftime('%Y%m%dT%H%M%SZ')}{slot_suffix}"
+                    )
+                    post_data = AutoProduceInput(
+                        niche=data.niche,
+                        platform=selected_platform,
+                        language=data.language,
+                        dry_run=data.dry_run,
+                        idempotency_key=idempotency_key,
+                        target_account_ids=data.target_account_ids,
+                        schedule=ScheduleInput(
+                            mode="cron",
+                            timezone=data.timezone,
+                            run_at_iso=local_slot,
+                        ),
+                        post_type=content_type,
+                        genre=data.genre,
+                        visual_style=data.visual_style,
+                        format_length=data.format_length,
+                    )
+                    plan_entries.append((post_data, idempotency_key))
+            current_date += timedelta(days=1)
 
     posts, deduplicated_count = _create_scheduled_post_batch(
         plan_entries,
