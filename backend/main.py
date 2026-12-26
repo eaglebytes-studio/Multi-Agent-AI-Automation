@@ -245,6 +245,34 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "failed": "failed",
         "hook_failed": "failed",
     }.get(job.status, "failed")
+    result = dict(job.result_json) if isinstance(job.result_json, dict) else {}
+    trace = result.get("agent_trace")
+    if isinstance(trace, list):
+        trace_statuses = {
+            "pending": "idle",
+            "skipped": "idle",
+            "running": "running",
+            "completed": "done",
+            "done": "done",
+            "failed": "failed",
+            "idle": "idle",
+        }
+        public_trace = []
+        for item in trace:
+            if not isinstance(item, dict):
+                continue
+            agent_id = item.get("agent_id")
+            if not isinstance(agent_id, str) or not agent_id:
+                continue
+            latency = item.get("latency_ms")
+            public_trace.append({
+                "agent_id": agent_id,
+                "role": item.get("role") if isinstance(item.get("role"), str) else agent_id,
+                "status": trace_statuses.get(item.get("status"), "idle"),
+                "latency_ms": max(0, latency) if isinstance(latency, int) else 0,
+                **({"detail": item["detail"]} if isinstance(item.get("detail"), str) else {}),
+            })
+        result["agent_trace"] = public_trace
     return {
         "job_id": job.id,
         "idempotency_key": job.idempotency_key,
@@ -266,7 +294,7 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "comments": job.comments,
         "estimated_earnings_usd": job.estimated_earnings_usd,
         "publish_at": _iso_utc(job.publish_at),
-        "result": job.result_json,
+        "result": result,
         "error": job.error_message,
         "created_at": _iso_utc(job.created_at),
         "updated_at": _iso_utc(job.updated_at),
@@ -1299,7 +1327,7 @@ def production_status():
         "supported_languages": list(media_pipeline.EDGE_VOICES),
         "tts_default_language": media_pipeline.default_language(),
         "watermark_text": media_pipeline.EAGLEBYTES_WATERMARK_TEXT,
-        "watermark_position": agents.env("WATERMARK_POSITION") or "top-right",
+        "watermark_position": "top-right",
         "watermark_opacity": agents.env("WATERMARK_OPACITY") or "0.8",
         "ffmpeg_configured": _ffmpeg_available(),
         "webhook_configured": bool(agents.env("ACTIVEPIECES_WEBHOOK_URL")),

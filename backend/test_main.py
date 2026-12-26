@@ -275,7 +275,7 @@ image_watermark_command = media_pipeline.build_ffmpeg_command(
     watermark_opacity=0.65,
 )
 image_watermark_filter = image_watermark_command[image_watermark_command.index("-filter_complex") + 1]
-assert "overlay=x=48:y=H-h-48" in image_watermark_filter
+assert "overlay=x=W-w-48:y=48" in image_watermark_filter
 assert image_watermark_filter.count("overlay=") == 1
 assert image_watermark_filter.count("drawtext=") == 0
 assert "scale=220:-1:flags=fast_bilinear,format=rgba,colorchannelmixer=aa=0.65" in image_watermark_filter
@@ -304,7 +304,8 @@ animated_command = media_pipeline.build_ffmpeg_command(
 )
 animated_filter = animated_command[animated_command.index("-filter_complex") + 1]
 assert animated_filter.count("zoompan=") == 3
-assert animated_filter.count("xfade=transition=fade:duration=0.35:") == 2
+assert animated_filter.count("xfade=transition=fade:duration=0.35:") == 1
+assert animated_filter.count("xfade=transition=smoothleft:duration=0.35:") == 1
 assert "z='min(1.08,1+0.08*on/127)'" in animated_filter
 assert "z='max(1,1.08-0.08*on/127)'" in animated_filter
 assert "offset=3.883333" in animated_filter and "offset=7.766667" in animated_filter
@@ -515,6 +516,7 @@ real_edge_renderer = media_pipeline._render_edge_tts
 real_pexels_renderer = media_pipeline._download_pexels_photo
 real_unsplash_renderer = media_pipeline._download_unsplash_photo
 real_subprocess_run = media_pipeline.subprocess.run
+real_post_asset = media_pipeline._post_asset
 
 
 def mock_edge_tts_configured():
@@ -547,7 +549,8 @@ class MockLiveUploader:
 
 def mock_ffmpeg_run(command, **kwargs):
     command_text = " ".join(command)
-    assert "voiceover.mp3" in command_text and "scene-01.jpg" in command_text
+    assert "voiceover.mp3" in command_text
+    assert "scene-01.jpg" in command_text or "scene-01.mp4" in command_text
     assert "scale=1080:1920" in command_text
     Path(command[-1]).write_bytes(b"mock-mp4")
 
@@ -590,20 +593,45 @@ try:
         MockLiveUploader(),
     )
     assert unsplash_rendered["status"] == "rendered"
+
+    video_asset_calls = []
+
+    def mock_video_asset(endpoint, api_key, payload, destination, *, url_field):
+        video_asset_calls.append((endpoint, payload, url_field))
+        Path(destination).write_bytes(b"mock-video-b-roll")
+
+    media_pipeline._post_asset = mock_video_asset
+    os.environ["VIDEO_GEN_URL"] = "https://video.example.test/generate"
+    os.environ["VIDEO_GEN_API_KEY"] = "mock-video-key"
+    video_rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+        SCRIPT,
+        MockLiveUploader(),
+    )
+    assert video_rendered["status"] == "rendered"
+    assert len(video_asset_calls) == len(SCRIPT["scenes"])
+    assert all(call[0] == "https://video.example.test/generate" for call in video_asset_calls)
+    assert all(call[2] == "video_url" for call in video_asset_calls)
+    media_pipeline._post_asset = real_post_asset
+    os.environ["VIDEO_GEN_URL"] = ""
+    os.environ["VIDEO_GEN_API_KEY"] = ""
 finally:
     media_pipeline.edge_tts_is_configured = real_edge_tts_configured
     media_pipeline._render_edge_tts = real_edge_renderer
     media_pipeline._download_pexels_photo = real_pexels_renderer
     media_pipeline._download_unsplash_photo = real_unsplash_renderer
     media_pipeline.subprocess.run = real_subprocess_run
+    media_pipeline._post_asset = real_post_asset
     os.environ["TTS_PROVIDER"] = ""
     os.environ["PEXELS_API_KEY"] = ""
     os.environ["UNSPLASH_ACCESS_KEY"] = ""
+    os.environ["VIDEO_GEN_URL"] = ""
+    os.environ["VIDEO_GEN_API_KEY"] = ""
 
 real_temporary_directory = tempfile.TemporaryDirectory
 real_edge_renderer = media_pipeline._render_edge_tts
 real_pexels_renderer = media_pipeline._download_pexels_photo
 real_subprocess_run = media_pipeline.subprocess.run
+real_post_asset = media_pipeline._post_asset
 temporary_paths = []
 
 
@@ -637,7 +665,9 @@ overlay_retry_calls = []
 def timeout_then_drawtext_succeeds(command, **kwargs):
     overlay_retry_calls.append((command, kwargs))
     if len(overlay_retry_calls) == 1:
+        Path(command[-1]).write_bytes(b"partial-overlay")
         raise subprocess.TimeoutExpired(command, kwargs["timeout"], stderr=b"overlay stalled")
+    assert Path(command[-1]).exists() is False
     Path(command[-1]).write_bytes(b"mock-mp4")
 
 
@@ -684,6 +714,14 @@ try:
     first_filter = first_command[first_command.index("-filter_complex") + 1]
     fallback_filter = fallback_command[fallback_command.index("-filter_complex") + 1]
     assert "overlay=" in first_filter and "drawtext=" in fallback_filter
+    assert first_filter.count("overlay=") == 1 and first_filter.count("drawtext=") == 0
+    assert fallback_filter.count("drawtext=") == 1 and fallback_filter.count("overlay=") == 0
+    assert "text='Eaglebytes'" in fallback_filter
+    assert all(name not in fallback_filter for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
+    assert fallback_command[fallback_command.index("-preset") + 1] == "veryfast"
+    assert fallback_command[fallback_command.index("-threads") + 1] == "2"
+    assert fallback_command[fallback_command.index("-pix_fmt") + 1] == "yuv420p"
+    assert fallback_command[fallback_command.index("-movflags") + 1] == "+faststart"
     assert "stderr_tail=overlay stalled" in media_pipeline._ffmpeg_failure_detail(
         subprocess.TimeoutExpired(first_command, 42, stderr=b"overlay stalled")
     )
@@ -1163,14 +1201,16 @@ with TestClient(main.app) as client:
     trace = completed_job["result"]["agent_trace"]
     assert [entry["agent_id"] for entry in trace] == list(production_pipeline.AGENT_ROLES)
     trace_by_id = {entry["agent_id"]: entry for entry in trace}
-    assert all(trace_by_id[agent_id]["status"] == "completed" for agent_id in (
+    assert all(trace_by_id[agent_id]["status"] == "done" for agent_id in (
         "trend_scout", "competitor_analyzer", "topic_ranker", "hook_writer",
         "script_architect", "retention_optimizer",
     ))
-    assert all(trace_by_id[agent_id]["status"] == "skipped" for agent_id in (
+    assert all(trace_by_id[agent_id]["status"] == "idle" for agent_id in (
         "voiceover_producer", "caption_sync", "scene_director", "brand_compositor",
         "publish_dispatcher", "analytics_tracker",
     ))
+    assert all({"agent_id", "role", "status", "latency_ms"} <= entry.keys() for entry in trace)
+    assert all(entry["status"] in {"idle", "running", "done", "failed"} for entry in trace)
     assert completed_job["publish_at"] == "2026-12-25T04:30:00Z"
     recent_jobs_response = client.get("/pipeline/auto-produce?limit=10", headers=AUTH)
     assert recent_jobs_response.status_code == 200
@@ -1351,8 +1391,10 @@ with TestClient(main.app) as client:
     os.environ["CLOUDINARY_API_SECRET"] = "mock-secret"
     os.environ["TTS_PROVIDER"] = "edge"
     os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
+    os.environ["WATERMARK_POSITION"] = "bottom-left"
     built_in_status = client.get("/api/production-status", headers=AUTH).json()
     assert built_in_status["watermark_text"] == "Eaglebytes"
+    assert built_in_status["watermark_position"] == "top-right"
     assert built_in_status["storage_configured"] is True
     assert built_in_status["tts_configured"] is True and built_in_status["tts_provider"] == "edge"
     assert built_in_status["visuals_configured"] is True
@@ -1368,6 +1410,7 @@ with TestClient(main.app) as client:
     os.environ["UNSPLASH_ACCESS_KEY"] = ""
     for key in ("CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET", "TTS_PROVIDER", "PEXELS_API_KEY"):
         os.environ[key] = ""
+    os.environ["WATERMARK_POSITION"] = ""
 
     os.environ["CLOUDINARY_CLOUD_NAME"] = "mock-cloud"
     os.environ["CLOUDINARY_API_KEY"] = "mock-key"
@@ -1397,7 +1440,7 @@ with TestClient(main.app) as client:
     ready_job = live_ready_response.json()["job"]
     assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
     assert len(ready_job["result"]["agent_trace"]) == 12
-    assert all(item["status"] == "pending" for item in ready_job["result"]["agent_trace"])
+    assert all(item["status"] == "idle" for item in ready_job["result"]["agent_trace"])
 
     real_live_research = production_pipeline.LiveResearchProvider.research
     real_live_script = production_pipeline.LiveScriptProvider.create_script
@@ -1486,12 +1529,12 @@ with TestClient(main.app) as client:
     assert completed_live_job["result"]["media_url"] == "https://cdn.example.test/mock-live-production.mp4"
     live_trace = {entry["agent_id"]: entry for entry in completed_live_job["result"]["agent_trace"]}
     assert len(live_trace) == 12
-    assert all(live_trace[agent_id]["status"] == "completed" for agent_id in (
+    assert all(live_trace[agent_id]["status"] == "done" for agent_id in (
         "trend_scout", "competitor_analyzer", "topic_ranker", "hook_writer",
         "script_architect", "retention_optimizer", "voiceover_producer", "caption_sync",
         "scene_director", "brand_compositor", "publish_dispatcher",
     ))
-    assert live_trace["analytics_tracker"]["status"] == "skipped"
+    assert live_trace["analytics_tracker"]["status"] == "idle"
     assert len(live_handoff_payloads) == 1
     assert live_handoff_payloads[0][0]["dry_run"] is False
     assert live_handoff_payloads[0][0]["media_url"].endswith(".mp4")

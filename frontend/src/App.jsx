@@ -97,6 +97,57 @@ const isProductionTerminal = (status) => ['completed', 'failed', 'hook_failed'].
 const EMPTY_STATS = {
   jobs: 0, published: 0, views: 0, likes: 0, shares: 0, estimated_earnings_usd: 0,
 };
+const SHOWCASE_MEDIA_URL = /^https:\/\//i.test(import.meta.env.VITE_SHOWCASE_MEDIA_URL || '')
+  ? import.meta.env.VITE_SHOWCASE_MEDIA_URL
+  : null;
+const SHOWCASE_JOB = {
+  job_id: 'sample',
+  niche: 'Small-space herb gardening',
+  selected_topic: 'Harvest basil to encourage another round of growth',
+  platform: 'YouTube Shorts',
+  language: 'en-US',
+  dry_run: true,
+  status: 'completed',
+  current_stage: 'completed',
+  hook_score: 86,
+  media_url: SHOWCASE_MEDIA_URL,
+  is_showcase: true,
+  script: {
+    title: 'Harvest Basil for More Growth',
+    hook: 'Want your basil plant to grow back fuller?',
+    voiceover: 'A small change to how you harvest basil can encourage fresh growth. Find a leaf pair and cut just above it. New stems can grow from that point. Use clean scissors, leave plenty of healthy leaves, and watch the plant over the next few days. Save this simple gardening guide and share what you are growing.',
+    description: 'An illustrative short-form gardening script showing a simple basil harvesting technique.',
+    hashtags: ['#gardening', '#basil', '#smallspaces'],
+    pinned_comment: 'What herbs are you growing this season?',
+    scenes: [
+      { visual: 'Close-up of a healthy basil plant in a small pot', voiceover: 'A small change to how you harvest basil can encourage fresh growth.' },
+      { visual: 'Hands trimming basil just above a pair of leaves', voiceover: 'Find a leaf pair and cut just above it. New stems can grow from that point.' },
+    ],
+  },
+  result: {
+    hook_score: 86,
+    agent_trace: AGENT_PIPELINE_NODES
+      .filter((node) => node.id !== 'brief')
+      .map((node) => ({
+        agent_id: node.id,
+        role: node.id,
+        status: node.id === 'analytics_tracker' ? 'idle' : 'done',
+        latency_ms: null,
+        detail: node.id === 'analytics_tracker'
+          ? 'No sample analytics are included.'
+          : 'Illustrative showcase trace; not a live execution.',
+      })),
+  },
+};
+const STACK_REFERENCES = [
+  ['FastAPI', 'https://fastapi.tiangolo.com/'],
+  ['Multi-Agent AI', 'https://ai.google.dev/gemini-api/docs'],
+  ['FFmpeg', 'https://ffmpeg.org/documentation.html'],
+  ['Cloudinary', 'https://cloudinary.com/documentation'],
+  ['Activepieces', 'https://www.activepieces.com/docs'],
+  ['YouTube API v3', 'https://developers.google.com/youtube/v3'],
+  ['Vercel', 'https://vercel.com/docs'],
+];
 
 class ApiError extends Error {
   constructor(message, status, data) {
@@ -233,9 +284,9 @@ function ProductionWorkflow({ job }) {
     if (node.id === 'brief') return job ? 'done' : 'idle';
     const rawStatus = traceById[node.id]?.status;
     if (rawStatus === 'running') return 'running';
-    if (rawStatus === 'completed') return 'done';
+    if (rawStatus === 'completed' || rawStatus === 'done') return 'done';
     if (rawStatus === 'failed') return 'failed';
-    if (rawStatus === 'skipped' || rawStatus === 'pending') return 'idle';
+    if (rawStatus === 'idle' || rawStatus === 'skipped' || rawStatus === 'pending') return 'idle';
     if (job?.status === 'completed') return node.id === 'analytics_tracker' ? 'idle' : 'done';
     return 'idle';
   };
@@ -345,7 +396,7 @@ function ProductionWorkflow({ job }) {
         <span className={`agent-detail-indicator state-${stateFor(selected)}`} />
         <span className="agent-detail-copy"><strong>{selected.title}</strong><small>{selected.description}</small></span>
         <span className="agent-detail-meta">
-          {selected.id === 'brief' ? job ? `Job #${job.job_id}` : 'Ready for a new brief' : `${stateFor(selected)}${selectedTrace?.latency_ms != null ? ` · ${selectedTrace.latency_ms} ms` : ''}`}
+          {selected.id === 'brief' ? job ? job.is_showcase ? 'Illustrative showcase' : `Job #${job.job_id}` : 'Ready for a new brief' : `${stateFor(selected)}${selectedTrace?.latency_ms != null ? ` · ${selectedTrace.latency_ms} ms` : ''}`}
         </span>
       </div>
     </section>
@@ -617,8 +668,8 @@ function RecentProductionJob({ job, selected, onSelect }) {
         {job.status === 'completed' ? <Icon name="check" size={13} /> : failed ? <span /> : <span className="status-spinner" />}
       </span>
       <span className="recent-job-copy">
-        <strong>{job.niche}</strong>
-        <small>{job.platform} · {job.current_stage || job.status} · #{job.job_id}</small>
+        <strong>{job.is_showcase ? `Showcase · ${job.niche}` : job.niche}</strong>
+        <small>{job.is_showcase ? `${job.platform} · illustrative sample` : `${job.platform} · ${job.current_stage || job.status} · #${job.job_id}`}</small>
       </span>
       <time>{job.created_at ? new Date(job.created_at).toLocaleDateString() : ''}</time>
     </button>
@@ -663,14 +714,21 @@ function CompactStudio() {
       setProductionStatus(readiness);
       const recentJobs = Array.isArray(recent?.jobs) ? recent.jobs : [];
       setProductionJobs(recentJobs);
-      setJob((current) => current || recentJobs[0] || null);
+      setJob((current) => current && !current.is_showcase ? current : recentJobs[0] || null);
       if (recentJobs[0] && !isProductionTerminal(recentJobs[0].status)) setBusy(true);
       setStats({ ...EMPTY_STATS, ...(totals || {}) });
       setViewMode(false);
       setLoadError('');
     } catch (loadErrorValue) {
-      if (loadErrorValue.status === 401) {
+      if (loadErrorValue.status === 401 || !token) {
         setViewMode(true);
+        setProductionStatus(null);
+        setProductionJobs([SHOWCASE_JOB]);
+        setJob(SHOWCASE_JOB);
+        setStats(EMPTY_STATS);
+        setBusy(false);
+        setMissing([]);
+        setError('');
         setLoadError('');
       } else {
         setLoadError(loadErrorValue.message);
@@ -794,6 +852,7 @@ function CompactStudio() {
     try { await navigator.clipboard.writeText(job.media_url); setError('Video URL copied.'); }
     catch { setError('Could not access the clipboard.'); }
   };
+  const hookScore = job?.hook_score ?? job?.result?.hook_score;
 
   return (
     <div className="app-shell">
@@ -806,8 +865,27 @@ function CompactStudio() {
           <div><p className="eyebrow">EAGLEBYTES · AI VIDEO FACTORY</p><h1>Make ideas <span>move.</span></h1><p>From a sharp hook to a branded short, in one connected workflow.</p></div>
           <div className="hero-status"><span className="hero-orbit"><Icon name="sparkles" size={20} /></span><span><strong>Creative studio</strong><small>One pipeline. Ready when you are.</small></span></div>
         </section>
+        <section className="studio-onboarding" aria-label="How it works">
+          <strong>How it works</strong>
+          <span><i>01</i>Connect token <small>or view showcase</small></span>
+          <Icon name="arrow" size={14} />
+          <span><i>02</i>Enter niche &amp; platform</span>
+          <Icon name="arrow" size={14} />
+          <span><i>03</i>Auto-produce, publish &amp; track</span>
+        </section>
+        <nav className="tech-stack-strip" aria-label="Technology stack">
+          <span>Powered by</span>
+          {STACK_REFERENCES.map(([name, href]) => (
+            <a key={name} href={href} target="_blank" rel="noreferrer">{name}</a>
+          ))}
+        </nav>
         {loadError && <aside className="notice-banner" role="alert"><span>{loadError}</span><button className="text-button" type="button" onClick={load}>Retry</button></aside>}
-        {viewMode && <div className="view-inline">View mode <button type="button" onClick={() => setSettingsOpen(true)}>Connect token</button></div>}
+        <div className={`view-inline ${viewMode ? 'is-showcase' : ''}`}>
+          <span>{viewMode ? 'Public read-only showcase · sample job is illustrative' : 'Workspace connected'}</span>
+          {viewMode
+            ? <button type="button" onClick={() => setSettingsOpen(true)}>Connect API token</button>
+            : <button type="button" onClick={() => { setJob(SHOWCASE_JOB); setError(''); }}>View sample job</button>}
+        </div>
         <ProductionWorkflow job={job} />
         <section className="metrics-strip" aria-label="Production metrics">
           <MetricCard label="Jobs" value={stats.jobs} />
@@ -829,26 +907,32 @@ function CompactStudio() {
                 <label className="form-field"><span className="field-label">Language</span><select className="text-input" value={language} onChange={(event) => setLanguage(event.target.value)}><option value="">Default ({productionStatus?.tts_default_language || 'en-US'})</option>{PRODUCTION_LANGUAGES.map((value) => <option key={value}>{value}</option>)}</select></label>
               </div>
               <div className="watermark-preview"><span className="field-label">Video watermark</span><span className="watermark-preview-card"><BrandLogo className="watermark-preview-logo" /><strong>Eaglebytes</strong><small>BRAND MARK</small></span></div>
-              <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Safe default · no external publish</small></span></label>
+              <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Safe default · builds a preview without publishing</small></span></label>
               {!dryRun && !liveReady && <p className="production-live-note">Live production needs all providers and this platform enabled.</p>}
               <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
             </form>
           </article>
           <article className="panel preview-panel">
-            <div className="section-heading"><div><p className="eyebrow">LIVE OUTPUT</p><h2>{job ? `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.status.replace('_', ' ')}</span>}</div>
+            <div className="section-heading"><div><p className="eyebrow">{job?.is_showcase ? 'PUBLIC SHOWCASE' : 'LIVE OUTPUT'}</p><h2>{job ? job.is_showcase ? 'Sample completed job' : `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.is_showcase ? 'illustrative sample' : job.status.replace('_', ' ')}</span>}</div>
             {job && <ProductionStageTracker job={job} />}
             <div className="video-preview-frame">
-              {job?.media_url && !job.media_url.includes('.invalid/') ? <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.media_url ? 'Dry-run preview' : '9:16 VIDEO PREVIEW'}</span><small>{job?.media_url ? 'No video rendered in dry run' : 'Your rendered short will appear here'}</small></div>}
-              <span className="video-brand-badge"><BrandLogo className="watermark-preview-logo" />Eaglebytes</span>
+              {job?.media_url && !job.media_url.includes('.invalid/') ? <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.is_showcase ? 'ILLUSTRATIVE SHOWCASE' : job?.media_url ? 'Dry-run preview' : '9:16 VIDEO PREVIEW'}</span><small>{job?.is_showcase ? job.script?.title : job?.media_url ? 'No video rendered in dry run' : 'Your rendered short will appear here'}</small></div>}
             </div>
-            {job && <div className="preview-meta"><span>{job.hook_score != null ? `Hook score ${job.hook_score}` : job.platform}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}</div>}
-            {job?.status === 'completed' && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
+            {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
+            {job?.status === 'completed' && job.media_url && !job.is_showcase && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><a className="button button-quiet" href={job.media_url} download>Download MP4 <Icon name="arrow" size={14} /></a><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
+            {job?.is_showcase && <div className="showcase-data">
+              <span className="showcase-label">ILLUSTRATIVE SAMPLE · NO LIVE METRICS</span>
+              <strong>{job.script.title}</strong>
+              <p><b>Hook:</b> {job.script.hook}</p>
+              <details><summary>Inspect sample job payload</summary><pre>{JSON.stringify({ job_id: job.job_id, status: job.status, niche: job.niche, platform: job.platform, hook_score: job.hook_score, script: job.script, agent_trace: job.result.agent_trace }, null, 2)}</pre></details>
+              <div className="showcase-links"><span>Stack references</span>{STACK_REFERENCES.map(([name, href]) => <a key={name} href={href} target="_blank" rel="noreferrer">{name}</a>)}</div>
+            </div>}
             {(error || job?.error) && <div className="production-error" role="alert"><strong>{failed ? `Failed at ${stageFromError(job.error) || 'production'}` : 'Production status'}</strong><span>{job?.error || error}</span></div>}
             {missing.length > 0 && <div className="production-missing"><strong>Setup required</strong>{missing.map((item) => <p key={item.component}>{item.component}: {item.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}</p>)}</div>}
             <div className="recent-production">
               <div className="recent-production-heading"><strong>Recent jobs</strong><button className="text-button" type="button" onClick={load}>Refresh <Icon name="refresh" size={13} /></button></div>
               <div className="recent-production-list">{productionJobs.slice(0, 6).map((item) => <RecentProductionJob key={item.job_id} job={item} selected={job?.job_id === item.job_id} onSelect={() => { setJob(item); setBusy(!isProductionTerminal(item.status)); setError(''); }} />)}</div>
-              {!productionJobs.length && <p className="recent-production-empty">{viewMode ? 'Connect your workspace to view recent jobs.' : 'No jobs yet. Start with a dry run.'}</p>}
+              {!productionJobs.length && <p className="recent-production-empty">{viewMode ? 'The illustrative sample is available in the showcase.' : 'No jobs yet. Start with a dry run.'}</p>}
             </div>
           </article>
         </section>

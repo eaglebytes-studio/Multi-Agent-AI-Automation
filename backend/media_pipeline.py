@@ -671,8 +671,9 @@ def build_ffmpeg_command(
     for index in range(1, scene_count):
         next_label = "base" if index == scene_count - 1 else f"xfade{index}"
         offset = index * scene_step
+        transition = "fade" if index % 2 else "smoothleft"
         filters.append(
-            f"[{current_label}][v{index}]xfade=transition=fade:"
+            f"[{current_label}][v{index}]xfade=transition={transition}:"
             f"duration={SCENE_TRANSITION_SECONDS}:offset={offset:.6f}[{next_label}]"
         )
         current_label = next_label
@@ -687,7 +688,7 @@ def build_ffmpeg_command(
         f"[{current_label if scene_count > 1 else 'base'}]subtitles='{_filter_path(captions_path)}':"
         f"force_style='{subtitle_style}'[captioned]"
     )
-    position = _watermark_position(watermark_position)
+    position = "top-right"
     opacity = _watermark_opacity(watermark_opacity)
     if watermark_image_path is not None:
         x, y = WATERMARK_POSITIONS[position]
@@ -754,7 +755,9 @@ class ConfiguredMediaRenderer:
         on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
     ) -> dict:
         selected_tts = tts_provider()
-        selected_visual = visual_provider()
+        selected_visual = (
+            "video_gen" if video_gen_is_configured() else visual_provider()
+        )
         if selected_tts is None or selected_visual is None:
             raise MediaPipelineError("Configure TTS and a visual or video provider before rendering")
 
@@ -853,6 +856,7 @@ class ConfiguredMediaRenderer:
                         "ffmpeg_image_overlay_retry event=start reason=%s fallback=drawtext",
                         _ffmpeg_failure_detail(image_error),
                     )
+                    output_path.unlink(missing_ok=True)
                     if on_step:
                         on_step("ffmpeg_progress")
                     fallback_command = build_ffmpeg_command(
@@ -862,12 +866,12 @@ class ConfiguredMediaRenderer:
                         output_path,
                         ffmpeg_bin=ffmpeg_bin,
                         scene_duration=scene_duration,
-                        watermark_position=os.getenv("WATERMARK_POSITION"),
                         watermark_opacity=_watermark_opacity(None),
                     )
                     try:
                         _run_ffmpeg(fallback_command, timeout_seconds, image_overlay=False)
                     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as fallback_error:
+                        output_path.unlink(missing_ok=True)
                         raise MediaPipelineError(
                             "ffmpeg failed "
                             f"({_ffmpeg_failure_detail(fallback_error)}; "
