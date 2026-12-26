@@ -23,6 +23,8 @@ MEDIA_CONNECT_TIMEOUT_SECONDS = 15
 MEDIA_TIMEOUT = httpx.Timeout(MEDIA_TIMEOUT_SECONDS, connect=MEDIA_CONNECT_TIMEOUT_SECONDS)
 FFMPEG_TIMEOUT_SECONDS = 540
 MAX_FFMPEG_TIMEOUT_SECONDS = 1800
+VIDEO_FPS = 30
+SCENE_TRANSITION_SECONDS = 0.35
 TTS_REQUIRED_ENV = (
     "MEDIA_TTS_URL",
     "MEDIA_TTS_API_KEY",
@@ -425,13 +427,37 @@ def _timestamp(seconds: float) -> str:
 
 def write_captions(script: dict, path: Path, scene_duration: float) -> None:
     entries = []
-    for index, scene in enumerate(script.get("scenes", []), 1):
-        caption = " ".join(normalize_text(str(scene.get("on_screen_caption", ""))).split())
-        if not caption:
+    scenes = script.get("scenes", [])
+    if not scenes:
+        path.write_text("", encoding="utf-8")
+        return
+    clip_duration = scene_duration + (
+        SCENE_TRANSITION_SECONDS * (len(scenes) - 1) / len(scenes)
+    )
+    scene_step = clip_duration - SCENE_TRANSITION_SECONDS
+    cue_number = 1
+    for scene_index, scene in enumerate(scenes):
+        source_text = scene.get("on_screen_caption") or scene.get("voiceover", "")
+        words = normalize_text(str(source_text)).split()
+        if not words:
             continue
-        start = (index - 1) * scene_duration
-        end = index * scene_duration
-        entries.append(f"{index}\n{_timestamp(start)} --> {_timestamp(end)}\n{caption}\n")
+        chunks = []
+        remaining = list(words)
+        while remaining:
+            chunk_size = len(remaining) if len(remaining) <= 4 else 3
+            chunks.append(" ".join(remaining[:chunk_size]))
+            remaining = remaining[chunk_size:]
+
+        start = scene_index * scene_step
+        end = scene_duration * len(scenes) if scene_index == len(scenes) - 1 else (scene_index + 1) * scene_step
+        chunk_duration = max(0, end - start) / len(chunks)
+        for chunk_index, caption in enumerate(chunks):
+            cue_start = start + chunk_index * chunk_duration
+            cue_end = end if chunk_index == len(chunks) - 1 else start + (chunk_index + 1) * chunk_duration
+            entries.append(
+                f"{cue_number}\n{_timestamp(cue_start)} --> {_timestamp(cue_end)}\n{caption}\n"
+            )
+            cue_number += 1
     path.write_text("\n".join(entries), encoding="utf-8")
 
 
@@ -568,6 +594,8 @@ def build_ffmpeg_command(
 ) -> list[str]:
     if not image_paths:
         raise ValueError("At least one scene image is required")
+    if scene_duration <= 0 or not isfinite(scene_duration):
+        raise MediaPipelineError("Scene duration must be a positive finite number", stage="ffmpeg")
     if watermark_image_path is not None:
         if watermark_image_path.expanduser().resolve() != WATERMARK_DEFAULT_PATH.resolve():
             watermark_image_path = None
@@ -578,28 +606,66 @@ def build_ffmpeg_command(
         if image_path.suffix.lower() in {".mp4", ".mov", ".webm"}:
             command.extend(["-stream_loop", "-1", "-i", str(image_path)])
         else:
-            command.extend(["-loop", "1", "-framerate", "30", "-t", str(scene_duration), "-i", str(image_path)])
+            command.extend(["-loop", "1", "-framerate", "1", "-t", "1", "-i", str(image_path)])
     audio_index = len(image_paths)
     command.extend(["-i", str(audio_path)])
     if watermark_image_path is not None:
         command.extend(["-loop", "1", "-framerate", "1", "-i", str(watermark_image_path)])
 
+    scene_count = len(image_paths)
+    clip_duration = scene_duration + (
+        SCENE_TRANSITION_SECONDS * (scene_count - 1) / scene_count
+    )
+    frame_count = max(1, math.ceil(clip_duration * VIDEO_FPS))
     filters = []
-    for index in range(len(image_paths)):
-        filters.append(
-            f"[{index}:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-            f"crop=1080:1920,setsar=1,fps=30,trim=duration={scene_duration},"
-            f"setpts=PTS-STARTPTS[v{index}]"
+    for index, image_path in enumerate(image_paths):
+        source = f"[{index}:v]"
+        normalized = (
+            f"{source}scale=1080:1920:force_original_aspect_ratio=increase,"
+            f"crop=1080:1920,eq=contrast=1.04:saturation=1.08,setsar=1"
         )
-    inputs = "".join(f"[v{index}]" for index in range(len(image_paths)))
-    filters.append(f"{inputs}concat=n={len(image_paths)}:v=1:a=0[base]")
+        if image_path.suffix.lower() in {".mp4", ".mov", ".webm"}:
+            filters.append(
+                f"{normalized},fps={VIDEO_FPS},trim=duration={clip_duration:.6f},"
+                f"setpts=PTS-STARTPTS[v{index}]"
+            )
+        else:
+            zoom_in = index % 2 == 0
+            zoom = (
+                f"min(1.08,1+0.08*on/{frame_count})"
+                if zoom_in
+                else f"max(1,1.08-0.08*on/{frame_count})"
+            )
+            pan_direction = 1 if index % 2 == 0 else -1
+            pan = (
+                f"(iw-iw/zoom)*0.5+{pan_direction}*(iw-iw/zoom)*0.25*on/{frame_count}"
+            )
+            filters.append(
+                f"{normalized},zoompan=z='{zoom}':x='{pan}':"
+                f"y='(ih-ih/zoom)*0.5':d={frame_count}:"
+                f"s=1080x1920:fps={VIDEO_FPS},trim=duration={clip_duration:.6f},"
+                f"setpts=PTS-STARTPTS[v{index}]"
+            )
+
+    scene_step = clip_duration - SCENE_TRANSITION_SECONDS
+    current_label = "v0"
+    for index in range(1, scene_count):
+        next_label = "base" if index == scene_count - 1 else f"xfade{index}"
+        offset = index * scene_step
+        filters.append(
+            f"[{current_label}][v{index}]xfade=transition=fade:"
+            f"duration={SCENE_TRANSITION_SECONDS}:offset={offset:.6f}[{next_label}]"
+        )
+        current_label = next_label
+    if scene_count == 1:
+        filters.append("[v0]null[base]")
     subtitle_style = (
         "FontName=Arial,FontSize=50,Bold=1,PrimaryColour=&H00FFFFFF&,"
-        "OutlineColour=&H00000000&,BorderStyle=1,Outline=4,Shadow=1,"
-        "Alignment=2,MarginV=420"
+        "OutlineColour=&H00000000&,BorderStyle=1,Outline=4,Shadow=2,"
+        "Alignment=2,MarginV=520"
     )
     filters.append(
-        f"[base]subtitles='{_filter_path(captions_path)}':"
+        f"[{current_label if scene_count > 1 else 'base'}]subtitles='{_filter_path(captions_path)}':"
         f"force_style='{subtitle_style}'[captioned]"
     )
     position = _watermark_position(watermark_position)

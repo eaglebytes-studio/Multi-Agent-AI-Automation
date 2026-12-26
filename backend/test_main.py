@@ -245,13 +245,52 @@ framerates = [
     for index, value in enumerate(image_watermark_command[:-1])
     if value == "-framerate"
 ]
-assert framerates == ["30", "1"]
+assert framerates == ["1", "1"]
 assert image_watermark_command[image_watermark_command.index("-threads") + 1] == "2"
 assert image_watermark_command[image_watermark_command.index("-pix_fmt") + 1] == "yuv420p"
 assert image_watermark_command[image_watermark_command.index("-movflags") + 1] == "+faststart"
 assert str(media_pipeline.WATERMARK_DEFAULT_PATH) in image_watermark_command
+assert "zoompan=" in image_watermark_filter
+assert "d=180:s=1080x1920:fps=30" in image_watermark_filter
+assert "eq=contrast=1.04:saturation=1.08" in image_watermark_filter
+assert "MarginV=520" in image_watermark_filter and "Shadow=2" in image_watermark_filter
 logo_filter = image_watermark_filter.split(";")[-1].split("[watermark]", 1)[0]
 assert all(name not in logo_filter for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
+animated_command = media_pipeline.build_ffmpeg_command(
+    [Path("scene-1.png"), Path("scene-2.png"), Path("scene-3.png")],
+    Path("voice.wav"),
+    Path("captions.srt"),
+    Path("animated.mp4"),
+    scene_duration=4,
+)
+animated_filter = animated_command[animated_command.index("-filter_complex") + 1]
+assert animated_filter.count("zoompan=") == 3
+assert animated_filter.count("xfade=transition=fade:duration=0.35:") == 2
+assert "z='min(1.08,1+0.08*on/127)'" in animated_filter
+assert "z='max(1,1.08-0.08*on/127)'" in animated_filter
+assert "offset=3.883333" in animated_filter and "offset=7.766667" in animated_filter
+with tempfile.TemporaryDirectory() as caption_dir:
+    captions_path = Path(caption_dir) / "captions.srt"
+    media_pipeline.write_captions(
+        {
+            "scenes": [
+                {"on_screen_caption": "one two three four five"},
+                {"on_screen_caption": "alpha beta gamma delta epsilon zeta eta"},
+            ],
+        },
+        captions_path,
+        scene_duration=4,
+    )
+    caption_blocks = captions_path.read_text(encoding="utf-8").strip().split("\n\n")
+    caption_lines = [block.splitlines()[2] for block in caption_blocks]
+    assert caption_lines == [
+        "one two three",
+        "four five",
+        "alpha beta gamma",
+        "delta epsilon zeta eta",
+    ]
+    assert all(2 <= len(line.split()) <= 4 for line in caption_lines)
+    assert caption_blocks[0].splitlines()[1].startswith("00:00:00,000 --> ")
 non_brand_image_command = media_pipeline.build_ffmpeg_command(
     [Path("scene.png")],
     Path("voice.wav"),
