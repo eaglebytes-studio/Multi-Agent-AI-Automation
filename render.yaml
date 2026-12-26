@@ -65,12 +65,12 @@ services:
         sync: false
       - key: FFMPEG_BIN
         value: ffmpeg
+      - key: FFMPEG_TIMEOUT_SECONDS
+        sync: false
       - key: WATERMARK_TEXT
-        sync: false
+        value: Eaglebytes
       - key: WATERMARK_IMAGE_PATH
-        sync: false
-      - key: WATERMARK_IMAGE_URL
-        sync: false
+        value: assets/eaglebytes-logo-dark.png
       - key: WATERMARK_POSITION
         sync: false
       - key: WATERMARK_OPACITY

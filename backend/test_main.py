@@ -10,6 +10,7 @@ for key in (
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
     "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY", "UNSPLASH_ACCESS_KEY",
     "PRODUCTION_JOB_STALE_SECONDS",
+    "FFMPEG_TIMEOUT_SECONDS",
     "WATERMARK_TEXT", "WATERMARK_IMAGE_PATH", "WATERMARK_IMAGE_URL",
     "WATERMARK_POSITION", "WATERMARK_OPACITY",
 ):
@@ -205,6 +206,10 @@ long_topic_script = dry_run_script_provider.create_script(
 )
 assert "voiceover_truncated" in long_topic_script["normalization_warnings"]
 assert " ".join(scene["voiceover"] for scene in long_topic_script["scenes"]) == long_topic_script["voiceover"]
+os.environ["WATERMARK_TEXT"] = "Activepieces FFmpeg Multi-Agent"
+os.environ["WATERMARK_IMAGE_PATH"] = "assets/activepieces-logo.png"
+os.environ["WATERMARK_IMAGE_URL"] = "https://example.invalid/automation-logo.png"
+assert media_pipeline._configured_watermark_path() == media_pipeline.WATERMARK_DEFAULT_PATH
 ffmpeg_command = media_pipeline.build_ffmpeg_command(
     [Path("scene.png")],
     Path("voice.wav"),
@@ -214,22 +219,66 @@ ffmpeg_command = media_pipeline.build_ffmpeg_command(
 assert "1080:1920" in " ".join(ffmpeg_command)
 assert "subtitles=" in " ".join(ffmpeg_command)
 assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "veryfast"
-assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "1"
+assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "2"
+assert "-pix_fmt" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-pix_fmt") + 1] == "yuv420p"
 assert "-movflags" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-movflags") + 1] == "+faststart"
+assert "-s" not in ffmpeg_command
 fallback_filter = ffmpeg_command[ffmpeg_command.index("-filter_complex") + 1]
-assert "drawtext=" in fallback_filter and "Eaglebytes" in fallback_filter
+fallback_drawtext = fallback_filter.split("drawtext=", 1)[1]
+assert fallback_drawtext.startswith("text='Eaglebytes'")
+assert all(name not in fallback_drawtext for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
+assert media_pipeline._configured_watermark_path() == media_pipeline.WATERMARK_DEFAULT_PATH
 image_watermark_command = media_pipeline.build_ffmpeg_command(
     [Path("scene.png")],
     Path("voice.wav"),
     Path("captions.srt"),
     Path("short.mp4"),
-    watermark_image_path=Path("logo.png"),
+    watermark_image_path=media_pipeline.WATERMARK_DEFAULT_PATH,
     watermark_position="bottom-left",
     watermark_opacity=0.65,
 )
 image_watermark_filter = image_watermark_command[image_watermark_command.index("-filter_complex") + 1]
 assert "overlay=x=48:y=H-h-48" in image_watermark_filter
-assert "scale=220:-1" in image_watermark_filter and "aa=0.65" in image_watermark_filter
+assert "scale=220:-1:flags=fast_bilinear,format=rgba,colorchannelmixer=aa=0.65" in image_watermark_filter
+framerates = [
+    image_watermark_command[index + 1]
+    for index, value in enumerate(image_watermark_command[:-1])
+    if value == "-framerate"
+]
+assert framerates == ["30", "1"]
+assert image_watermark_command[image_watermark_command.index("-threads") + 1] == "2"
+assert image_watermark_command[image_watermark_command.index("-pix_fmt") + 1] == "yuv420p"
+assert image_watermark_command[image_watermark_command.index("-movflags") + 1] == "+faststart"
+assert str(media_pipeline.WATERMARK_DEFAULT_PATH) in image_watermark_command
+logo_filter = image_watermark_filter.split(";")[-1].split("[watermark]", 1)[0]
+assert all(name not in logo_filter for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
+non_brand_image_command = media_pipeline.build_ffmpeg_command(
+    [Path("scene.png")],
+    Path("voice.wav"),
+    Path("captions.srt"),
+    Path("short.mp4"),
+    watermark_image_path=Path("activepieces-logo.png"),
+)
+non_brand_filter = non_brand_image_command[non_brand_image_command.index("-filter_complex") + 1]
+assert "drawtext=text='Eaglebytes'" in non_brand_filter
+assert "activepieces-logo.png" not in non_brand_image_command
+assert media_pipeline.ffmpeg_timeout_seconds() == 540
+os.environ["FFMPEG_TIMEOUT_SECONDS"] = "417"
+assert media_pipeline.ffmpeg_timeout_seconds() == 417
+os.environ["FFMPEG_TIMEOUT_SECONDS"] = "600"
+try:
+    media_pipeline.ffmpeg_timeout_seconds()
+    raise AssertionError("FFmpeg timeout accepted a value reaching the stale-job deadline")
+except media_pipeline.MediaPipelineError as exc:
+    assert "PRODUCTION_JOB_STALE_SECONDS" in str(exc)
+os.environ["FFMPEG_TIMEOUT_SECONDS"] = "not-a-number"
+try:
+    media_pipeline.ffmpeg_timeout_seconds()
+    raise AssertionError("FFmpeg timeout accepted a non-integer")
+except media_pipeline.MediaPipelineError as exc:
+    assert "FFMPEG_TIMEOUT_SECONDS" in str(exc)
+os.environ["FFMPEG_TIMEOUT_SECONDS"] = ""
+assert media_pipeline._configured_watermark_path() == media_pipeline.WATERMARK_DEFAULT_PATH
 assert media_pipeline.edge_voice_for_language("en-US") == "en-US-AriaNeural"
 assert media_pipeline.edge_voice_for_language("hi-IN") == "hi-IN-SwaraNeural"
 assert media_pipeline.edge_voice_for_language("bn-IN") == "bn-IN-TanishaaNeural"
@@ -486,6 +535,16 @@ def failing_ffmpeg(command, **kwargs):
     raise subprocess.CalledProcessError(7, command)
 
 
+overlay_retry_calls = []
+
+
+def timeout_then_drawtext_succeeds(command, **kwargs):
+    overlay_retry_calls.append((command, kwargs))
+    if len(overlay_retry_calls) == 1:
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"], stderr=b"overlay stalled")
+    Path(command[-1]).write_bytes(b"mock-mp4")
+
+
 media_pipeline.tempfile.TemporaryDirectory = TrackingTemporaryDirectory
 media_pipeline._render_edge_tts = failing_edge_render
 os.environ["TTS_PROVIDER"] = "edge"
@@ -505,7 +564,33 @@ try:
         media_pipeline.ConfiguredMediaRenderer().render_with_uploader(SCRIPT, MockLiveUploader())
         raise AssertionError("FFmpeg non-zero exit was not raised")
     except media_pipeline.MediaPipelineError as exc:
-        assert exc.stage == "ffmpeg" and "exit_code=7" in str(exc)
+        assert exc.stage == "ffmpeg"
+        assert "exit_code=7" in str(exc)
+        assert "image_overlay=active" in str(exc)
+        assert "drawtext_fallback=failed" in str(exc)
+    assert temporary_paths[-1].exists() is False
+
+    overlay_retry_calls.clear()
+    media_pipeline.subprocess.run = timeout_then_drawtext_succeeds
+    os.environ["FFMPEG_TIMEOUT_SECONDS"] = "42"
+    retry_steps = []
+    fallback_render = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+        SCRIPT,
+        MockLiveUploader(),
+        on_step=retry_steps.append,
+    )
+    assert fallback_render["status"] == "rendered"
+    assert "ffmpeg_progress" in retry_steps
+    assert len(overlay_retry_calls) == 2
+    first_command, first_kwargs = overlay_retry_calls[0]
+    fallback_command, fallback_kwargs = overlay_retry_calls[1]
+    assert first_kwargs["timeout"] == fallback_kwargs["timeout"] == 42
+    first_filter = first_command[first_command.index("-filter_complex") + 1]
+    fallback_filter = fallback_command[fallback_command.index("-filter_complex") + 1]
+    assert "overlay=" in first_filter and "drawtext=" in fallback_filter
+    assert "stderr_tail=overlay stalled" in media_pipeline._ffmpeg_failure_detail(
+        subprocess.TimeoutExpired(first_command, 42, stderr=b"overlay stalled")
+    )
     assert temporary_paths[-1].exists() is False
 finally:
     media_pipeline.tempfile.TemporaryDirectory = real_temporary_directory
@@ -514,6 +599,7 @@ finally:
     media_pipeline.subprocess.run = real_subprocess_run
     os.environ["TTS_PROVIDER"] = ""
     os.environ["PEXELS_API_KEY"] = ""
+    os.environ["FFMPEG_TIMEOUT_SECONDS"] = ""
 
 real_cloudinary_post = httpx.post
 cloudinary_results = ["https://res.cloudinary.com/mock/video/upload/v1/generated.mp4"]
@@ -1125,6 +1211,7 @@ with TestClient(main.app) as client:
     os.environ["TTS_PROVIDER"] = "edge"
     os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
     built_in_status = client.get("/api/production-status", headers=AUTH).json()
+    assert built_in_status["watermark_text"] == "Eaglebytes"
     assert built_in_status["storage_configured"] is True
     assert built_in_status["tts_configured"] is True and built_in_status["tts_provider"] == "edge"
     assert built_in_status["visuals_configured"] is True

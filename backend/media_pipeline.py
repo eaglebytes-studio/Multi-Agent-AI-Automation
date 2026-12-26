@@ -21,7 +21,8 @@ log = logging.getLogger("media_pipeline")
 MEDIA_TIMEOUT_SECONDS = 120
 MEDIA_CONNECT_TIMEOUT_SECONDS = 15
 MEDIA_TIMEOUT = httpx.Timeout(MEDIA_TIMEOUT_SECONDS, connect=MEDIA_CONNECT_TIMEOUT_SECONDS)
-FFMPEG_TIMEOUT_SECONDS = 300
+FFMPEG_TIMEOUT_SECONDS = 540
+MAX_FFMPEG_TIMEOUT_SECONDS = 1800
 TTS_REQUIRED_ENV = (
     "MEDIA_TTS_URL",
     "MEDIA_TTS_API_KEY",
@@ -56,6 +57,7 @@ WATERMARK_POSITIONS = {
     "bottom-right": ("W-w-48", "H-h-48"),
 }
 WATERMARK_DEFAULT_PATH = Path(__file__).resolve().parent / "assets" / "eaglebytes-logo-dark.png"
+EAGLEBYTES_WATERMARK_TEXT = "Eaglebytes"
 
 
 class MediaPipelineError(Exception):
@@ -78,12 +80,13 @@ class MediaRenderer(Protocol):
 
 @contextmanager
 def _tracked_stage(stage: str, on_step: Callable[[str], None] | None) -> Iterator[None]:
-    timeout_seconds = FFMPEG_TIMEOUT_SECONDS if stage == "ffmpeg" else MEDIA_TIMEOUT_SECONDS
     started = time.monotonic()
-    log.info("media_stage stage=%s event=start timeout_seconds=%s", stage, timeout_seconds)
+    timeout_seconds = MEDIA_TIMEOUT_SECONDS
     try:
         if on_step:
             on_step(f"{stage}_start")
+        timeout_seconds = ffmpeg_timeout_seconds() if stage == "ffmpeg" else MEDIA_TIMEOUT_SECONDS
+        log.info("media_stage stage=%s event=start timeout_seconds=%s", stage, timeout_seconds)
         yield
     except Exception as exc:
         root_error = exc
@@ -98,10 +101,11 @@ def _tracked_stage(stage: str, on_step: Callable[[str], None] | None) -> Iterato
         else:
             detail = type(root_error).__name__
         log.error(
-            "media_stage stage=%s event=failed error=%s duration_ms=%s",
+            "media_stage stage=%s event=failed error=%s duration_ms=%s timeout_seconds=%s",
             stage,
             detail,
             round((time.monotonic() - started) * 1000),
+            timeout_seconds,
         )
         if isinstance(exc, MediaPipelineError) and exc.stage == stage:
             raise
@@ -464,42 +468,90 @@ def _watermark_opacity(value: float | None) -> float:
     return opacity
 
 
-def _download_watermark(url: str, destination: Path) -> None:
-    if not url.startswith("https://"):
-        raise MediaPipelineError("WATERMARK_IMAGE_URL must use HTTPS")
+def ffmpeg_timeout_seconds() -> int:
+    raw = os.getenv("FFMPEG_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        seconds = FFMPEG_TIMEOUT_SECONDS
+    else:
+        try:
+            seconds = int(raw)
+        except ValueError as exc:
+            raise MediaPipelineError(
+                "FFMPEG_TIMEOUT_SECONDS must be an integer between 1 and 1800",
+                stage="ffmpeg",
+            ) from exc
+    if not 1 <= seconds <= MAX_FFMPEG_TIMEOUT_SECONDS:
+        raise MediaPipelineError(
+            "FFMPEG_TIMEOUT_SECONDS must be an integer between 1 and 1800",
+            stage="ffmpeg",
+        )
     try:
-        total = 0
-        with httpx.stream("GET", url, timeout=MEDIA_TIMEOUT) as response:
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            if content_type != "image/png":
-                raise MediaPipelineError("WATERMARK_IMAGE_URL must return a PNG image")
-            with destination.open("wb") as target:
-                for chunk in response.iter_bytes():
-                    total += len(chunk)
-                    if total > 8 * 1024 * 1024:
-                        raise MediaPipelineError("Watermark PNG exceeds the 8 MB size limit")
-                    target.write(chunk)
-    except (httpx.HTTPError, OSError) as exc:
-        destination.unlink(missing_ok=True)
-        raise MediaPipelineError(f"Watermark PNG download failed ({type(exc).__name__})") from exc
-    if total < 8 or destination.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
-        destination.unlink(missing_ok=True)
-        raise MediaPipelineError("WATERMARK_IMAGE_URL did not return valid PNG data")
+        stale_seconds = int(os.getenv("PRODUCTION_JOB_STALE_SECONDS", "").strip() or "600")
+    except ValueError as exc:
+        raise MediaPipelineError(
+            "PRODUCTION_JOB_STALE_SECONDS must be an integer",
+            stage="ffmpeg",
+        ) from exc
+    if seconds >= stale_seconds:
+        raise MediaPipelineError(
+            "FFMPEG_TIMEOUT_SECONDS must be shorter than PRODUCTION_JOB_STALE_SECONDS",
+            stage="ffmpeg",
+        )
+    return seconds
 
 
-def _configured_watermark_path(folder: Path) -> Path | None:
-    remote_url = os.getenv("WATERMARK_IMAGE_URL", "").strip()
-    if remote_url:
-        remote_path = folder / "eaglebytes-watermark.png"
-        _download_watermark(remote_url, remote_path)
-        return remote_path
+def _stderr_tail(stderr: str | bytes | None, limit: int = 1200) -> str:
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    if not stderr:
+        return ""
+    return " ".join(stderr.split())[-limit:]
 
-    configured_path = os.getenv("WATERMARK_IMAGE_PATH", "").strip()
-    image_path = Path(configured_path).expanduser() if configured_path else WATERMARK_DEFAULT_PATH
-    if not image_path.is_absolute():
-        image_path = Path(__file__).resolve().parent / image_path
-    return image_path if image_path.is_file() else None
+
+def _ffmpeg_failure_detail(exc: subprocess.CalledProcessError | subprocess.TimeoutExpired) -> str:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        detail = "timeout"
+        stderr = exc.stderr or exc.output
+    else:
+        detail = f"exit_code={exc.returncode}"
+        stderr = exc.stderr
+    tail = _stderr_tail(stderr)
+    return f"{detail}, stderr_tail={tail}" if tail else detail
+
+
+def _run_ffmpeg(command: list[str], timeout_seconds: int, *, image_overlay: bool) -> None:
+    started = time.monotonic()
+    try:
+        subprocess.run(
+            command,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        log.error(
+            "ffmpeg_attempt event=failed elapsed_seconds=%.2f timeout_seconds=%s "
+            "image_overlay=%s error=%s",
+            time.monotonic() - started,
+            timeout_seconds,
+            image_overlay,
+            _ffmpeg_failure_detail(exc),
+        )
+        raise
+    log.info(
+        "ffmpeg_attempt event=done elapsed_seconds=%.2f timeout_seconds=%s image_overlay=%s",
+        time.monotonic() - started,
+        timeout_seconds,
+        image_overlay,
+    )
+
+
+def _configured_watermark_path() -> Path | None:
+    return WATERMARK_DEFAULT_PATH if WATERMARK_DEFAULT_PATH.is_file() else None
 
 
 def build_ffmpeg_command(
@@ -510,13 +562,17 @@ def build_ffmpeg_command(
     *,
     ffmpeg_bin: str = "ffmpeg",
     scene_duration: float = 6,
-    watermark_text: str | None = None,
     watermark_image_path: Path | None = None,
     watermark_position: str | None = None,
     watermark_opacity: float | None = None,
 ) -> list[str]:
     if not image_paths:
         raise ValueError("At least one scene image is required")
+    if watermark_image_path is not None:
+        if watermark_image_path.expanduser().resolve() != WATERMARK_DEFAULT_PATH.resolve():
+            watermark_image_path = None
+        else:
+            watermark_image_path = WATERMARK_DEFAULT_PATH
     command = [ffmpeg_bin, "-y"]
     for image_path in image_paths:
         if image_path.suffix.lower() in {".mp4", ".mov", ".webm"}:
@@ -526,7 +582,7 @@ def build_ffmpeg_command(
     audio_index = len(image_paths)
     command.extend(["-i", str(audio_path)])
     if watermark_image_path is not None:
-        command.extend(["-loop", "1", "-framerate", "30", "-i", str(watermark_image_path)])
+        command.extend(["-loop", "1", "-framerate", "1", "-i", str(watermark_image_path)])
 
     filters = []
     for index in range(len(image_paths)):
@@ -552,7 +608,7 @@ def build_ffmpeg_command(
         x, y = WATERMARK_POSITIONS[position]
         watermark_index = audio_index + 1
         filters.append(
-            f"[{watermark_index}:v]scale=220:-1,format=rgba,"
+            f"[{watermark_index}:v]scale=220:-1:flags=fast_bilinear,format=rgba,"
             f"colorchannelmixer=aa={opacity:g}[watermark]"
         )
         filters.append(
@@ -566,13 +622,8 @@ def build_ffmpeg_command(
             "bottom-right": ("w-text_w-48", "h-text_h-48"),
         }
         x, y = text_positions[position]
-        text = watermark_text
-        if text is None:
-            text = os.getenv("WATERMARK_TEXT", "").strip() or "Eaglebytes"
-        if not text.strip():
-            text = "Eaglebytes"
         filters.append(
-            f"[captioned]drawtext=text='{_escape_filter_text(text)}':"
+            f"[captioned]drawtext=text='{_escape_filter_text(EAGLEBYTES_WATERMARK_TEXT)}':"
             f"fontcolor=white@{opacity:g}:fontsize=42:borderw=2:"
             f"bordercolor=black@0.45:x={x}:y={y}[video]"
         )
@@ -583,12 +634,11 @@ def build_ffmpeg_command(
         "-map", f"{audio_index}:a:0",
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-threads", "1",
+        "-threads", "2",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-shortest",
         "-movflags", "+faststart",
-        "-s", "1080x1920",
         str(output_path),
     ])
     return command
@@ -693,7 +743,8 @@ class ConfiguredMediaRenderer:
             write_captions(script, captions_path, scene_duration)
             output_path = folder / "short.mp4"
             with _tracked_stage("ffmpeg", on_step):
-                watermark_path = _configured_watermark_path(folder)
+                watermark_path = _configured_watermark_path()
+                timeout_seconds = ffmpeg_timeout_seconds()
                 command = build_ffmpeg_command(
                     image_paths,
                     audio_path,
@@ -701,16 +752,45 @@ class ConfiguredMediaRenderer:
                     output_path,
                     ffmpeg_bin=ffmpeg_bin,
                     scene_duration=scene_duration,
-                    watermark_text=os.getenv("WATERMARK_TEXT", "").strip() or "Eaglebytes",
                     watermark_image_path=watermark_path,
                 )
-                subprocess.run(
-                    command,
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=FFMPEG_TIMEOUT_SECONDS,
-                )
+                try:
+                    _run_ffmpeg(command, timeout_seconds, image_overlay=watermark_path is not None)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as image_error:
+                    if watermark_path is None:
+                        raise MediaPipelineError(
+                            f"ffmpeg failed ({_ffmpeg_failure_detail(image_error)}; image_overlay=inactive)",
+                            stage="ffmpeg",
+                        ) from image_error
+                    log.warning(
+                        "ffmpeg_image_overlay_retry event=start reason=%s fallback=drawtext",
+                        _ffmpeg_failure_detail(image_error),
+                    )
+                    if on_step:
+                        on_step("ffmpeg_progress")
+                    fallback_command = build_ffmpeg_command(
+                        image_paths,
+                        audio_path,
+                        captions_path,
+                        output_path,
+                        ffmpeg_bin=ffmpeg_bin,
+                        scene_duration=scene_duration,
+                        watermark_position=os.getenv("WATERMARK_POSITION"),
+                        watermark_opacity=_watermark_opacity(None),
+                    )
+                    try:
+                        _run_ffmpeg(fallback_command, timeout_seconds, image_overlay=False)
+                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as fallback_error:
+                        raise MediaPipelineError(
+                            "ffmpeg failed "
+                            f"({_ffmpeg_failure_detail(fallback_error)}; "
+                            "image_overlay=active; drawtext_fallback=failed)",
+                            stage="ffmpeg",
+                        ) from fallback_error
+                    log.warning(
+                        "ffmpeg_image_overlay_retry event=done image_overlay=active "
+                        "fallback=drawtext"
+                    )
 
             with _tracked_stage("upload", on_step):
                 media_url = uploader.upload(output_path, script["title"], dry_run=dry_run)

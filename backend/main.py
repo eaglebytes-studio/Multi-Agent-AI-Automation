@@ -1216,7 +1216,7 @@ def production_status():
         "video_gen_configured": media_pipeline.video_gen_is_configured(),
         "supported_languages": list(media_pipeline.EDGE_VOICES),
         "tts_default_language": media_pipeline.default_language(),
-        "watermark_text": normalize_text(agents.env("WATERMARK_TEXT") or "Eaglebytes"),
+        "watermark_text": media_pipeline.EAGLEBYTES_WATERMARK_TEXT,
         "watermark_position": agents.env("WATERMARK_POSITION") or "top-right",
         "watermark_opacity": agents.env("WATERMARK_OPACITY") or "0.8",
         "ffmpeg_configured": _ffmpeg_available(),
