@@ -122,6 +122,25 @@ def _tracked_stage(stage: str, on_step: Callable[[str], None] | None) -> Iterato
             on_step(f"{stage}_done")
 
 
+@contextmanager
+def _tracked_agent(
+    agent_id: str,
+    on_agent: Callable[[str, str, int | None, str | None], None] | None,
+) -> Iterator[None]:
+    started = time.monotonic()
+    if on_agent:
+        on_agent(agent_id, "running", None, None)
+    try:
+        yield
+    except Exception:
+        if on_agent:
+            on_agent(agent_id, "failed", round((time.monotonic() - started) * 1000), None)
+        raise
+    else:
+        if on_agent:
+            on_agent(agent_id, "completed", round((time.monotonic() - started) * 1000), None)
+
+
 def _has_env(names: tuple[str, ...]) -> bool:
     return all(os.getenv(name, "").strip() for name in names)
 
@@ -732,6 +751,7 @@ class ConfiguredMediaRenderer:
         *,
         dry_run: bool = False,
         on_step: Callable[[str], None] | None = None,
+        on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
     ) -> dict:
         selected_tts = tts_provider()
         selected_visual = visual_provider()
@@ -749,7 +769,7 @@ class ConfiguredMediaRenderer:
         with tempfile.TemporaryDirectory(prefix="shorts-media-") as workdir:
             folder = Path(workdir)
             audio_path = folder / ("voiceover.mp3" if selected_tts == "edge" else "voiceover.wav")
-            with _tracked_stage("tts", on_step):
+            with _tracked_stage("tts", on_step), _tracked_agent("voiceover_producer", on_agent):
                 if selected_tts == "edge":
                     _render_edge_tts(
                         normalize_text(script["voiceover"]),
@@ -769,7 +789,7 @@ class ConfiguredMediaRenderer:
             target_duration = min(45, max(30, math.ceil(len(script["voiceover"].split()) / 2.5)))
             scene_duration = target_duration / len(scenes)
             image_paths = []
-            with _tracked_stage("visuals", on_step):
+            with _tracked_stage("visuals", on_step), _tracked_agent("scene_director", on_agent):
                 visuals_heartbeat = (
                     (lambda: on_step("visuals_progress"))
                     if on_step
@@ -806,9 +826,10 @@ class ConfiguredMediaRenderer:
                     image_paths.append(image_path)
 
             captions_path = folder / "captions.srt"
-            write_captions(script, captions_path, scene_duration)
+            with _tracked_stage("caption_sync", on_step), _tracked_agent("caption_sync", on_agent):
+                write_captions(script, captions_path, scene_duration)
             output_path = folder / "short.mp4"
-            with _tracked_stage("ffmpeg", on_step):
+            with _tracked_stage("ffmpeg", on_step), _tracked_agent("brand_compositor", on_agent):
                 watermark_path = _configured_watermark_path()
                 timeout_seconds = ffmpeg_timeout_seconds()
                 command = build_ffmpeg_command(

@@ -206,6 +206,41 @@ long_topic_script = dry_run_script_provider.create_script(
 )
 assert "voiceover_truncated" in long_topic_script["normalization_warnings"]
 assert " ".join(scene["voiceover"] for scene in long_topic_script["scenes"]) == long_topic_script["voiceover"]
+real_video_discovery_context = agents.video_discovery_context
+research_prompts = []
+research_json = {
+    "trend_scout": {
+        "trending_angles": [
+            {"topic": "Small-space herb gardens", "angle": "Show a compact planting setup."},
+            {"topic": "Watering seedlings", "angle": "Compare a common mistake with a better method."},
+            {"topic": "Harvesting basil", "angle": "Reveal how to encourage regrowth."},
+        ],
+    },
+    "competitor_analyzer": {
+        "winning_hook_patterns": ["Lead with a visible result"],
+        "avoid_cliches": ["This one trick"],
+    },
+    "topic_ranker": {
+        "selected_topic": "Harvest basil for regrowth",
+        "angle_summary": "Show where to cut basil to encourage another harvest.",
+    },
+}
+agents.call_llm = lambda prompt, **kwargs: (
+    research_prompts.append(prompt) or {"text": json.dumps(research_json)}
+)
+agents.video_discovery_context = lambda *args, **kwargs: {"source": "mock", "videos": []}
+try:
+    researched = production_pipeline.LiveResearchProvider().research(
+        "home gardening",
+        "YouTube Shorts",
+    )
+finally:
+    agents.call_llm = real_call_llm
+    agents.video_discovery_context = real_video_discovery_context
+assert len(researched["trending_angles"]) == 3
+assert researched["competitor_analysis"]["avoid_cliches"] == ["This one trick"]
+assert researched["selected_topic"] == "Harvest basil for regrowth"
+assert all(role in research_prompts[0] for role in ("trend_scout", "competitor_analyzer", "topic_ranker"))
 os.environ["WATERMARK_TEXT"] = "Activepieces FFmpeg Multi-Agent"
 os.environ["WATERMARK_IMAGE_PATH"] = "assets/activepieces-logo.png"
 os.environ["WATERMARK_IMAGE_URL"] = "https://example.invalid/automation-logo.png"
@@ -224,6 +259,8 @@ assert "-pix_fmt" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-pi
 assert "-movflags" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-movflags") + 1] == "+faststart"
 assert "-s" not in ffmpeg_command
 fallback_filter = ffmpeg_command[ffmpeg_command.index("-filter_complex") + 1]
+assert fallback_filter.count("drawtext=") == 1
+assert fallback_filter.count("overlay=") == 0
 fallback_drawtext = fallback_filter.split("drawtext=", 1)[1]
 assert fallback_drawtext.startswith("text='Eaglebytes'")
 assert all(name not in fallback_drawtext for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
@@ -239,6 +276,8 @@ image_watermark_command = media_pipeline.build_ffmpeg_command(
 )
 image_watermark_filter = image_watermark_command[image_watermark_command.index("-filter_complex") + 1]
 assert "overlay=x=48:y=H-h-48" in image_watermark_filter
+assert image_watermark_filter.count("overlay=") == 1
+assert image_watermark_filter.count("drawtext=") == 0
 assert "scale=220:-1:flags=fast_bilinear,format=rgba,colorchannelmixer=aa=0.65" in image_watermark_filter
 framerates = [
     image_watermark_command[index + 1]
@@ -521,8 +560,26 @@ media_pipeline.subprocess.run = mock_ffmpeg_run
 os.environ["TTS_PROVIDER"] = "edge"
 os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
 try:
-    rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(SCRIPT, MockLiveUploader())
+    media_agent_events = []
+    rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+        SCRIPT,
+        MockLiveUploader(),
+        on_agent=lambda agent_id, status, latency_ms, detail: media_agent_events.append(
+            (agent_id, status, latency_ms, detail)
+        ),
+    )
     assert rendered["status"] == "rendered" and rendered["media_url"].endswith(".mp4")
+    media_agent_states = {
+        agent_id: status
+        for agent_id, status, _, _ in media_agent_events
+        if status != "running"
+    }
+    assert media_agent_states == {
+        "voiceover_producer": "completed",
+        "scene_director": "completed",
+        "caption_sync": "completed",
+        "brand_compositor": "completed",
+    }
     localized_script = {**SCRIPT, "language": "hi-IN"}
     media_pipeline.ConfiguredMediaRenderer().render_with_uploader(localized_script, MockLiveUploader())
     assert "hi-IN" in edge_languages
@@ -1098,8 +1155,22 @@ with TestClient(main.app) as client:
     assert completed_job["result"]["handoff"]["dispatch_status"] == "skipped"
     assert "Dry-run is enabled" in completed_job["result"]["handoff"]["dispatch_reason"]
     assert completed_job["script"]["description"] and completed_job["script"]["hashtags"]
+    assert completed_job["script"]["seo_title"] == completed_job["script"]["title"]
+    assert len(completed_job["script"]["hook_candidates"]) == 3
     assert completed_job["result"]["hook_score"] >= 70
     assert completed_job["result"]["retries_used"] == 0
+    assert len(completed_job["result"]["research"]["trending_angles"]) == 3
+    trace = completed_job["result"]["agent_trace"]
+    assert [entry["agent_id"] for entry in trace] == list(production_pipeline.AGENT_ROLES)
+    trace_by_id = {entry["agent_id"]: entry for entry in trace}
+    assert all(trace_by_id[agent_id]["status"] == "completed" for agent_id in (
+        "trend_scout", "competitor_analyzer", "topic_ranker", "hook_writer",
+        "script_architect", "retention_optimizer",
+    ))
+    assert all(trace_by_id[agent_id]["status"] == "skipped" for agent_id in (
+        "voiceover_producer", "caption_sync", "scene_director", "brand_compositor",
+        "publish_dispatcher", "analytics_tracker",
+    ))
     assert completed_job["publish_at"] == "2026-12-25T04:30:00Z"
     recent_jobs_response = client.get("/pipeline/auto-produce?limit=10", headers=AUTH)
     assert recent_jobs_response.status_code == 200
@@ -1203,6 +1274,37 @@ with TestClient(main.app) as client:
     except production_pipeline.HookValidationError as exc:
         assert exc.hook_score < 70 and exc.retries_used == 2
     assert bad_hook_provider.calls == 3
+
+    class CandidateScriptProvider:
+        def create_script(self, topic, platform, research):
+            return agents.parse_script(json.dumps({
+                **SCRIPT,
+                "hook": "Quick tips for planting",
+                "hook_candidates": [
+                    "Quick tips for planting",
+                    "Grow three herbs in one pot",
+                    "A simple guide to gardening",
+                ],
+            }))
+
+    class CandidateMediaProducer:
+        def render_and_upload(self, script, uploader):
+            return {"status": "rendered", "media_url": "https://cdn.example.test/candidate.mp4"}
+
+    candidate_result = production_pipeline.run_production(
+        "home gardening",
+        "YouTube Shorts",
+        dry_run=True,
+        hook_scorer=main._score_hook,
+        research_provider=production_pipeline.MockResearchProvider(),
+        script_provider=CandidateScriptProvider(),
+        media_producer=CandidateMediaProducer(),
+        uploader=mock_uploader,
+    )
+    assert candidate_result["script"]["hook"] == "Grow three herbs in one pot"
+    assert candidate_result["hook_score"] >= 70
+    assert candidate_result["script"]["seo_title"] == candidate_result["script"]["title"]
+    assert candidate_result["agent_trace"][5]["status"] == "completed"
     storage_pipeline.get_uploader = real_get_uploader
     production_pipeline.DryRunMediaProducer.render_and_upload = real_dry_run_render
     agents.send_to_activepieces = real_send_to_activepieces
@@ -1294,6 +1396,8 @@ with TestClient(main.app) as client:
     assert live_ready_response.status_code == 200
     ready_job = live_ready_response.json()["job"]
     assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
+    assert len(ready_job["result"]["agent_trace"]) == 12
+    assert all(item["status"] == "pending" for item in ready_job["result"]["agent_trace"])
 
     real_live_research = production_pipeline.LiveResearchProvider.research
     real_live_script = production_pipeline.LiveScriptProvider.create_script
@@ -1314,6 +1418,15 @@ with TestClient(main.app) as client:
         return {
             "selected_topic": "mocked live pipeline topic",
             "angle_summary": "A fully mocked live-mode production path.",
+            "trending_angles": [
+                {"topic": "Mock topic 1", "angle": "Mock angle 1"},
+                {"topic": "Mock topic 2", "angle": "Mock angle 2"},
+                {"topic": "Mock topic 3", "angle": "Mock angle 3"},
+            ],
+            "competitor_analysis": {
+                "winning_hook_patterns": ["Specific outcome"],
+                "avoid_cliches": ["Unsupported claim"],
+            },
             "video_context": {},
         }
 
@@ -1321,11 +1434,24 @@ with TestClient(main.app) as client:
         capture_production_stage("scripting", "scripting")
         return agents.parse_script(json.dumps({**SCRIPT, "title": "Mocked Live Pipeline"}))
 
-    def mock_configured_render(self, script, uploader, *, on_step=None):
+    def mock_configured_render(self, script, uploader, *, on_step=None, on_agent=None):
+        agent_for_stage = {
+            "tts": "voiceover_producer",
+            "visuals": "scene_director",
+            "ffmpeg": "brand_compositor",
+        }
+        if on_agent:
+            on_agent("caption_sync", "running", None, None)
+            on_agent("caption_sync", "completed", 1, None)
         for stage in ("tts", "visuals", "ffmpeg", "upload"):
             on_step(f"{stage}_start")
+            agent_id = agent_for_stage.get(stage)
+            if on_agent and agent_id:
+                on_agent(agent_id, "running", None, None)
             capture_production_stage(stage, stage)
             on_step(f"{stage}_done")
+            if on_agent and agent_id:
+                on_agent(agent_id, "completed", 1, None)
         return {
             "status": "rendered",
             "media_url": "https://cdn.example.test/mock-live-production.mp4",
@@ -1358,6 +1484,14 @@ with TestClient(main.app) as client:
     assert completed_live_job["current_stage"] == "completed"
     assert completed_live_job["result"]["handoff"]["dispatch_status"] == "sent"
     assert completed_live_job["result"]["media_url"] == "https://cdn.example.test/mock-live-production.mp4"
+    live_trace = {entry["agent_id"]: entry for entry in completed_live_job["result"]["agent_trace"]}
+    assert len(live_trace) == 12
+    assert all(live_trace[agent_id]["status"] == "completed" for agent_id in (
+        "trend_scout", "competitor_analyzer", "topic_ranker", "hook_writer",
+        "script_architect", "retention_optimizer", "voiceover_producer", "caption_sync",
+        "scene_director", "brand_compositor", "publish_dispatcher",
+    ))
+    assert live_trace["analytics_tracker"]["status"] == "skipped"
     assert len(live_handoff_payloads) == 1
     assert live_handoff_payloads[0][0]["dry_run"] is False
     assert live_handoff_payloads[0][0]["media_url"].endswith(".mp4")
@@ -1390,9 +1524,17 @@ with TestClient(main.app) as client:
     original_run_production = production_pipeline.run_production
 
     def run_until_stage_failure(stage, failure):
-        def fake_run_production(*args, on_stage, on_step, **kwargs):
+        def fake_run_production(*args, on_stage, on_step, on_agent, **kwargs):
             on_stage("rendering")
             on_step(f"{stage}_start")
+            stage_agent = {
+                "tts": "voiceover_producer",
+                "visuals": "scene_director",
+                "caption_sync": "caption_sync",
+                "ffmpeg": "brand_compositor",
+            }.get(stage)
+            if stage_agent:
+                on_agent(stage_agent, "running", None, None)
             raise failure
 
         job_id = create_failure_job(f"{stage}-stage-failure")
@@ -1413,6 +1555,8 @@ with TestClient(main.app) as client:
         assert failed_ffmpeg_job.current_stage == "failed"
         assert failed_ffmpeg_job.stage_updated_at is not None
         assert failed_ffmpeg_job.error_message == "ffmpeg failed (exit_code=1)"
+        ffmpeg_trace = {entry["agent_id"]: entry for entry in failed_ffmpeg_job.result_json["agent_trace"]}
+        assert ffmpeg_trace["brand_compositor"]["status"] == "failed"
 
     tts_timeout_id = run_until_stage_failure("tts", TimeoutError("do not expose token=secret"))
     with db.Session() as session:

@@ -3,6 +3,7 @@ import json
 import inspect
 import logging
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable, Protocol
 from urllib.parse import urlparse
@@ -13,6 +14,27 @@ import storage_pipeline
 from text_normalization import normalize_strings, normalize_text
 
 log = logging.getLogger("production_pipeline")
+AGENT_ROLES = (
+    "trend_scout",
+    "competitor_analyzer",
+    "topic_ranker",
+    "hook_writer",
+    "script_architect",
+    "retention_optimizer",
+    "voiceover_producer",
+    "caption_sync",
+    "scene_director",
+    "brand_compositor",
+    "publish_dispatcher",
+    "analytics_tracker",
+)
+
+
+def initial_agent_trace() -> list[dict]:
+    return [
+        {"agent_id": role, "role": role, "status": "pending", "latency_ms": 0}
+        for role in AGENT_ROLES
+    ]
 
 
 class ProductionError(Exception):
@@ -20,10 +42,16 @@ class ProductionError(Exception):
 
 
 class HookValidationError(ProductionError):
-    def __init__(self, hook_score: int, retries_used: int):
+    def __init__(
+        self,
+        hook_score: int,
+        retries_used: int,
+        agent_trace: list[dict] | None = None,
+    ):
         super().__init__("The generated hook did not meet the minimum quality score")
         self.hook_score = hook_score
         self.retries_used = retries_used
+        self.agent_trace = agent_trace or initial_agent_trace()
 
 
 class ResearchProvider(Protocol):
@@ -42,12 +70,16 @@ class LiveResearchProvider:
     def research(self, niche: str, platform: str, language: str = "en-US") -> dict:
         niche = normalize_text(niche)
         result = agents.call_llm(
-            "Research current short-form video trends for this niche and return one distinct, "
-            "timely topic and angle suitable for an original 30-45 second vertical video. "
-            f"Return the topic and angle in {language}.\n"
+            "Run three coordinated research roles in one fast JSON response. trend_scout finds "
+            "3-5 current, distinct short-form angles; competitor_analyzer summarizes winning "
+            "high-level hook patterns and cliches to avoid without copying any creator; topic_ranker "
+            "chooses one original angle for a useful 30-45 second vertical video. "
+            f"Return audience-facing text in {language}.\n"
             f"Niche: {niche}\nTarget platform: {platform}\n"
-            'Return JSON with "selected_topic" and "angle_summary". Do not invent statistics or '
-            "copy titles, dialogue, or scene sequences.",
+            'Return JSON shaped as {"trend_scout":{"trending_angles":[{"topic":"...","angle":"..."}]},'
+            '"competitor_analyzer":{"winning_hook_patterns":["..."],"avoid_cliches":["..."]},'
+            '"topic_ranker":{"selected_topic":"...","angle_summary":"..."}}. '
+            "Do not invent statistics or copy titles, dialogue, or scene sequences.",
             as_json=True,
             web_search=agents.llm_provider() == "gemini",
             gemini_max_attempts=2,
@@ -58,8 +90,32 @@ class LiveResearchProvider:
             raise ProductionError("Trend research returned invalid JSON") from exc
         if not isinstance(data, dict):
             raise ProductionError("Trend research must return a JSON object")
-        topic = data.get("selected_topic")
-        angle = data.get("angle_summary")
+        trend_scout = data.get("trend_scout")
+        competitor_analyzer = data.get("competitor_analyzer")
+        topic_ranker = data.get("topic_ranker")
+        if not isinstance(trend_scout, dict) or not isinstance(competitor_analyzer, dict) or not isinstance(topic_ranker, dict):
+            raise ProductionError("Trend research omitted a logical agent result")
+        trending_angles = trend_scout.get("trending_angles")
+        if not isinstance(trending_angles, list) or not 3 <= len(trending_angles) <= 5:
+            raise ProductionError("Trend scout must return 3-5 trending angles")
+        normalized_angles = []
+        for item in trending_angles:
+            if not isinstance(item, dict):
+                raise ProductionError("Trend scout returned an invalid angle")
+            topic_text = item.get("topic")
+            angle_text = item.get("angle")
+            if not isinstance(topic_text, str) or not topic_text.strip() or not isinstance(angle_text, str) or not angle_text.strip():
+                raise ProductionError("Trend scout angles require a topic and angle")
+            normalized_angles.append({
+                "topic": normalize_text(topic_text.strip()),
+                "angle": normalize_text(angle_text.strip()),
+            })
+        hook_patterns = competitor_analyzer.get("winning_hook_patterns")
+        avoid_cliches = competitor_analyzer.get("avoid_cliches")
+        if not isinstance(hook_patterns, list) or not isinstance(avoid_cliches, list):
+            raise ProductionError("Competitor analysis must include hook patterns and cliches to avoid")
+        topic = topic_ranker.get("selected_topic")
+        angle = topic_ranker.get("angle_summary")
         if not isinstance(topic, str) or not topic.strip() or not isinstance(angle, str) or not angle.strip():
             raise ProductionError("Trend research must include selected_topic and angle_summary")
         topic = normalize_text(topic.strip())
@@ -67,18 +123,33 @@ class LiveResearchProvider:
         return {
             "selected_topic": topic,
             "angle_summary": angle,
+            "trending_angles": normalized_angles,
+            "competitor_analysis": {
+                "winning_hook_patterns": normalize_strings(hook_patterns),
+                "avoid_cliches": normalize_strings(avoid_cliches),
+            },
             "video_context": agents.video_discovery_context(topic, gemini_max_attempts=1),
         }
 
 
 class MockResearchProvider:
     def research(self, niche: str, platform: str) -> dict:
+        topic = f"{niche.strip()} in three useful steps"
         return {
-            "selected_topic": f"{niche.strip()} in three useful steps",
+            "selected_topic": topic,
             "angle_summary": (
                 "A practical, original explainer that turns the niche into three clear actions "
                 "without claiming live trend data."
             ),
+            "trending_angles": [
+                {"topic": topic, "angle": "A concise step-by-step demonstration."},
+                {"topic": f"{niche.strip()} for beginners", "angle": "A common mistake and its fix."},
+                {"topic": f"How to improve {niche.strip()}", "angle": "A visible before-and-after result."},
+            ],
+            "competitor_analysis": {
+                "winning_hook_patterns": ["Show a specific outcome quickly", "Open with a clear contrast"],
+                "avoid_cliches": ["This one trick", "You will not believe"],
+            },
             "video_context": {
                 "source": "dry_run_mock",
                 "videos": [],
@@ -146,6 +217,12 @@ class MockScriptProvider:
         script = {
             "title": title,
             "hook": "Try this simple three-step approach.",
+            "seo_title": title,
+            "hook_candidates": [
+                "Try this simple three-step approach.",
+                "Avoid this common beginner mistake.",
+                "Start with one clear gardening goal.",
+            ],
             "voiceover": (
                 f"Start with {topic}. First, choose one small result you want to achieve and remove "
                 "anything that distracts from it. Next, break the process into three visible steps. "
@@ -195,9 +272,21 @@ class DryRunMediaProducer:
 
 
 class ConfiguredMediaProducer:
-    def render_and_upload(self, script: dict, uploader, *, on_step: Callable[[str], None] | None = None) -> dict:
+    def render_and_upload(
+        self,
+        script: dict,
+        uploader,
+        *,
+        on_step: Callable[[str], None] | None = None,
+        on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
+    ) -> dict:
         renderer = media_pipeline.ConfiguredMediaRenderer()
-        return renderer.render_with_uploader(script, uploader, on_step=on_step)
+        return renderer.render_with_uploader(
+            script,
+            uploader,
+            on_step=on_step,
+            on_agent=on_agent,
+        )
 
 
 def _call_provider_with_language(method, *args, language: str):
@@ -229,6 +318,7 @@ def run_production(
     on_stage: Callable[[str], None] | None = None,
     hook_scorer: Callable[[str], int] | None = None,
     on_step: Callable[[str], None] | None = None,
+    on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
     research_provider: ResearchProvider | None = None,
     script_provider: ScriptProvider | None = None,
     media_producer: MediaProducer | None = None,
@@ -248,17 +338,65 @@ def run_production(
     if uploader is None:
         uploader = storage_pipeline.get_uploader(dry_run=dry_run)
 
+    agent_trace = initial_agent_trace()
+    trace_by_id = {entry["agent_id"]: entry for entry in agent_trace}
+
+    def report_agent(
+        agent_id: str,
+        status: str,
+        latency_ms: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        entry = trace_by_id[agent_id]
+        entry["status"] = status
+        if latency_ms is not None:
+            entry["latency_ms"] = latency_ms
+        if detail:
+            entry["detail"] = detail
+        if on_agent is not None:
+            on_agent(agent_id, status, entry["latency_ms"], detail)
+
+    def start_agent(agent_id: str) -> float:
+        report_agent(agent_id, "running")
+        return time.perf_counter()
+
+    def finish_agent(
+        agent_id: str,
+        started: float,
+        status: str = "completed",
+        detail: str | None = None,
+    ) -> None:
+        elapsed = max(0, round((time.perf_counter() - started) * 1000))
+        total_latency = int(trace_by_id[agent_id]["latency_ms"]) + elapsed
+        report_agent(agent_id, status, total_latency, detail)
+
     niche = normalize_text(niche)
     language = normalize_text(language)
     stage("researching")
-    research = _call_provider_with_language(
-        research_provider.research,
-        niche,
-        platform,
-        language=language,
-    )
-    research = normalize_strings(research)
-    research["language"] = language
+    research_agents = ("trend_scout", "competitor_analyzer", "topic_ranker")
+    research_started = {agent_id: start_agent(agent_id) for agent_id in research_agents}
+    try:
+        research = _call_provider_with_language(
+            research_provider.research,
+            niche,
+            platform,
+            language=language,
+        )
+        research = normalize_strings(research)
+        if not isinstance(research, dict):
+            raise ProductionError("Trend research must return a JSON object")
+        research["trending_angles"] = research.get("trending_angles") or []
+        research["competitor_analysis"] = research.get("competitor_analysis") or {
+            "winning_hook_patterns": [],
+            "avoid_cliches": [],
+        }
+        research["language"] = language
+    except Exception:
+        for agent_id, started in research_started.items():
+            finish_agent(agent_id, started, "failed")
+        raise
+    for agent_id, started in research_started.items():
+        finish_agent(agent_id, started)
     log.info("production_stage stage=researching event=done")
     if on_step is not None:
         on_step("researching_done")
@@ -269,39 +407,93 @@ def run_production(
     for attempt in range(3):
         if on_step is not None:
             on_step("scripting_progress")
-        script = _call_provider_with_language(
-            script_provider.create_script,
-            selected_topic,
-            platform,
-            research,
-            language=language,
-        )
-        script = normalize_strings(script)
-        script["language"] = language
-        hook = script.get("hook")
-        hook_score = hook_scorer(hook if isinstance(hook, str) else "") if hook_scorer else 100
+        hook_writer_started = start_agent("hook_writer")
+        architect_started = start_agent("script_architect")
+        try:
+            script = _call_provider_with_language(
+                script_provider.create_script,
+                selected_topic,
+                platform,
+                research,
+                language=language,
+            )
+            script = normalize_strings(script)
+            script["language"] = language
+        except Exception:
+            finish_agent("hook_writer", hook_writer_started, "failed")
+            finish_agent("script_architect", architect_started, "failed")
+            raise
+        finish_agent("hook_writer", hook_writer_started)
+        finish_agent("script_architect", architect_started)
+
+        optimizer_started = start_agent("retention_optimizer")
+        raw_candidates = script.get("hook_candidates")
+        hook_candidates = []
+        if isinstance(raw_candidates, list):
+            for candidate in raw_candidates:
+                if isinstance(candidate, str) and candidate.strip():
+                    normalized = normalize_text(candidate.strip())
+                    if normalized not in hook_candidates:
+                        hook_candidates.append(normalized)
+        fallback_hook = script.get("hook")
+        if isinstance(fallback_hook, str) and fallback_hook.strip() and fallback_hook not in hook_candidates:
+            hook_candidates.insert(0, normalize_text(fallback_hook.strip()))
+        hook_candidates = hook_candidates[:3]
+        if not hook_candidates:
+            hook_candidates = [""]
+        scored_hooks = [
+            (hook_scorer(candidate) if hook_scorer else 100, candidate)
+            for candidate in hook_candidates
+        ]
+        hook_score, hook = max(scored_hooks, key=lambda candidate: candidate[0])
+        script["hook"] = hook
+        script["hook_candidates"] = hook_candidates
+        script["seo_title"] = script.get("seo_title") or script.get("title", "")
+        finish_agent("retention_optimizer", optimizer_started)
         retries_used = attempt
         if hook_score >= 70:
             break
     else:
-        raise HookValidationError(hook_score, retries_used)
+        report_agent(
+            "retention_optimizer",
+            "failed",
+            detail=f"Best hook score {hook_score} remained below threshold 70 after {retries_used} retries",
+        )
+        raise HookValidationError(hook_score, retries_used, agent_trace)
     log.info("production_stage stage=scripting event=done")
     if on_step is not None:
         on_step("scripting_done")
     media_stage = "rendering" if not dry_run else "simulating_media"
     stage(media_stage)
     if isinstance(media_producer, ConfiguredMediaProducer):
-        media = media_producer.render_and_upload(script, uploader, on_step=on_step)
+        render_parameters = inspect.signature(media_producer.render_and_upload).parameters.values()
+        supports_agent_trace = any(
+            parameter.name == "on_agent" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in render_parameters
+        )
+        render_options = {"on_step": on_step}
+        if supports_agent_trace:
+            render_options["on_agent"] = on_agent
+        media = media_producer.render_and_upload(script, uploader, **render_options)
     else:
+        for agent_id in (
+            "voiceover_producer",
+            "caption_sync",
+            "scene_director",
+            "brand_compositor",
+        ):
+            report_agent(agent_id, "skipped", detail="Media generation is simulated by this producer")
         media = media_producer.render_and_upload(script, uploader)
     log.info("production_stage stage=%s event=done", media_stage)
     media_url = _validate_public_mp4_url(media.get("media_url"))
     return {
         "selected_topic": selected_topic,
         "angle_summary": research["angle_summary"],
+        "research": research,
         "script": script,
         "hook_score": hook_score,
         "retries_used": retries_used,
+        "agent_trace": [dict(entry) for entry in agent_trace],
         "media": media,
         "media_url": media_url,
     }

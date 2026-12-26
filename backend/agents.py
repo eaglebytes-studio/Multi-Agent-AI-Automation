@@ -17,7 +17,9 @@ log = logging.getLogger("agents")
 
 SCRIPT_SHAPE = (
     'Reply with one JSON object only. Include "title" (SEO title under 40 characters), '
-    '"hook" (spoken 0-3 second hook, no more than 12 words, that opens a specific curiosity loop), '
+    '"seo_title" (search-friendly title under 40 characters), '
+    '"hook_candidates" (array of exactly 3 distinct spoken hooks, each no more than 12 words), '
+    '"hook" (the strongest 0-3 second hook, no more than 12 words, that opens a specific curiosity loop), '
     '"voiceover" (80-110 words, written as a loopable short-form narration), '
     '"scenes" (array of objects with "visual" (specific vertical 9:16 B-roll prompt), '
     '"voiceover" (scene narration), and "on_screen_caption" (brief readable text)), '
@@ -255,6 +257,23 @@ def parse_script(text: str) -> dict:
         warnings.append("hook_truncated")
     script["hook"] = hook
     script["hook_duration_seconds"] = 3
+    raw_hook_candidates = script.get("hook_candidates")
+    hook_candidates = []
+    if isinstance(raw_hook_candidates, list):
+        for candidate in raw_hook_candidates:
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            normalized_candidate = " ".join(candidate.split())
+            normalized_candidate = " ".join(normalized_candidate.split()[:12])
+            if normalized_candidate not in hook_candidates:
+                hook_candidates.append(normalized_candidate)
+    if hook not in hook_candidates:
+        hook_candidates.insert(0, hook)
+    script["hook_candidates"] = hook_candidates[:3]
+    seo_title = script.get("seo_title")
+    if not isinstance(seo_title, str) or not seo_title.strip():
+        seo_title = title
+    script["seo_title"] = " ".join(seo_title.split())[:39].rstrip()
 
     voiceover = script.get("voiceover")
     if not isinstance(voiceover, str) or not voiceover.strip():
@@ -483,6 +502,9 @@ def content_script(
     prompt = (
         f"Create a faceless vertical short-form video package about: {topic}\nTarget platform: {platform}\n"
         f"Write all audience-facing content in {language}.\n"
+        "Act as three coordinated logical roles in one fast JSON pass: hook_writer drafts three "
+        "distinct candidate hooks; script_architect builds the scene-by-scene narration and CTA; "
+        "retention_optimizer selects a strong, factual hook and supplies SEO metadata. "
         "Use a curiosity-led hook that can be spoken in about 3 seconds. Keep all visual prompts "
         "suitable for 9:16 framing and loop the final narration back to its opening. "
         "Use reference videos only to learn high-level hook structure and pacing. Do not copy titles, "

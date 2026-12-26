@@ -551,6 +551,38 @@ def _run_production_job(job_id: int) -> None:
         publish_at = job.publish_at
 
     current_stage = {"name": "researching"}
+    agent_trace = production_pipeline.initial_agent_trace()
+    agent_trace_by_id = {entry["agent_id"]: entry for entry in agent_trace}
+    agent_started_at = {}
+
+    def update_agent_trace(
+        agent_id: str,
+        status: str,
+        latency_ms: int | None = None,
+        detail: str | None = None,
+    ) -> None:
+        entry = agent_trace_by_id.get(agent_id)
+        if entry is None:
+            log.error("production_job job_id=%s unknown_agent_id=%s", job_id, agent_id)
+            return
+        entry["status"] = status
+        if latency_ms is not None:
+            entry["latency_ms"] = max(0, int(latency_ms))
+        if detail:
+            entry["detail"] = detail
+        if status == "running":
+            agent_started_at[agent_id] = time.monotonic()
+        else:
+            agent_started_at.pop(agent_id, None)
+        _update_production_job(
+            job_id,
+            result_json={"agent_trace": [dict(item) for item in agent_trace]},
+        )
+
+    def finish_unstarted_agents(detail: str) -> None:
+        for item in agent_trace:
+            if item["status"] == "pending":
+                update_agent_trace(item["agent_id"], "skipped", detail=detail)
 
     def mark_progress(event: str, *, status: str | None = None) -> None:
         stage_name, separator, event_name = event.rpartition("_")
@@ -565,6 +597,13 @@ def _run_production_job(job_id: int) -> None:
                 event_name,
                 agents.N8N_TIMEOUT.read,
             )
+            agent_id = "publish_dispatcher"
+            if event_name == "start":
+                update_agent_trace(agent_id, "running")
+            elif event_name == "done":
+                started = agent_started_at.get(agent_id)
+                elapsed = round((time.monotonic() - started) * 1000) if started is not None else 0
+                update_agent_trace(agent_id, "completed", elapsed)
         else:
             log.info(
                 "production_stage job_id=%s stage=%s event=%s",
@@ -572,7 +611,7 @@ def _run_production_job(job_id: int) -> None:
                 stage_name,
                 event_name,
             )
-        updates = {"current_stage": stage_name}
+        updates = {"current_stage": "ffmpeg" if stage_name == "caption_sync" else stage_name}
         if status:
             updates["status"] = status
         _update_production_job(job_id, **updates)
@@ -588,7 +627,7 @@ def _run_production_job(job_id: int) -> None:
 
     def mark_production_progress(event: str) -> None:
         stage_name = event.rpartition("_")[0]
-        media_stages = {"tts", "visuals", "ffmpeg", "upload"}
+        media_stages = {"tts", "visuals", "caption_sync", "ffmpeg", "upload"}
         mark_progress(event, status="rendering" if stage_name in media_stages else None)
 
     try:
@@ -600,10 +639,12 @@ def _run_production_job(job_id: int) -> None:
             on_stage=mark_pipeline_stage,
             hook_scorer=_score_hook,
             on_step=mark_production_progress,
+            on_agent=update_agent_trace,
         )
         result = {
             "selected_topic": production["selected_topic"],
             "angle_summary": production["angle_summary"],
+            "research": production["research"],
             "hook_score": production["hook_score"],
             "retries_used": production["retries_used"],
             "media": production["media"],
@@ -624,7 +665,25 @@ def _run_production_job(job_id: int) -> None:
                 on_step=lambda event: mark_progress(event, status="rendering"),
             )
         )
+        if dry_run:
+            update_agent_trace(
+                "publish_dispatcher",
+                "skipped",
+                detail="Dry-run is enabled; publishing was not attempted",
+            )
+        elif agent_trace_by_id["publish_dispatcher"]["status"] == "pending":
+            update_agent_trace(
+                "publish_dispatcher",
+                "skipped",
+                detail=handoff.get("dispatch_reason") or "No publish dispatch was performed",
+            )
+        update_agent_trace(
+            "analytics_tracker",
+            "skipped",
+            detail="No verified platform analytics were returned",
+        )
         result["handoff"] = handoff
+        result["agent_trace"] = [dict(item) for item in agent_trace]
         _update_production_job(
             job_id,
             status="completed",
@@ -638,12 +697,17 @@ def _run_production_job(job_id: int) -> None:
         )
     except production_pipeline.HookValidationError as exc:
         log.warning("production_job job_id=%s stage=scripting event=hook_failed", job_id)
+        finish_unstarted_agents("Not reached because hook quality validation failed")
         _update_production_job(
             job_id,
             status="hook_failed",
             current_stage="failed",
             error_message=f"scripting failed: {str(exc)}",
-            result_json={"hook_score": exc.hook_score, "retries_used": exc.retries_used},
+            result_json={
+                "hook_score": exc.hook_score,
+                "retries_used": exc.retries_used,
+                "agent_trace": [dict(item) for item in agent_trace],
+            },
         )
     except Exception as exc:
         stage = getattr(exc, "stage", None) or current_stage["name"]
@@ -677,11 +741,28 @@ def _run_production_job(job_id: int) -> None:
             stage,
             type(exc).__name__,
         )
+        for item in agent_trace:
+            if item["status"] == "running":
+                started = agent_started_at.get(item["agent_id"])
+                elapsed = round((time.monotonic() - started) * 1000) if started is not None else item["latency_ms"]
+                update_agent_trace(
+                    item["agent_id"],
+                    "failed",
+                    elapsed,
+                    f"{stage} stage failed",
+                )
+            elif item["status"] == "pending":
+                update_agent_trace(
+                    item["agent_id"],
+                    "skipped",
+                    detail=f"Not reached because {stage} failed",
+                )
         _update_production_job(
             job_id,
             status="failed",
             current_stage="failed",
             error_message=error_message,
+            result_json={"agent_trace": [dict(item) for item in agent_trace]},
         )
 
 
@@ -881,6 +962,7 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks):
             current_stage="researching",
             stage_updated_at=utcnow(),
             publish_at=_naive_utc(data.publish_at),
+            result_json={"agent_trace": production_pipeline.initial_agent_trace()},
         )
         db.add(job)
         try:
