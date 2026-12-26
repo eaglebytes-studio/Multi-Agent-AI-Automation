@@ -148,6 +148,21 @@ const STACK_REFERENCES = [
   ['YouTube API v3', 'https://developers.google.com/youtube/v3'],
   ['Vercel', 'https://vercel.com/docs'],
 ];
+const STUDIO_NAV_ITEMS = [
+  { id: 'dashboard', label: 'Dashboard', icon: 'grid', target: 'studio-dashboard' },
+  { id: 'automation', label: 'Automation', icon: 'sparkles', target: 'studio-form' },
+  { id: 'workflows', label: 'Active Workflows', icon: 'workflow', target: 'production-workflow' },
+  { id: 'agents', label: 'AI Agents', icon: 'users', target: 'production-workflow' },
+  { id: 'logs', label: 'Execution Logs', icon: 'activity', target: 'studio-preview' },
+  { id: 'integrations', label: 'Integrations', icon: 'plug', target: 'production-readiness' },
+  { id: 'settings', label: 'Settings', icon: 'settings' },
+];
+const STUDIO_DOCK_ITEMS = [
+  { label: 'Canvas', target: 'production-workflow', icon: 'layers' },
+  { label: 'Studio Form', target: 'studio-form', icon: 'sparkles' },
+  { label: 'Preview', target: 'studio-preview', icon: 'play' },
+  { label: 'Metrics', target: 'studio-metrics', icon: 'chart' },
+];
 
 class ApiError extends Error {
   constructor(message, status, data) {
@@ -262,15 +277,26 @@ function Icon({ name, size = 18 }) {
     arrow: <><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></>,
     refresh: <><path d="M20 7v5h-5" /><path d="M4 17v-5h5" /><path d="M5.6 9a7 7 0 0 1 11.6-2L20 12M4 12l2.8 5a7 7 0 0 0 11.6-2" /></>,
     close: <><path d="m18 6-12 12M6 6l12 12" /></>,
+    grid: <><rect x="3" y="3" width="8" height="8" rx="1.5" /><rect x="13" y="3" width="8" height="5" rx="1.5" /><rect x="13" y="10" width="8" height="11" rx="1.5" /><rect x="3" y="13" width="8" height="8" rx="1.5" /></>,
+    workflow: <><circle cx="5" cy="6" r="2" /><circle cx="19" cy="6" r="2" /><circle cx="12" cy="18" r="2" /><path d="M7 6h5a4 4 0 0 1 4 4v1m2-3v3a4 4 0 0 1-4 4h-2" /></>,
+    users: <><path d="M16 21v-2a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v2" /><circle cx="9.5" cy="7" r="4" /><path d="M20 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" /></>,
+    activity: <><path d="M3 12h4l3-8 4 16 3-8h4" /></>,
+    plug: <><path d="M8 3v4m8-4v4M6 7h12v4a6 6 0 0 1-6 6v4m0-4a6 6 0 0 1-6-6V7Z" /></>,
+    panel: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M9 4v16m6-11 2 2-2 2" /></>,
+    plus: <><path d="M12 5v14m-7-7h14" /></>,
   };
   return <svg {...common}>{paths[name] || paths.sparkles}</svg>;
 }
 
 function BrandLogo({ className = '' }) {
-  const [unavailable, setUnavailable] = useState(false);
-  return unavailable
-    ? <span className={`${className} brand-logo-fallback`} aria-label="Eaglebytes">E</span>
-    : <img className={className} src="/eaglebytes-logo-dark.png" alt="Eaglebytes" onError={() => setUnavailable(true)} />;
+  return (
+    <svg className={className} viewBox="0 0 32 32" role="img" aria-label="Eaglebytes">
+      <path d="M2.5 6h10.2l7.2 6.1-3.8 3.7-5.8-4.6H5.7L2.5 6Z" fill="#fff" />
+      <path d="M29.5 6H19.3l-7.2 6.1 3.8 3.7 5.8-4.6h4.6L29.5 6Z" fill="#F97316" />
+      <path d="m9.2 16.4 6.8 1.7 6.8-1.7L16 26l-6.8-9.6Z" fill="#fff" />
+      <path d="m12.2 20.6 3.8 5.4 3.8-5.4-3.8 1-3.8-1Z" fill="#F97316" />
+    </svg>
+  );
 }
 
 function ProductionWorkflow({ job }) {
@@ -307,7 +333,7 @@ function ProductionWorkflow({ job }) {
   }, [job?.job_id, runningNode?.id]);
 
   return (
-    <section className="panel workflow-panel" aria-labelledby="workflow-heading">
+    <section id="production-workflow" className="panel workflow-panel" aria-labelledby="workflow-heading">
       <div className="section-heading">
         <div><p className="eyebrow">PRODUCTION PIPELINE</p><h2 id="workflow-heading">12 connected agents</h2></div>
         <span className="agent-workflow-legend"><i />10 AI Agents · 2 Media Workers · 12 Connected Nodes</span>
@@ -688,6 +714,10 @@ function MetricCard({ label, value, prefix = '', decimals = 0 }) {
 function CompactStudio() {
   const [token, setToken] = useState(readToken);
   const [health, setHealth] = useState('waking');
+  const [sidebarExpanded, setSidebarExpanded] = useState(
+    () => window.matchMedia?.('(min-width: 900px)').matches ?? true,
+  );
+  const [activeNav, setActiveNav] = useState('dashboard');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [metricsOpen, setMetricsOpen] = useState(false);
   const [productionStatus, setProductionStatus] = useState(null);
@@ -703,6 +733,23 @@ function CompactStudio() {
   const [loadError, setLoadError] = useState('');
   const [missing, setMissing] = useState([]);
   const [stats, setStats] = useState(EMPTY_STATS);
+
+  function scrollToSection(target) {
+    document.getElementById(target)?.scrollIntoView({
+      behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      block: 'start',
+    });
+  }
+
+  function navigateSidebar(item) {
+    setActiveNav(item.id);
+    if (item.id === 'settings') {
+      setSettingsOpen(true);
+    } else if (item.target) {
+      scrollToSection(item.target);
+    }
+    if (window.matchMedia?.('(max-width: 900px)').matches) setSidebarExpanded(false);
+  }
 
   const load = useCallback(async () => {
     try {
@@ -855,12 +902,48 @@ function CompactStudio() {
   const hookScore = job?.hook_score ?? job?.result?.hook_score;
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <a className="brand" href="#" aria-label="Eaglebytes Studio home"><BrandLogo className="brand-logo" /><span className="brand-copy"><strong>Eaglebytes</strong><small>VIDEO STUDIO</small></span></a>
-        <div className="topbar-right"><HealthPill status={health} onRefresh={checkHealth} /><button className="settings-button" type="button" onClick={() => setSettingsOpen(true)}><Icon name="settings" size={16} /><span>Settings</span></button></div>
-      </header>
-      <main className="dashboard studio-dashboard">
+    <div className={`flowforge-shell ${sidebarExpanded ? 'sidebar-expanded' : 'sidebar-collapsed'}`}>
+      <aside className="studio-sidebar" aria-label="Studio navigation">
+        <div className="sidebar-brand-row">
+          <a className="brand" href="#studio-dashboard" aria-label="Eaglebytes Video Studio dashboard">
+            <BrandLogo className="brand-logo" />
+            <span className="brand-copy"><strong><span>Eagle</span><em>bytes</em></strong><small>VIDEO STUDIO</small></span>
+          </a>
+          <button className="sidebar-collapse" type="button" onClick={() => setSidebarExpanded((expanded) => !expanded)} aria-label={sidebarExpanded ? 'Collapse sidebar' : 'Expand sidebar'} aria-expanded={sidebarExpanded} title={sidebarExpanded ? 'Collapse sidebar' : 'Expand sidebar'}><Icon name="panel" size={16} /></button>
+        </div>
+        <span className="sidebar-section-label">WORKSPACE</span>
+        <nav className="sidebar-navigation">
+          {STUDIO_NAV_ITEMS.map((item) => (
+            <button
+              className={`sidebar-nav-item ${activeNav === item.id ? 'is-active' : ''}`}
+              key={item.id}
+              type="button"
+              onClick={() => navigateSidebar(item)}
+              aria-current={activeNav === item.id ? 'page' : undefined}
+              aria-label={item.label}
+              title={item.label}
+            >
+              <Icon name={item.icon} size={17} />
+              <span>{item.label}</span>
+            </button>
+          ))}
+        </nav>
+        <div className="sidebar-footer"><i />{viewMode ? 'PUBLIC SHOWCASE' : 'WORKSPACE READY'}</div>
+      </aside>
+      {sidebarExpanded && <button className="sidebar-backdrop" type="button" aria-label="Close navigation" onClick={() => setSidebarExpanded(false)} />}
+      <div className="app-shell">
+        <header className="topbar">
+          <div className="workspace-title"><small>VIDEO FACTORY / WORKSPACE</small><strong>Your production studio</strong></div>
+          <div className="topbar-right">
+            <HealthPill status={health} onRefresh={checkHealth} />
+            <div className="topbar-actions">
+              <button className="topbar-action topbar-action-primary" type="button" onClick={() => { setActiveNav('automation'); scrollToSection('studio-form'); }}><Icon name="plus" size={15} /><span>New Short</span></button>
+              <button className="topbar-action" type="button" onClick={() => { setDryRun(true); setActiveNav('automation'); scrollToSection('studio-form'); }}><Icon name="play" size={14} /><span>Dry Run Test</span></button>
+              <button className="topbar-action topbar-settings" type="button" onClick={() => { setActiveNav('settings'); setSettingsOpen(true); }}><Icon name="settings" size={15} /><span>Settings</span></button>
+            </div>
+          </div>
+        </header>
+        <main id="studio-dashboard" className="dashboard studio-dashboard">
         <section className="studio-hero">
           <div><p className="eyebrow">EAGLEBYTES · AI VIDEO FACTORY</p><h1>Make ideas <span>move.</span></h1><p>From a sharp hook to a branded short, in one connected workflow.</p></div>
           <div className="hero-status"><span className="hero-orbit"><Icon name="sparkles" size={20} /></span><span><strong>Creative studio</strong><small>One pipeline. Ready when you are.</small></span></div>
@@ -887,7 +970,7 @@ function CompactStudio() {
             : <button type="button" onClick={() => { setJob(SHOWCASE_JOB); setError(''); }}>View sample job</button>}
         </div>
         <ProductionWorkflow job={job} />
-        <section className="metrics-strip" aria-label="Production metrics">
+        <section id="studio-metrics" className="metrics-strip" aria-label="Production metrics">
           <MetricCard label="Jobs" value={stats.jobs} />
           <MetricCard label="Published" value={stats.published} />
           <MetricCard label="Views" value={stats.views} />
@@ -897,9 +980,9 @@ function CompactStudio() {
         </section>
         <p className="metrics-sync-note">Verified results sync via webhook or authenticated metrics update.</p>
         <section className="studio-workspace">
-          <article className="panel studio-form-panel">
+          <article id="studio-form" className="panel studio-form-panel">
             <div className="section-heading"><div><p className="eyebrow">CREATE</p><h2>Create branded short</h2></div><span className={`production-mode ${dryRun ? 'mode-dry-run' : 'mode-live'}`}><i />{dryRun ? 'DRY RUN' : 'LIVE'}</span></div>
-            <ProductionReadiness status={productionStatus} platform={platform} />
+            <div id="production-readiness"><ProductionReadiness status={productionStatus} platform={platform} /></div>
             <form className="production-form" onSubmit={produce}>
               <label className="form-field production-niche"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={3} placeholder="e.g. beginner home gardening" required /><span className="character-count">{niche.length}/1000</span></label>
               <div className="studio-form-row">
@@ -912,7 +995,7 @@ function CompactStudio() {
               <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
             </form>
           </article>
-          <article className="panel preview-panel">
+          <article id="studio-preview" className="panel preview-panel">
             <div className="section-heading"><div><p className="eyebrow">{job?.is_showcase ? 'PUBLIC SHOWCASE' : 'LIVE OUTPUT'}</p><h2>{job ? job.is_showcase ? 'Sample completed job' : `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.is_showcase ? 'illustrative sample' : job.status.replace('_', ' ')}</span>}</div>
             {job && <ProductionStageTracker job={job} />}
             <div className="video-preview-frame">
@@ -937,7 +1020,13 @@ function CompactStudio() {
           </article>
         </section>
         <footer className="dashboard-footer"><span><BrandLogo className="footer-logo" /> Eaglebytes Video Studio</span><span>Make ideas move.</span></footer>
-      </main>
+        </main>
+        <nav className="studio-dock" aria-label="Quick navigation">
+          {STUDIO_DOCK_ITEMS.map((item) => (
+            <button key={item.target} type="button" onClick={() => scrollToSection(item.target)}><Icon name={item.icon} size={15} /><span>{item.label}</span></button>
+          ))}
+        </nav>
+      </div>
       {settingsOpen && <SettingsModal token={token} onClose={() => setSettingsOpen(false)} onSave={saveToken} />}
       {metricsOpen && job && <MetricUpdateModal job={job} token={token} onClose={() => setMetricsOpen(false)} onSave={saveMetrics} onUnauthorized={() => { setMetricsOpen(false); setViewMode(true); setError('Reconnect your access token to update metrics.'); }} />}
     </div>

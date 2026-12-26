@@ -828,3 +828,123 @@ select.text-input option { background: #18181b; color: #f4f4f5; }
   .view-inline { align-items: flex-start; }
   .preview-meta { flex-wrap: wrap; justify-content: flex-start; }
 }
+
+.flowforge-shell {
+  display: grid;
+  min-height: 100vh;
+  grid-template-columns: 248px minmax(0, 1fr);
+  transition: grid-template-columns .22s ease;
+}
+.flowforge-shell.sidebar-collapsed { grid-template-columns: 76px minmax(0, 1fr); }
+.flowforge-shell .app-shell { min-width: 0; }
+.studio-sidebar {
+  position: sticky;
+  z-index: 30;
+  top: 0;
+  display: flex;
+  height: 100vh;
+  min-width: 0;
+  flex-direction: column;
+  border-right: 1px solid rgba(161, 161, 170, .11);
+  padding: 17px 12px 13px;
+  background: rgba(13, 14, 20, .96);
+}
+.sidebar-brand-row { display: flex; min-height: 43px; align-items: center; justify-content: space-between; gap: 7px; padding: 0 4px; }
+.sidebar-brand-row .brand { min-width: 0; gap: 9px; }
+.flowforge-shell .brand-logo { display: block; width: 32px; height: 32px; flex: 0 0 auto; overflow: visible; border: 0; border-radius: 0; padding: 1px; background: none; box-shadow: none; }
+.flowforge-shell .brand-copy { gap: 3px; white-space: nowrap; }
+.flowforge-shell .brand-copy strong { font-size: 15px; }
+.flowforge-shell .brand-copy strong span { color: #fff; }
+.flowforge-shell .brand-copy strong em { color: #F97316; font-style: normal; }
+.flowforge-shell .brand-copy small { color: #8a8b96; font-size: 7px; letter-spacing: .16em; }
+.sidebar-collapse { display: grid; width: 29px; height: 29px; flex: 0 0 auto; place-items: center; border: 1px solid transparent; border-radius: 7px; background: transparent; color: #898b98; cursor: pointer; transition: .18s ease; }
+.sidebar-collapse:hover { border-color: var(--line); background: rgba(255,255,255,.04); color: #e4e4e7; }
+.flowforge-shell.sidebar-expanded .sidebar-collapse svg { transform: rotate(180deg); }
+.sidebar-section-label { margin: 30px 9px 10px; color: #666a78; font-family: var(--mono); font-size: 8px; letter-spacing: .13em; }
+.sidebar-navigation { display: grid; gap: 4px; }
+.sidebar-nav-item { display: flex; width: 100%; min-height: 39px; align-items: center; gap: 11px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; background: transparent; color: #9a9ca8; text-align: left; font-size: 11px; white-space: nowrap; cursor: pointer; transition: color .18s ease, background .18s ease, border-color .18s ease; }
+.sidebar-nav-item > svg { flex: 0 0 auto; color: #777a87; }
+.sidebar-nav-item:hover { background: rgba(255,255,255,.035); color: #f4f4f5; }
+.sidebar-nav-item:hover > svg { color: #c4b5fd; }
+.sidebar-nav-item.is-active { border-color: rgba(167,139,250,.15); background: linear-gradient(90deg, rgba(139,92,246,.13), rgba(139,92,246,.045)); color: #e8e2ff; }
+.sidebar-nav-item.is-active > svg { color: #c4b5fd; }
+.sidebar-footer { display: flex; align-items: center; gap: 8px; margin-top: auto; border-top: 1px solid rgba(161,161,170,.1); padding: 14px 8px 3px; color: #767986; font-family: var(--mono); font-size: 7px; letter-spacing: .07em; white-space: nowrap; }
+.sidebar-footer i { width: 6px; height: 6px; flex: 0 0 auto; border-radius: 50%; background: #6ee7b7; box-shadow: 0 0 9px rgba(110,231,183,.55); }
+.sidebar-backdrop { display: none; }
+.flowforge-shell .topbar { min-height: 72px; padding: 0 28px; }
+.workspace-title { display: grid; gap: 4px; }
+.workspace-title small { color: #777986; font-family: var(--mono); font-size: 8px; letter-spacing: .1em; }
+.workspace-title strong { color: #f4f4f5; font-family: var(--display); font-size: 15px; font-weight: 700; letter-spacing: -.025em; }
+.flowforge-shell .topbar-right { gap: 15px; }
+.topbar-actions { display: flex; align-items: center; gap: 7px; }
+.topbar-action { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 7px; border: 1px solid rgba(161,161,170,.16); border-radius: 8px; padding: 0 10px; background: rgba(24,24,27,.75); color: #c4c4cc; font-size: 10px; cursor: pointer; transition: border-color .18s ease, background .18s ease, color .18s ease; }
+.topbar-action:hover { border-color: rgba(167,139,250,.36); background: rgba(139,92,246,.09); color: #fff; }
+.topbar-action svg { color: #a7a9b5; }
+.topbar-action-primary { border-color: rgba(249,115,22,.35); background: linear-gradient(120deg, rgba(234,88,12,.2), rgba(249,115,22,.09)); color: #ffdec8; }
+.topbar-action-primary svg { color: #fb923c; }
+.topbar-action-primary:hover { border-color: rgba(249,115,22,.62); background: rgba(234,88,12,.2); }
+.flowforge-shell .dashboard { width: min(1440px, calc(100% - 56px)); padding: 32px 0 94px; }
+.flowforge-shell .hero { min-height: 150px; }
+.flowforge-shell #studio-dashboard,
+.flowforge-shell #production-workflow,
+.flowforge-shell #studio-metrics,
+.flowforge-shell #studio-form,
+.flowforge-shell #studio-preview,
+.flowforge-shell #production-readiness { scroll-margin-top: 88px; }
+.flowforge-shell .studio-dock { position: fixed; z-index: 25; right: 50%; bottom: 15px; display: flex; min-height: 47px; align-items: center; gap: 4px; transform: translateX(50%); border: 1px solid rgba(161,161,170,.17); border-radius: 12px; padding: 5px; background: rgba(20,21,29,.9); box-shadow: 0 12px 38px rgba(0,0,0,.38), inset 0 1px rgba(255,255,255,.04); backdrop-filter: blur(18px); }
+.studio-dock button { display: inline-flex; min-width: 93px; min-height: 35px; align-items: center; justify-content: center; gap: 7px; border: 1px solid transparent; border-radius: 8px; padding: 0 10px; background: transparent; color: #a5a6b0; font-size: 9px; cursor: pointer; transition: .18s ease; }
+.studio-dock button:hover { border-color: rgba(167,139,250,.16); background: rgba(139,92,246,.1); color: #eee9ff; }
+.studio-dock button svg { color: #a78bfa; }
+
+@media (max-width: 900px) {
+  .flowforge-shell { grid-template-columns: 76px minmax(0, 1fr); }
+  .flowforge-shell.sidebar-expanded { grid-template-columns: 76px minmax(0, 1fr); }
+  .studio-sidebar { padding-right: 9px; padding-left: 9px; }
+  .sidebar-brand-row { justify-content: space-between; gap: 0; padding: 0; }
+  .sidebar-brand-row .brand-copy { display: none; }
+  .flowforge-shell.sidebar-collapsed .sidebar-collapse { display: grid; width: 23px; height: 27px; }
+  .flowforge-shell.sidebar-collapsed .brand-logo { width: 28px; height: 28px; }
+  .sidebar-brand-row .brand { justify-content: center; }
+  .sidebar-section-label { overflow: hidden; margin: 25px 0 10px; font-size: 0; }
+  .sidebar-section-label::before { display: block; width: 22px; height: 1px; margin: 0 auto; background: rgba(161,161,170,.14); content: ''; }
+  .sidebar-nav-item { justify-content: center; gap: 0; padding: 0; }
+  .sidebar-nav-item > span, .sidebar-footer { display: none; }
+  .sidebar-backdrop { position: fixed; z-index: 35; inset: 0; display: block; border: 0; background: rgba(0,0,0,.52); }
+  .flowforge-shell.sidebar-expanded .studio-sidebar { position: fixed; z-index: 40; left: 0; width: 246px; padding: 17px 12px 13px; box-shadow: 18px 0 42px rgba(0,0,0,.35); }
+  .flowforge-shell.sidebar-expanded .sidebar-brand-row { justify-content: space-between; padding: 0 4px; }
+  .flowforge-shell.sidebar-expanded .sidebar-brand-row .brand-copy { display: grid; }
+  .flowforge-shell.sidebar-expanded .sidebar-collapse { display: grid; }
+  .flowforge-shell.sidebar-expanded .sidebar-section-label { margin: 30px 9px 10px; font-size: 8px; }
+  .flowforge-shell.sidebar-expanded .sidebar-section-label::before { display: none; }
+  .flowforge-shell.sidebar-expanded .sidebar-nav-item { justify-content: flex-start; gap: 11px; padding: 0 10px; }
+  .flowforge-shell.sidebar-expanded .sidebar-nav-item > span, .flowforge-shell.sidebar-expanded .sidebar-footer { display: flex; }
+  .flowforge-shell .topbar { padding-right: 18px; padding-left: 18px; }
+  .flowforge-shell .dashboard { width: min(1440px, calc(100% - 36px)); }
+}
+@media (max-width: 650px) {
+  .flowforge-shell .topbar { min-height: 65px; padding: 0 12px; }
+  .workspace-title small { font-size: 7px; }
+  .workspace-title strong { font-size: 12px; }
+  .flowforge-shell .topbar-right { gap: 7px; }
+  .flowforge-shell .health-pill { min-height: 29px; gap: 6px; padding: 0 8px; font-size: 9px; }
+  .topbar-actions { gap: 4px; }
+  .topbar-action { min-height: 31px; gap: 5px; padding: 0 7px; font-size: 9px; }
+  .topbar-action:not(.topbar-action-primary) span { display: none; }
+  .flowforge-shell .dashboard { width: calc(100% - 24px); padding-top: 22px; padding-bottom: 84px; }
+  .flowforge-shell .hero { min-height: 130px; }
+  .studio-dock { bottom: 9px !important; width: calc(100% - 18px); justify-content: space-around; gap: 0 !important; }
+  .studio-dock button { min-width: 0; flex: 1; gap: 4px; padding: 0 4px; font-size: 8px; }
+  .studio-dock button svg { width: 14px; height: 14px; }
+  .flowforge-shell .dashboard-footer { padding-bottom: 4px; }
+}
+@media (max-width: 390px) {
+  .workspace-title small { display: none; }
+  .workspace-title strong { font-size: 11px; }
+  .flowforge-shell .health-pill { padding: 0 6px; font-size: 8px; }
+  .topbar-action-primary { width: 31px; padding: 0; }
+  .topbar-action-primary span { display: none; }
+  .studio-dock button { flex-direction: column; gap: 2px; font-size: 7px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .flowforge-shell, .studio-sidebar, .sidebar-nav-item, .topbar-action, .studio-dock button { transition: none; }
+}
