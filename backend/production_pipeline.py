@@ -198,8 +198,16 @@ class LiveScriptProvider:
     def create_script(self, topic: str, platform: str, research: dict) -> dict:
         video_context = dict(research.get("video_context") or {})
         existing_summary = video_context.get("grounded_summary", "")
+        prior_episodes = research.get("prior_episode_summaries") or []
+        continuity = ""
+        if research.get("narrative_mode") == "episode":
+            continuity = (
+                "\nEpisode-series continuity is required. Continue the premise and unresolved "
+                "thread from these prior episodes without repeating their scripts: "
+                f"{json.dumps(prior_episodes[-8:], ensure_ascii=False)}"
+            )
         video_context["grounded_summary"] = (
-            f"{existing_summary}\nResearch angle: {research['angle_summary']}"
+            f"{existing_summary}\nResearch angle: {research['angle_summary']}{continuity}"
         )
         return agents.content_script(
             topic,
@@ -279,11 +287,44 @@ class ConfiguredMediaProducer:
         *,
         on_step: Callable[[str], None] | None = None,
         on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
+        visual_style: str = "real_cinematic",
     ) -> dict:
         renderer = media_pipeline.ConfiguredMediaRenderer()
         return renderer.render_with_uploader(
             script,
             uploader,
+            on_step=on_step,
+            on_agent=on_agent,
+            visual_style=visual_style,
+        )
+
+
+class DryRunImageMediaProducer:
+    def render_and_upload(self, script: dict, uploader, **_options) -> dict:
+        return {
+            "status": "simulated_image",
+            "media_url": None,
+            "reason": "Dry run; no image was generated or uploaded.",
+            "dry_run": True,
+            "copy": script.get("caption", ""),
+            "hashtags": list(script.get("hashtags") or []),
+        }
+
+
+class ConfiguredImageMediaProducer:
+    def render_and_upload(
+        self,
+        script: dict,
+        uploader,
+        *,
+        visual_style: str = "real_cinematic",
+        on_step: Callable[[str], None] | None = None,
+        on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
+    ) -> dict:
+        return media_pipeline.render_image_with_uploader(
+            script,
+            uploader,
+            visual_style=visual_style,
             on_step=on_step,
             on_agent=on_agent,
         )
@@ -309,12 +350,27 @@ def _validate_public_mp4_url(value: object) -> str:
     return value
 
 
+def _validate_public_image_url(value: object) -> str:
+    if not isinstance(value, str):
+        raise ProductionError("Storage provider did not return an image URL")
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or not parsed.netloc or Path(parsed.path).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}:
+        raise ProductionError("Image production requires a direct public HTTPS image URL")
+    return value
+
+
 def run_production(
     niche: str,
     platform: str,
     *,
     dry_run: bool,
     language: str = "en-US",
+    post_type: str = "video",
+    visual_style: str = "real_cinematic",
+    narrative_mode: str = "single",
+    episode_summaries: list[dict] | None = None,
+    caption: str | None = None,
+    hashtags: list[str] | None = None,
     on_stage: Callable[[str], None] | None = None,
     hook_scorer: Callable[[str], int] | None = None,
     on_step: Callable[[str], None] | None = None,
@@ -333,8 +389,15 @@ def run_production(
         research_provider = MockResearchProvider() if dry_run else LiveResearchProvider()
     if script_provider is None:
         script_provider = MockScriptProvider() if dry_run else LiveScriptProvider()
+    if post_type not in {"video", "image"}:
+        raise ValueError("post_type must be video or image")
+    if visual_style not in {"real_cinematic", "cartoon"}:
+        raise ValueError("visual_style must be real_cinematic or cartoon")
     if media_producer is None:
-        media_producer = DryRunMediaProducer() if dry_run else ConfiguredMediaProducer()
+        if post_type == "image":
+            media_producer = DryRunImageMediaProducer() if dry_run else ConfiguredImageMediaProducer()
+        else:
+            media_producer = DryRunMediaProducer() if dry_run else ConfiguredMediaProducer()
     if uploader is None:
         uploader = storage_pipeline.get_uploader(dry_run=dry_run)
 
@@ -391,6 +454,8 @@ def run_production(
             "avoid_cliches": [],
         }
         research["language"] = language
+        research["narrative_mode"] = narrative_mode
+        research["prior_episode_summaries"] = list(episode_summaries or [])
     except Exception:
         for agent_id, started in research_started.items():
             finish_agent(agent_id, started, "failed")
@@ -419,6 +484,10 @@ def run_production(
             )
             script = normalize_strings(script)
             script["language"] = language
+            if caption is not None:
+                script["caption"] = normalize_text(caption)
+            if hashtags:
+                script["hashtags"] = list(hashtags)
         except Exception:
             finish_agent("hook_writer", hook_writer_started, "failed")
             finish_agent("script_architect", architect_started, "failed")
@@ -465,7 +534,30 @@ def run_production(
         on_step("scripting_done")
     media_stage = "rendering" if not dry_run else "simulating_media"
     stage(media_stage)
-    if isinstance(media_producer, ConfiguredMediaProducer):
+    if post_type == "image":
+        report_agent("voiceover_producer", "skipped", detail="Image posts do not generate voiceover")
+        report_agent("caption_sync", "completed", detail="Caption and hashtags were prepared for the image handoff")
+        render_parameters = inspect.signature(media_producer.render_and_upload).parameters.values()
+        render_options = {
+            "visual_style": visual_style,
+            "on_step": on_step,
+        }
+        if any(
+            parameter.name == "on_agent" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in render_parameters
+        ):
+            render_options["on_agent"] = on_agent
+        if any(
+            parameter.name == "visual_style" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in render_parameters
+        ):
+            media = media_producer.render_and_upload(script, uploader, **render_options)
+        else:
+            media = media_producer.render_and_upload(script, uploader)
+        for agent_id in ("scene_director", "brand_compositor"):
+            if trace_by_id[agent_id]["status"] == "pending":
+                report_agent(agent_id, "skipped", detail="Image rendering was not executed in dry-run mode")
+    elif isinstance(media_producer, ConfiguredMediaProducer):
         render_parameters = inspect.signature(media_producer.render_and_upload).parameters.values()
         supports_agent_trace = any(
             parameter.name == "on_agent" or parameter.kind == inspect.Parameter.VAR_KEYWORD
@@ -485,7 +577,13 @@ def run_production(
             report_agent(agent_id, "skipped", detail="Media generation is simulated by this producer")
         media = media_producer.render_and_upload(script, uploader)
     log.info("production_stage stage=%s event=done", media_stage)
-    media_url = _validate_public_mp4_url(media.get("media_url"))
+    media_url = (
+        _validate_public_image_url(media.get("media_url"))
+        if post_type == "image" and media.get("media_url") is not None
+        else _validate_public_mp4_url(media.get("media_url"))
+        if post_type == "video"
+        else None
+    )
     return {
         "selected_topic": selected_topic,
         "angle_summary": research["angle_summary"],
@@ -496,4 +594,7 @@ def run_production(
         "agent_trace": [dict(entry) for entry in agent_trace],
         "media": media,
         "media_url": media_url,
+        "post_type": post_type,
+        "visual_style": visual_style,
+        "narrative_mode": narrative_mode,
     }

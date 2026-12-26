@@ -98,6 +98,13 @@ class ProductionJob(Base):
     target_account_ids: Mapped[list[int]] = mapped_column(JSON, nullable=False, default=list, server_default=text("'[]'"))
     niche: Mapped[str] = mapped_column(Text, nullable=False)
     platform: Mapped[str] = mapped_column(String(40), nullable=False)
+    post_type: Mapped[str] = mapped_column(String(10), nullable=False, default="video", server_default=text("'video'"))
+    visual_style: Mapped[str] = mapped_column(String(32), nullable=False, default="real_cinematic", server_default=text("'real_cinematic'"))
+    narrative_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="single", server_default=text("'single'"))
+    series_id: Mapped[str | None] = mapped_column(String(128))
+    episode_number: Mapped[int | None] = mapped_column(Integer)
+    caption: Mapped[str | None] = mapped_column(Text)
+    hashtags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, server_default=text("'[]'"))
     language: Mapped[str] = mapped_column(String(10), nullable=False, default="en-US", server_default=text("'en-US'"))
     dry_run: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", server_default=text("'queued'"))
@@ -116,6 +123,28 @@ class ProductionJob(Base):
     publish_at: Mapped[datetime | None] = mapped_column(DateTime)
     result_json: Mapped[dict | None] = mapped_column(JSON)
     error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class ScheduledPost(Base):
+    __tablename__ = "scheduled_posts"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "idempotency_key", name="uq_scheduled_posts_tenant_idempotency"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    schedule_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    payload_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="scheduled", server_default=text("'scheduled'"))
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime)
+    last_job_id: Mapped[int | None] = mapped_column(Integer)
+    last_job_status: Mapped[str | None] = mapped_column(String(32))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    active_idempotency_key: Mapped[str | None] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow, onupdate=utcnow)
 
@@ -221,7 +250,7 @@ def ensure_tenant_schema(bind: Engine | None = None) -> None:
                                 f"{preparer.quote(constraint.name)} UNIQUE "
                                 f"({', '.join(preparer.quote(name) for name in column_names)})"
                             ))
-    for model in (AgentRun, ContentItem, PipelineRun, ProductionJob, ConnectedAccount, OAuthState):
+    for model in (AgentRun, ContentItem, PipelineRun, ProductionJob, ScheduledPost, ConnectedAccount, OAuthState):
         for index in model.__table__.indexes:
             index.create(target, checkfirst=True)
 
@@ -242,6 +271,13 @@ def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:
         "shares": (Integer(), "DEFAULT 0 NOT NULL"),
         "comments": (Integer(), "DEFAULT 0 NOT NULL"),
         "estimated_earnings_usd": (Float(), "DEFAULT 0 NOT NULL"),
+        "post_type": (String(10), "DEFAULT 'video' NOT NULL"),
+        "visual_style": (String(32), "DEFAULT 'real_cinematic' NOT NULL"),
+        "narrative_mode": (String(16), "DEFAULT 'single' NOT NULL"),
+        "series_id": (String(128), None),
+        "episode_number": (Integer(), None),
+        "caption": (Text(), None),
+        "hashtags": (JSON(), "DEFAULT '[]' NOT NULL"),
     }
     with target.begin() as connection:
         for name, (column_type, constraints) in additions.items():

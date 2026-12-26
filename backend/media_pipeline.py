@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Protocol
 
 import httpx
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
 import storage_pipeline
 from text_normalization import normalize_text
@@ -203,6 +204,16 @@ def visuals_are_configured() -> bool:
     return visual_provider() in {"http", "pexels", "unsplash"}
 
 
+def image_visual_provider() -> str | None:
+    if _has_env(VISUAL_REQUIRED_ENV):
+        return "http"
+    if pexels_is_configured():
+        return "pexels"
+    if unsplash_is_configured():
+        return "unsplash"
+    return None
+
+
 def video_gen_is_configured() -> bool:
     return _has_env(VIDEO_GEN_REQUIRED_ENV)
 
@@ -254,6 +265,128 @@ def _stock_photo_query(prompt: str) -> str:
             break
         query = candidate
     return query or "nature"
+
+
+def visual_style_prompt(prompt: str, visual_style: str, *, faceless: bool = True) -> str:
+    if visual_style not in {"real_cinematic", "cartoon"}:
+        raise MediaPipelineError("Unsupported visual style", stage="visuals")
+    framing = (
+        "Faceless vertical composition: show hands, objects, over-the-shoulder views from behind, "
+        "or environments; no visible face, no direct portrait, and no readable text."
+        if faceless
+        else "No readable text or logos."
+    )
+    if visual_style == "cartoon":
+        direction = (
+            "Create a polished 2D cartoon illustration with clean vector-like shapes, expressive "
+            "color blocking, smooth outlines, and a consistent illustrated style; do not use "
+            "photorealistic imagery."
+        )
+    else:
+        direction = (
+            "Create photorealistic real-world B-roll with cinematic natural lighting, realistic "
+            "materials, restrained depth of field, and documentary framing."
+        )
+    return f"Scene: {normalize_text(prompt)} Style direction: {direction} {framing}"
+
+
+def _image_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for font_path in (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"),
+        Path("C:/Windows/Fonts/arialbd.ttf"),
+    ):
+        if font_path.is_file():
+            return ImageFont.truetype(str(font_path), size=size)
+    return ImageFont.load_default()
+
+
+def _wrap_image_text(text: str, draw: ImageDraw.ImageDraw, font, max_width: int) -> list[str]:
+    lines = []
+    current = ""
+    for word in normalize_text(text).split():
+        candidate = f"{current} {word}".strip()
+        if current and draw.textbbox((0, 0), candidate, font=font)[2] > max_width:
+            lines.append(current)
+            current = word
+        else:
+            current = candidate
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _composite_image_post(
+    source_path: Path,
+    output_path: Path,
+    script: dict,
+    *,
+    visual_style: str,
+) -> None:
+    if visual_style not in {"real_cinematic", "cartoon"}:
+        raise MediaPipelineError("Unsupported visual style", stage="image_composite")
+    try:
+        with Image.open(source_path) as source:
+            canvas = ImageOps.fit(
+                source.convert("RGB"),
+                (1080, 1350),
+                method=Image.Resampling.LANCZOS,
+            )
+        contrast = 1.08 if visual_style == "cartoon" else 1.04
+        saturation = 1.24 if visual_style == "cartoon" else 1.08
+        canvas = ImageEnhance.Contrast(canvas).enhance(contrast)
+        canvas = ImageEnhance.Color(canvas).enhance(saturation).convert("RGBA")
+        gradient = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+        gradient_draw = ImageDraw.Draw(gradient)
+        for y in range(760, canvas.height):
+            alpha = min(190, round((y - 760) * 0.42))
+            gradient_draw.line((0, y, canvas.width, y), fill=(4, 5, 10, alpha))
+        canvas = Image.alpha_composite(canvas, gradient)
+        draw = ImageDraw.Draw(canvas)
+        title = normalize_text(script.get("caption") or script.get("title") or "A practical guide")
+        font = _image_font(64)
+        lines = _wrap_image_text(title, draw, font, 920)[:4]
+        line_height = max(72, draw.textbbox((0, 0), "Ag", font=font)[3] + 14)
+        y = 900
+        for line in lines:
+            box = draw.textbbox((0, 0), line, font=font, stroke_width=2)
+            x = (canvas.width - (box[2] - box[0])) // 2
+            draw.text(
+                (x, y),
+                line,
+                font=font,
+                fill=(255, 255, 255, 255),
+                stroke_width=3,
+                stroke_fill=(0, 0, 0, 210),
+            )
+            y += line_height
+
+        logo_path = _configured_watermark_path()
+        if logo_path is not None:
+            with Image.open(logo_path) as logo_source:
+                logo = logo_source.convert("RGBA")
+            target_width = 180
+            target_height = max(1, round(logo.height * target_width / logo.width))
+            logo = logo.resize((target_width, target_height), Image.Resampling.LANCZOS)
+            alpha = logo.getchannel("A").point(lambda value: round(value * 0.82))
+            logo.putalpha(alpha)
+            canvas.alpha_composite(logo, (canvas.width - target_width - 42, 38))
+        else:
+            watermark_font = _image_font(34)
+            draw.text(
+                (canvas.width - 250, 44),
+                EAGLEBYTES_WATERMARK_TEXT,
+                font=watermark_font,
+                fill=(255, 255, 255, 220),
+                stroke_width=2,
+                stroke_fill=(0, 0, 0, 160),
+            )
+        canvas.convert("RGB").save(output_path, format="PNG", optimize=True)
+    except (OSError, ValueError) as exc:
+        raise MediaPipelineError(
+            f"Image composition failed ({type(exc).__name__})",
+            stage="image_composite",
+        ) from exc
 
 
 def _download_unsplash_photo(
@@ -607,6 +740,7 @@ def build_ffmpeg_command(
     *,
     ffmpeg_bin: str = "ffmpeg",
     scene_duration: float = 6,
+    visual_style: str = "real_cinematic",
     watermark_image_path: Path | None = None,
     watermark_position: str | None = None,
     watermark_opacity: float | None = None,
@@ -615,6 +749,8 @@ def build_ffmpeg_command(
         raise ValueError("At least one scene image is required")
     if scene_duration <= 0 or not isfinite(scene_duration):
         raise MediaPipelineError("Scene duration must be a positive finite number", stage="ffmpeg")
+    if visual_style not in {"real_cinematic", "cartoon"}:
+        raise MediaPipelineError("Unsupported visual style", stage="ffmpeg")
     if watermark_image_path is not None:
         if watermark_image_path.expanduser().resolve() != WATERMARK_DEFAULT_PATH.resolve():
             watermark_image_path = None
@@ -636,12 +772,14 @@ def build_ffmpeg_command(
         SCENE_TRANSITION_SECONDS * (scene_count - 1) / scene_count
     )
     frame_count = max(1, math.ceil(clip_duration * VIDEO_FPS))
+    grade = "eq=contrast=1.16:saturation=1.28" if visual_style == "cartoon" else "eq=contrast=1.04:saturation=1.08"
+    motion_amount = 0.05 if visual_style == "cartoon" else 0.08
     filters = []
     for index, image_path in enumerate(image_paths):
         source = f"[{index}:v]"
         normalized = (
             f"{source}scale=1080:1920:force_original_aspect_ratio=increase,"
-            f"crop=1080:1920,eq=contrast=1.04:saturation=1.08,setsar=1"
+            f"crop=1080:1920,{grade},setsar=1"
         )
         if image_path.suffix.lower() in {".mp4", ".mov", ".webm"}:
             filters.append(
@@ -651,9 +789,9 @@ def build_ffmpeg_command(
         else:
             zoom_in = index % 2 == 0
             zoom = (
-                f"min(1.08,1+0.08*on/{frame_count})"
+                f"min(1+{motion_amount:g},1+{motion_amount:g}*on/{frame_count})"
                 if zoom_in
-                else f"max(1,1.08-0.08*on/{frame_count})"
+                else f"max(1,1+{motion_amount:g}-{motion_amount:g}*on/{frame_count})"
             )
             pan_direction = 1 if index % 2 == 0 else -1
             pan = (
@@ -753,6 +891,7 @@ class ConfiguredMediaRenderer:
         dry_run: bool = False,
         on_step: Callable[[str], None] | None = None,
         on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
+        visual_style: str = "real_cinematic",
     ) -> dict:
         selected_tts = tts_provider()
         selected_visual = (
@@ -760,6 +899,8 @@ class ConfiguredMediaRenderer:
         )
         if selected_tts is None or selected_visual is None:
             raise MediaPipelineError("Configure TTS and a visual or video provider before rendering")
+        if visual_style not in {"real_cinematic", "cartoon"}:
+            raise MediaPipelineError("Unsupported visual style", stage="visuals")
 
         tts_url = os.getenv("MEDIA_TTS_URL", "").strip()
         tts_key = os.getenv("MEDIA_TTS_API_KEY", "").strip()
@@ -805,11 +946,12 @@ class ConfiguredMediaRenderer:
                     use_stock_photo = selected_visual in {"pexels", "unsplash"}
                     extension = ".mp4" if use_video_gen else ".jpg" if use_stock_photo else ".png"
                     image_path = folder / f"scene-{index:02}{extension}"
+                    visual_prompt = visual_style_prompt(scene["visual"], visual_style)
                     if selected_visual == "pexels":
-                        _download_pexels_photo(scene["visual"], image_path)
+                        _download_pexels_photo(visual_prompt, image_path)
                     elif selected_visual == "unsplash":
                         _download_unsplash_photo(
-                            scene["visual"],
+                            visual_prompt,
                             image_path,
                             on_heartbeat=visuals_heartbeat,
                         )
@@ -818,7 +960,7 @@ class ConfiguredMediaRenderer:
                             video_gen_url if use_video_gen else visual_url,
                             video_gen_key if use_video_gen else visual_key,
                             {
-                                "prompt": normalize_text(scene["visual"]),
+                                "prompt": visual_prompt,
                                 "aspect_ratio": "9:16",
                                 "format": "mp4" if use_video_gen else "png",
                                 "duration_seconds": scene_duration,
@@ -842,6 +984,7 @@ class ConfiguredMediaRenderer:
                     output_path,
                     ffmpeg_bin=ffmpeg_bin,
                     scene_duration=scene_duration,
+                    visual_style=visual_style,
                     watermark_image_path=watermark_path,
                 )
                 try:
@@ -866,6 +1009,7 @@ class ConfiguredMediaRenderer:
                         output_path,
                         ffmpeg_bin=ffmpeg_bin,
                         scene_duration=scene_duration,
+                        visual_style=visual_style,
                         watermark_opacity=_watermark_opacity(None),
                     )
                     try:
@@ -899,6 +1043,69 @@ class ConfiguredMediaRenderer:
                 "height": 1920,
                 "duration_seconds": target_duration,
             }
+
+
+def render_image_with_uploader(
+    script: dict,
+    uploader,
+    *,
+    visual_style: str = "real_cinematic",
+    on_step: Callable[[str], None] | None = None,
+    on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
+) -> dict:
+    provider = image_visual_provider()
+    if provider is None:
+        raise MediaPipelineError(
+            "Configure MEDIA_VISUAL_URL, PEXELS_API_KEY, or UNSPLASH_ACCESS_KEY for image posts",
+            stage="image_generation",
+        )
+    upload_image = getattr(uploader, "upload_image", None)
+    if not callable(upload_image):
+        raise MediaPipelineError("The configured storage adapter does not support image uploads", stage="image_upload")
+
+    scenes = script.get("scenes") if isinstance(script.get("scenes"), list) else []
+    scene = scenes[0] if scenes and isinstance(scenes[0], dict) else {}
+    source_prompt = scene.get("visual") or script.get("title") or script.get("caption") or "A useful short-form post"
+    prompt = visual_style_prompt(str(source_prompt), visual_style, faceless=True)
+    with tempfile.TemporaryDirectory(prefix="shorts-image-") as workdir:
+        folder = Path(workdir)
+        source_path = folder / ("source.jpg" if provider in {"pexels", "unsplash"} else "source.png")
+        with _tracked_stage("image_generation", on_step), _tracked_agent("scene_director", on_agent):
+            if on_step:
+                on_step("image_generation_progress")
+            if provider == "pexels":
+                _download_pexels_photo(prompt, source_path)
+            elif provider == "unsplash":
+                _download_unsplash_photo(prompt, source_path, on_heartbeat=(
+                    (lambda: on_step("image_generation_progress")) if on_step else None
+                ))
+            else:
+                _post_asset(
+                    os.getenv("MEDIA_VISUAL_URL", "").strip(),
+                    os.getenv("MEDIA_VISUAL_API_KEY", "").strip(),
+                    {"prompt": prompt, "aspect_ratio": "4:5", "format": "png"},
+                    source_path,
+                    url_field="image_url",
+                )
+
+        output_path = folder / "branded-post.png"
+        with _tracked_stage("image_composite", on_step), _tracked_agent("brand_compositor", on_agent):
+            _composite_image_post(source_path, output_path, script, visual_style=visual_style)
+
+        with _tracked_stage("image_upload", on_step):
+            media_url = upload_image(output_path, script.get("title") or "Eaglebytes image post")
+        if not isinstance(media_url, str) or not media_url.startswith("https://"):
+            raise MediaPipelineError("Image upload provider must return a public HTTPS media URL", stage="image_upload")
+        return {
+            "status": "rendered_image",
+            "media_url": media_url,
+            "reason": None,
+            "dry_run": False,
+            "width": 1080,
+            "height": 1350,
+            "copy": script.get("caption", ""),
+            "hashtags": list(script.get("hashtags") or []),
+        }
 
 
 def get_renderer() -> MediaRenderer:

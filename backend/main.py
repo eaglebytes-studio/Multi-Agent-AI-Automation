@@ -8,18 +8,19 @@ import secrets
 import shutil
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as datetime_time, timedelta, timezone
 from typing import Callable, Literal
 from urllib.parse import urlencode
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select, text
+from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 import agents
@@ -36,6 +37,7 @@ from db import (
     OAuthState,
     PipelineRun,
     ProductionJob,
+    ScheduledPost,
     Session,
     ensure_tenant_schema,
     ensure_production_job_stage_columns,
@@ -64,9 +66,15 @@ async def lifespan(_app: FastAPI):
     if recovered:
         log.warning("production_reaper recovered=%s reason=stale_on_startup", recovered)
     reaper = asyncio.create_task(_production_job_reaper(stale_after_seconds))
+    scheduled_runner = asyncio.create_task(_scheduled_post_runner())
     try:
         yield
     finally:
+        scheduled_runner.cancel()
+        try:
+            await scheduled_runner
+        except asyncio.CancelledError:
+            pass
         reaper.cancel()
         try:
             await reaper
@@ -148,7 +156,7 @@ class RunInput(BaseModel):
 
 class PipelineInput(BaseModel):
     topic: str = Field(min_length=1, max_length=1000)
-    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook"]
+    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook", "LinkedIn"]
     dry_run: bool = True
     idempotency_key: str = Field(min_length=1, max_length=255)
     webhook_url: str | None = Field(default=None, max_length=2000)
@@ -162,19 +170,94 @@ class PipelineInput(BaseModel):
         return value.strip() or None if isinstance(value, str) else value
 
 
+class ScheduleInput(BaseModel):
+    mode: Literal["manual", "cron", "queue"] = "manual"
+    timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
+    run_at_iso: datetime | None = None
+    slots: list[str] | None = Field(default=None, max_length=24)
+    jitter_minutes: int = Field(default=0, ge=0, le=120)
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("timezone must be a valid IANA timezone") from exc
+        return value
+
+    @field_validator("slots")
+    @classmethod
+    def validate_slots(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return values
+        if not values:
+            raise ValueError("slots must contain at least one local time")
+        if any(not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", slot) for slot in values):
+            raise ValueError("slots must use 24-hour HH:MM local time")
+        if len(set(values)) != len(values):
+            raise ValueError("slots must not contain duplicates")
+        return values
+
+    @model_validator(mode="after")
+    def validate_schedule_fields(self):
+        if self.mode == "cron" and (self.run_at_iso is None) == (self.slots is None):
+            raise ValueError("cron schedule requires exactly one of run_at_iso or slots")
+        if self.mode != "cron" and (self.run_at_iso is not None or self.slots is not None):
+            raise ValueError("run_at_iso and slots are only valid for cron schedules")
+        return self
+
+
 class AutoProduceInput(BaseModel):
     niche: str = Field(min_length=1, max_length=1000)
-    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook"]
+    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook", "LinkedIn"]
     language: Literal["en-US", "hi-IN", "bn-IN", "es-ES", "fr-FR", "pt-BR"] | None = None
     dry_run: bool = True
     idempotency_key: str | None = Field(default=None, max_length=255)
     publish_at: datetime | None = None
     target_account_ids: list[int] = Field(default_factory=list, max_length=10)
+    schedule: ScheduleInput = Field(default_factory=ScheduleInput)
+    post_type: Literal["video", "image"] = "video"
+    visual_style: Literal["real_cinematic", "cartoon"] = "real_cinematic"
+    narrative_mode: Literal["single", "episode"] = "single"
+    series_id: str | None = Field(default=None, max_length=128)
+    episode_number: int | None = Field(default=None, ge=1, le=100_000)
+    caption: str | None = Field(default=None, max_length=5000)
+    hashtags: list[str] = Field(default_factory=list, max_length=30)
 
-    @field_validator("niche", "idempotency_key", mode="before")
+    @field_validator("niche", "idempotency_key", "series_id", "caption", mode="before")
     @classmethod
     def strip_auto_produce_text(cls, value):
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("hashtags", mode="before")
+    @classmethod
+    def normalize_hashtags(cls, values):
+        if values is None:
+            return []
+        if not isinstance(values, list):
+            return values
+        normalized = []
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError("hashtags must be strings")
+            tag = value.strip()
+            if not tag:
+                continue
+            tag = tag if tag.startswith("#") else f"#{tag}"
+            if len(tag) > 64:
+                raise ValueError("hashtags must be at most 64 characters")
+            if tag.casefold() not in {existing.casefold() for existing in normalized}:
+                normalized.append(tag)
+        return normalized
+
+    @model_validator(mode="after")
+    def validate_narrative(self):
+        if self.narrative_mode == "episode" and (not self.series_id or self.episode_number is None):
+            raise ValueError("episode mode requires series_id and episode_number")
+        if self.narrative_mode == "single" and self.episode_number is not None:
+            raise ValueError("episode_number is only valid in episode mode")
+        return self
 
 
 class ProductionMetricsPatch(BaseModel):
@@ -401,8 +484,10 @@ PLATFORM_FLAGS = {
     "Instagram Reels": "ENABLE_IG",
     "YouTube Shorts": "ENABLE_YT",
     "Facebook": "ENABLE_FB",
+    "LinkedIn": "ENABLE_LI",
 }
 PIPELINE_STATUSES = {"pending", "rendering", "hook_failed", "rendered", "dispatched", "posted", "failed"}
+PRODUCTION_TERMINAL_STATUSES = {"completed", "failed", "hook_failed"}
 
 
 def _topic_hash(topic: str) -> str:
@@ -508,6 +593,13 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "idempotency_key": job.idempotency_key,
         "niche": job.niche,
         "platform": job.platform,
+        "post_type": job.post_type,
+        "visual_style": job.visual_style,
+        "narrative_mode": job.narrative_mode,
+        "series_id": job.series_id,
+        "episode_number": job.episode_number,
+        "caption": job.caption,
+        "hashtags": list(job.hashtags or []),
         "target_account_ids": list(job.target_account_ids or []),
         "language": job.language,
         "dry_run": job.dry_run,
@@ -531,6 +623,64 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "updated_at": _iso_utc(job.updated_at),
         "deduplicated": deduplicated,
     }
+
+
+def _scheduled_post_dict(post: ScheduledPost) -> dict:
+    payload = dict(post.payload_json or {})
+    return {
+        "scheduled_post_id": post.id,
+        "idempotency_key": post.idempotency_key,
+        "schedule": dict(post.schedule_json or {}),
+        "niche": payload.get("niche"),
+        "platform": payload.get("platform"),
+        "post_type": payload.get("post_type", "video"),
+        "visual_style": payload.get("visual_style", "real_cinematic"),
+        "narrative_mode": payload.get("narrative_mode", "single"),
+        "series_id": payload.get("series_id"),
+        "episode_number": payload.get("episode_number"),
+        "status": post.status,
+        "next_run_at": _iso_utc(post.next_run_at),
+        "last_run_at": _iso_utc(post.last_run_at),
+        "last_job_id": post.last_job_id,
+        "last_job_status": post.last_job_status,
+        "last_error": post.last_error,
+        "created_at": _iso_utc(post.created_at),
+        "updated_at": _iso_utc(post.updated_at),
+    }
+
+
+def _episode_summaries(
+    tenant_id: str,
+    series_id: str | None,
+    episode_number: int | None,
+) -> list[dict]:
+    if not series_id or episode_number is None:
+        return []
+    with Session() as db:
+        prior_jobs = db.scalars(
+            select(ProductionJob)
+            .where(
+                ProductionJob.tenant_id == tenant_id,
+                ProductionJob.series_id == series_id,
+                ProductionJob.episode_number < episode_number,
+                ProductionJob.status == "completed",
+            )
+            .order_by(ProductionJob.episode_number.desc(), ProductionJob.id.desc())
+            .limit(8)
+        ).all()
+    summaries = []
+    for previous in reversed(prior_jobs):
+        script = previous.script_json if isinstance(previous.script_json, dict) else {}
+        summaries.append({
+            "episode_number": previous.episode_number,
+            "topic": previous.selected_topic,
+            "title": script.get("title"),
+            "hook": script.get("hook"),
+            "summary": normalize_text(
+                script.get("description") or script.get("caption") or script.get("voiceover") or ""
+            )[:1200],
+        })
+    return summaries
 
 
 def _update_production_job(job_id: int, **values) -> None:
@@ -620,7 +770,7 @@ def _missing_option(option: tuple[str, ...], required_values: dict[str, str]) ->
     return result
 
 
-def _production_missing(*, platform: str | None = None) -> list[dict]:
+def _production_missing(*, platform: str | None = None, post_type: str = "video") -> list[dict]:
     missing = []
     if not agents.llm_provider():
         missing.append(_missing_group("research", (("GEMINI_API_KEY",), ("GROQ_API_KEY",))))
@@ -633,7 +783,7 @@ def _production_missing(*, platform: str | None = None) -> list[dict]:
                 ("MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY"),
             ),
         ))
-    if not media_pipeline.tts_is_configured():
+    if post_type == "video" and not media_pipeline.tts_is_configured():
         missing.append(_missing_group(
             "tts",
             (
@@ -642,17 +792,24 @@ def _production_missing(*, platform: str | None = None) -> list[dict]:
             ),
             required_values={("TTS_PROVIDER",): {"TTS_PROVIDER": "edge"}},
         ))
-    if not media_pipeline.visuals_are_configured() and not media_pipeline.video_gen_is_configured():
+    visuals_configured = (
+        media_pipeline.visuals_are_configured() or media_pipeline.video_gen_is_configured()
+        if post_type == "video"
+        else media_pipeline.image_visual_provider() is not None
+    )
+    if not visuals_configured:
+        visual_options = [
+            ("MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"),
+            ("PEXELS_API_KEY",),
+            ("UNSPLASH_ACCESS_KEY",),
+        ]
+        if post_type == "video":
+            visual_options.append(("VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"))
         missing.append(_missing_group(
-            "visuals_or_video",
-            (
-                ("MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"),
-                ("PEXELS_API_KEY",),
-                ("UNSPLASH_ACCESS_KEY",),
-                ("VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"),
-            ),
+            "visuals",
+            tuple(visual_options),
         ))
-    if not _ffmpeg_available():
+    if post_type == "video" and not _ffmpeg_available():
         missing.append(_missing_group("ffmpeg", (("FFMPEG_BIN",),)))
     if not agents.env("ACTIVEPIECES_WEBHOOK_URL"):
         missing.append(_missing_group("webhook", (("ACTIVEPIECES_WEBHOOK_URL",),)))
@@ -781,6 +938,11 @@ def _handoff_produced_video(
             dry_run=False,
             hook_score=production["hook_score"],
             target_accounts=target_accounts,
+            post_type=production.get("post_type", "video"),
+            visual_style=production.get("visual_style", "real_cinematic"),
+            narrative_mode=production.get("narrative_mode", "single"),
+            series_id=production.get("series_id"),
+            episode_number=production.get("episode_number"),
         )
         response = agents.send_to_activepieces(payload, webhook_url)
         response = response if isinstance(response, dict) else {}
@@ -830,12 +992,20 @@ def _run_production_job(job_id: int) -> None:
             return
         niche = job.niche
         platform = job.platform
+        post_type = job.post_type
+        visual_style = job.visual_style
+        narrative_mode = job.narrative_mode
+        series_id = job.series_id
+        episode_number = job.episode_number
+        caption = job.caption
+        hashtags = list(job.hashtags or [])
         language = job.language
         dry_run = job.dry_run
         idempotency_key = job.idempotency_key
         tenant_id = job.tenant_id
         target_account_ids = list(job.target_account_ids or [])
         publish_at = job.publish_at
+    episode_summaries = _episode_summaries(tenant_id, series_id, episode_number)
 
     current_stage = {"name": "researching"}
     agent_trace = production_pipeline.initial_agent_trace()
@@ -914,7 +1084,10 @@ def _run_production_job(job_id: int) -> None:
 
     def mark_production_progress(event: str) -> None:
         stage_name = event.rpartition("_")[0]
-        media_stages = {"tts", "visuals", "caption_sync", "ffmpeg", "upload"}
+        media_stages = {
+            "tts", "visuals", "caption_sync", "ffmpeg", "upload",
+            "image_generation", "image_composite", "image_upload",
+        }
         mark_progress(event, status="rendering" if stage_name in media_stages else None)
 
     try:
@@ -923,6 +1096,12 @@ def _run_production_job(job_id: int) -> None:
             platform,
             dry_run=dry_run,
             language=language,
+            post_type=post_type,
+            visual_style=visual_style,
+            narrative_mode=narrative_mode,
+            episode_summaries=episode_summaries,
+            caption=caption,
+            hashtags=hashtags,
             on_stage=mark_pipeline_stage,
             hook_scorer=_score_hook,
             on_step=mark_production_progress,
@@ -936,6 +1115,14 @@ def _run_production_job(job_id: int) -> None:
             "retries_used": production["retries_used"],
             "media": production["media"],
             "media_url": production["media_url"],
+            "post_type": post_type,
+            "visual_style": visual_style,
+            "narrative_mode": narrative_mode,
+            "series_id": series_id,
+            "episode_number": episode_number,
+            "caption": production["script"].get("caption"),
+            "hashtags": production["script"].get("hashtags", []),
+            "prior_episode_summaries": episode_summaries,
         }
         handoff = (
             {
@@ -1067,6 +1254,11 @@ def _activepieces_payload(
     dry_run: bool,
     hook_score: int,
     target_accounts: list[dict] | None = None,
+    post_type: str = "video",
+    visual_style: str = "real_cinematic",
+    narrative_mode: str = "single",
+    series_id: str | None = None,
+    episode_number: int | None = None,
 ) -> dict:
     title = script["title"][:300]
     payload = {
@@ -1086,6 +1278,13 @@ def _activepieces_payload(
         "video_url": media_url,
         "external_post_id": None,
         "script": script,
+        "post_type": post_type,
+        "visual_style": visual_style,
+        "narrative_mode": narrative_mode,
+        "series_id": series_id,
+        "episode_number": episode_number,
+        "caption": script.get("caption", ""),
+        "hashtags": script.get("hashtags", []),
     }
     if target_accounts:
         payload["target_accounts"] = target_accounts
@@ -1188,6 +1387,271 @@ def _naive_utc(value: datetime | None) -> datetime | None:
     if value.tzinfo is None:
         return value
     return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _schedule_next_run(schedule: dict, *, now: datetime | None = None) -> datetime | None:
+    current = now or utcnow()
+    current_utc = current.replace(tzinfo=timezone.utc) if current.tzinfo is None else current.astimezone(timezone.utc)
+    mode = schedule.get("mode", "manual")
+    if mode == "manual":
+        return None
+    if mode == "queue":
+        return current_utc.replace(tzinfo=None)
+    if schedule.get("run_at_iso"):
+        try:
+            scheduled = datetime.fromisoformat(str(schedule["run_at_iso"]).replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HTTPException(422, "run_at_iso must be a valid ISO 8601 timestamp") from exc
+        zone = ZoneInfo(schedule["timezone"])
+        if scheduled.tzinfo is None:
+            scheduled = scheduled.replace(tzinfo=zone)
+        scheduled = scheduled.astimezone(timezone.utc)
+        if scheduled <= current_utc:
+            raise HTTPException(422, "run_at_iso must be in the future")
+        return scheduled.replace(tzinfo=None)
+
+    zone = ZoneInfo(schedule["timezone"])
+    slots = schedule.get("slots") or []
+    local_current = current_utc.astimezone(zone)
+    for day_offset in range(9):
+        date = (local_current + timedelta(days=day_offset)).date()
+        for slot in sorted(slots):
+            hour, minute = (int(part) for part in slot.split(":"))
+            local_candidate = datetime.combine(
+                date,
+                datetime_time(hour, minute),
+                tzinfo=zone,
+            )
+            candidate = local_candidate.astimezone(timezone.utc)
+            if candidate <= current_utc:
+                continue
+            jitter = int(schedule.get("jitter_minutes") or 0)
+            if jitter:
+                candidate += timedelta(minutes=secrets.randbelow(jitter + 1))
+            return candidate.replace(tzinfo=None)
+    raise HTTPException(422, "No future slot was found in the next eight days")
+
+
+def _validate_selected_accounts(tenant_id: str, target_account_ids: list[int]) -> None:
+    with Session() as db:
+        selected = db.scalars(select(ConnectedAccount).where(
+            ConnectedAccount.tenant_id == tenant_id,
+            ConnectedAccount.id.in_(target_account_ids) if target_account_ids else text("1=0"),
+        )).all()
+    if len(selected) != len(target_account_ids):
+        raise HTTPException(404, "One or more selected connected accounts were not found")
+    if any(_account_status(account) != "connected" for account in selected):
+        raise HTTPException(409, "Reconnect expired accounts before selecting them")
+
+
+def _create_scheduled_post(
+    data: AutoProduceInput,
+    *,
+    tenant_id: str,
+    idempotency_key: str,
+) -> tuple[ScheduledPost, bool]:
+    _validate_selected_accounts(tenant_id, data.target_account_ids)
+    schedule = data.schedule.model_dump(mode="json")
+    next_run_at = _schedule_next_run(schedule)
+    payload = data.model_dump(mode="json", exclude={"schedule"})
+    payload["idempotency_key"] = idempotency_key
+    with Session() as db:
+        existing = db.scalar(select(ScheduledPost).where(
+            ScheduledPost.tenant_id == tenant_id,
+            ScheduledPost.idempotency_key == idempotency_key,
+        ))
+        if existing:
+            return existing, True
+        post = ScheduledPost(
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+            schedule_json=schedule,
+            payload_json=payload,
+            status="queued" if schedule["mode"] == "queue" else "scheduled",
+            next_run_at=next_run_at,
+        )
+        db.add(post)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            existing = db.scalar(select(ScheduledPost).where(
+                ScheduledPost.tenant_id == tenant_id,
+                ScheduledPost.idempotency_key == idempotency_key,
+            ))
+            if not existing:
+                raise
+            return existing, True
+        db.refresh(post)
+        return post, False
+
+
+def _queue_production_job(
+    data: AutoProduceInput,
+    *,
+    tenant_id: str,
+    idempotency_key: str,
+) -> tuple[int, bool]:
+    with Session() as db:
+        existing = db.scalar(select(ProductionJob).where(
+            ProductionJob.tenant_id == tenant_id,
+            ProductionJob.idempotency_key == idempotency_key,
+        ))
+        if existing:
+            return existing.id, True
+        job = ProductionJob(
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+            target_account_ids=sorted(set(data.target_account_ids)),
+            niche=" ".join(normalize_text(data.niche).split()),
+            platform=data.platform,
+            post_type=data.post_type,
+            visual_style=data.visual_style,
+            narrative_mode=data.narrative_mode,
+            series_id=data.series_id,
+            episode_number=data.episode_number,
+            caption=data.caption,
+            hashtags=data.hashtags,
+            language=data.language or media_pipeline.default_language(),
+            dry_run=data.dry_run,
+            status="queued",
+            current_stage="researching",
+            stage_updated_at=utcnow(),
+            publish_at=_naive_utc(data.publish_at),
+            result_json={"agent_trace": production_pipeline.initial_agent_trace()},
+        )
+        db.add(job)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            existing = db.scalar(select(ProductionJob).where(
+                ProductionJob.tenant_id == tenant_id,
+                ProductionJob.idempotency_key == idempotency_key,
+            ))
+            if not existing:
+                raise
+            return existing.id, True
+        db.refresh(job)
+        return job.id, False
+
+
+def _claim_due_scheduled_posts(*, tenant_id: str | None = None, limit: int = 10) -> list[int]:
+    current = utcnow()
+    claimed = []
+    with Session.begin() as db:
+        statement = (
+            select(ScheduledPost)
+            .where(
+                ScheduledPost.status.in_(("scheduled", "queued")),
+                ScheduledPost.next_run_at.is_not(None),
+                ScheduledPost.next_run_at <= current,
+            )
+            .order_by(ScheduledPost.next_run_at, ScheduledPost.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        if tenant_id is not None:
+            statement = statement.where(ScheduledPost.tenant_id == tenant_id)
+        posts = db.scalars(statement).all()
+        for post in posts:
+            occurrence = _iso_utc(post.next_run_at) or str(post.id)
+            digest = hashlib.sha256(f"{post.idempotency_key}:{occurrence}".encode("utf-8")).hexdigest()
+            occurrence_key = f"schedule-{post.id}-{digest}"
+            result = db.execute(
+                update(ScheduledPost)
+                .where(
+                    ScheduledPost.id == post.id,
+                    ScheduledPost.status == post.status,
+                    ScheduledPost.next_run_at == post.next_run_at,
+                )
+                .values(
+                    status="running",
+                    active_idempotency_key=occurrence_key,
+                    updated_at=current,
+                )
+            )
+            if result.rowcount == 1:
+                claimed.append(post.id)
+    return claimed
+
+
+def _execute_scheduled_post(scheduled_post_id: int) -> None:
+    with Session() as db:
+        post = db.get(ScheduledPost, scheduled_post_id)
+        if not post or post.status != "running" or not post.active_idempotency_key:
+            return
+        tenant_id = post.tenant_id
+        payload = dict(post.payload_json or {})
+        schedule = dict(post.schedule_json or {})
+        occurrence_key = post.active_idempotency_key
+    job_id = None
+    job_status = "failed"
+    error = None
+    try:
+        data = AutoProduceInput.model_validate(payload)
+        if not data.dry_run:
+            missing = _production_missing(platform=data.platform, post_type=data.post_type)
+            if missing:
+                raise RuntimeError("Scheduled production is not configured: " + ", ".join(
+                    item["component"] for item in missing
+                ))
+        _validate_selected_accounts(tenant_id, data.target_account_ids)
+        job_id, deduplicated = _queue_production_job(
+            data,
+            tenant_id=tenant_id,
+            idempotency_key=occurrence_key,
+        )
+        with Session() as db:
+            current_job = db.get(ProductionJob, job_id)
+            already_terminal = bool(current_job and current_job.status in PRODUCTION_TERMINAL_STATUSES)
+        if not deduplicated or not already_terminal:
+            _run_production_job(job_id)
+        with Session() as db:
+            current_job = db.get(ProductionJob, job_id)
+            job_status = current_job.status if current_job else "failed"
+            error = current_job.error_message if current_job else "Scheduled production job disappeared"
+    except Exception as exc:
+        error = str(exc)[:500] or type(exc).__name__
+        log.error(
+            "scheduled_post id=%s event=failed error_type=%s",
+            scheduled_post_id,
+            type(exc).__name__,
+        )
+
+    recurring = schedule.get("mode") == "cron" and bool(schedule.get("slots"))
+    try:
+        next_run = _schedule_next_run(schedule) if recurring else None
+    except HTTPException as exc:
+        next_run = None
+        error = error or str(exc.detail)
+    final_status = "scheduled" if next_run else "completed" if job_status == "completed" else "failed"
+    with Session.begin() as db:
+        post = db.get(ScheduledPost, scheduled_post_id)
+        if not post or post.status != "running" or post.active_idempotency_key != occurrence_key:
+            return
+        post.status = final_status
+        post.next_run_at = next_run
+        post.last_run_at = utcnow()
+        post.last_job_id = job_id
+        post.last_job_status = job_status if job_id else None
+        post.last_error = error
+        post.active_idempotency_key = None
+        post.updated_at = utcnow()
+
+
+async def _scheduled_post_runner() -> None:
+    active_tasks: set[asyncio.Task] = set()
+    while True:
+        try:
+            due_ids = await asyncio.to_thread(_claim_due_scheduled_posts, limit=10)
+            for post_id in due_ids:
+                task = asyncio.create_task(asyncio.to_thread(_execute_scheduled_post, post_id))
+                active_tasks.add(task)
+                task.add_done_callback(active_tasks.discard)
+        except Exception as exc:
+            log.error("scheduled_post_runner event=error error_type=%s", type(exc).__name__)
+        await asyncio.sleep(15)
 
 
 def run_dict(r: AgentRun) -> dict:
@@ -1406,9 +1870,22 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks, tena
         raise HTTPException(422, "idempotency_key must not be empty")
     idempotency_key = idempotency_key or f"auto-{uuid4().hex}"
     language = data.language or media_pipeline.default_language()
+    if len(set(data.target_account_ids)) != len(data.target_account_ids):
+        raise HTTPException(422, "target_account_ids must not contain duplicates")
+
+    if data.schedule.mode != "manual":
+        scheduled_post, deduplicated = _create_scheduled_post(
+            data,
+            tenant_id=tenant_id,
+            idempotency_key=idempotency_key,
+        )
+        return {
+            "scheduled_post": _scheduled_post_dict(scheduled_post),
+            "deduplicated": deduplicated,
+        }
 
     if not data.dry_run:
-        missing = _production_missing(platform=data.platform)
+        missing = _production_missing(platform=data.platform, post_type=data.post_type)
         if missing:
             return JSONResponse(
                 {
@@ -1418,61 +1895,17 @@ def auto_produce(data: AutoProduceInput, background_tasks: BackgroundTasks, tena
                 status_code=503,
             )
 
-    target_account_ids = sorted(set(data.target_account_ids))
-    if len(target_account_ids) != len(data.target_account_ids):
-        raise HTTPException(422, "target_account_ids must not contain duplicates")
-    with Session() as db:
-        selected_accounts = db.scalars(select(ConnectedAccount).where(
-            ConnectedAccount.tenant_id == tenant_id,
-            ConnectedAccount.id.in_(target_account_ids) if target_account_ids else text("1=0"),
-        )).all()
-        if len(selected_accounts) != len(target_account_ids):
-            raise HTTPException(404, "One or more selected connected accounts were not found")
-        if any(_account_status(account) != "connected" for account in selected_accounts):
-            raise HTTPException(409, "Reconnect expired accounts before selecting them")
-        existing = db.scalar(
-            select(ProductionJob).where(
-                ProductionJob.tenant_id == tenant_id,
-                ProductionJob.idempotency_key == idempotency_key,
-            )
-        )
-        if existing:
-            return {"job": _production_job_dict(existing, deduplicated=True)}
-        job = ProductionJob(
-            tenant_id=tenant_id,
-            idempotency_key=idempotency_key,
-            target_account_ids=target_account_ids,
-            niche=niche,
-            platform=data.platform,
-            language=language,
-            dry_run=data.dry_run,
-            status="queued",
-            current_stage="researching",
-            stage_updated_at=utcnow(),
-            publish_at=_naive_utc(data.publish_at),
-            result_json={"agent_trace": production_pipeline.initial_agent_trace()},
-        )
-        db.add(job)
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            existing = db.scalar(
-                select(ProductionJob).where(
-                    ProductionJob.tenant_id == tenant_id,
-                    ProductionJob.idempotency_key == idempotency_key,
-                )
-            )
-            if existing:
-                return {"job": _production_job_dict(existing, deduplicated=True)}
-            raise
-        db.refresh(job)
-        job_id = job.id
-
-    background_tasks.add_task(_run_production_job, job_id)
+    _validate_selected_accounts(tenant_id, sorted(set(data.target_account_ids)))
+    job_id, deduplicated = _queue_production_job(
+        data.model_copy(update={"language": language, "niche": niche}),
+        tenant_id=tenant_id,
+        idempotency_key=idempotency_key,
+    )
+    if not deduplicated:
+        background_tasks.add_task(_run_production_job, job_id)
     with Session() as db:
         job = db.get(ProductionJob, job_id)
-        return {"job": _production_job_dict(job)}
+        return {"job": _production_job_dict(job, deduplicated=deduplicated)}
 
 
 @app.get("/pipeline/auto-produce", dependencies=[Depends(require_token)])
@@ -1488,6 +1921,112 @@ def list_auto_production_jobs(limit: int = Query(default=25, ge=1, le=100), tena
             "jobs": [_production_job_dict(job) for job in jobs],
             "totals": _production_metrics(db, tenant_id),
         }
+
+
+@app.post("/pipeline/scheduled-posts", dependencies=[Depends(require_token)])
+def create_scheduled_post(data: AutoProduceInput, tenant_id: str = Depends(require_token)):
+    if data.schedule.mode == "manual":
+        raise HTTPException(422, "Scheduled posts require a cron or queue schedule")
+    idempotency_key = data.idempotency_key or f"schedule-{uuid4().hex}"
+    post, deduplicated = _create_scheduled_post(
+        data,
+        tenant_id=tenant_id,
+        idempotency_key=idempotency_key,
+    )
+    return {"scheduled_post": _scheduled_post_dict(post), "deduplicated": deduplicated}
+
+
+@app.get("/pipeline/scheduled-posts", dependencies=[Depends(require_token)])
+def list_scheduled_posts(
+    limit: int = Query(default=25, ge=1, le=100),
+    tenant_id: str = Depends(require_token),
+):
+    with Session() as db:
+        posts = db.scalars(
+            select(ScheduledPost)
+            .where(ScheduledPost.tenant_id == tenant_id)
+            .order_by(ScheduledPost.next_run_at, ScheduledPost.id)
+            .limit(limit)
+        ).all()
+    return {"scheduled_posts": [_scheduled_post_dict(post) for post in posts]}
+
+
+@app.get("/pipeline/scheduled-posts/{scheduled_post_id}", dependencies=[Depends(require_token)])
+def get_scheduled_post(scheduled_post_id: int, tenant_id: str = Depends(require_token)):
+    with Session() as db:
+        post = db.scalar(select(ScheduledPost).where(
+            ScheduledPost.id == scheduled_post_id,
+            ScheduledPost.tenant_id == tenant_id,
+        ))
+        if not post:
+            raise HTTPException(404, "Scheduled post not found")
+        return {"scheduled_post": _scheduled_post_dict(post)}
+
+
+@app.post("/pipeline/scheduled-posts/{scheduled_post_id}/pause", dependencies=[Depends(require_token)])
+def pause_scheduled_post(scheduled_post_id: int, tenant_id: str = Depends(require_token)):
+    with Session.begin() as db:
+        post = db.scalar(select(ScheduledPost).where(
+            ScheduledPost.id == scheduled_post_id,
+            ScheduledPost.tenant_id == tenant_id,
+        ))
+        if not post:
+            raise HTTPException(404, "Scheduled post not found")
+        if post.status not in {"scheduled", "queued"}:
+            raise HTTPException(409, "Only queued or scheduled posts can be paused")
+        post.status = "paused"
+        post.updated_at = utcnow()
+        result = _scheduled_post_dict(post)
+    return {"scheduled_post": result}
+
+
+@app.post("/pipeline/scheduled-posts/{scheduled_post_id}/resume", dependencies=[Depends(require_token)])
+def resume_scheduled_post(scheduled_post_id: int, tenant_id: str = Depends(require_token)):
+    with Session.begin() as db:
+        post = db.scalar(select(ScheduledPost).where(
+            ScheduledPost.id == scheduled_post_id,
+            ScheduledPost.tenant_id == tenant_id,
+        ))
+        if not post:
+            raise HTTPException(404, "Scheduled post not found")
+        if post.status != "paused":
+            raise HTTPException(409, "Only paused posts can be resumed")
+        if post.next_run_at is None:
+            raise HTTPException(409, "This scheduled post has no remaining run time")
+        post.status = "queued" if post.schedule_json.get("mode") == "queue" else "scheduled"
+        post.updated_at = utcnow()
+        result = _scheduled_post_dict(post)
+    return {"scheduled_post": result}
+
+
+@app.delete("/pipeline/scheduled-posts/{scheduled_post_id}", dependencies=[Depends(require_token)])
+def cancel_scheduled_post(scheduled_post_id: int, tenant_id: str = Depends(require_token)):
+    with Session.begin() as db:
+        post = db.scalar(select(ScheduledPost).where(
+            ScheduledPost.id == scheduled_post_id,
+            ScheduledPost.tenant_id == tenant_id,
+        ))
+        if not post:
+            raise HTTPException(404, "Scheduled post not found")
+        if post.status not in {"scheduled", "queued", "paused", "cancelled"}:
+            raise HTTPException(409, "A running or completed post cannot be cancelled")
+        post.status = "cancelled"
+        post.next_run_at = None
+        post.updated_at = utcnow()
+        result = _scheduled_post_dict(post)
+    return {"scheduled_post": result}
+
+
+@app.post("/pipeline/scheduled-posts/run-due", dependencies=[Depends(require_token)])
+def run_due_scheduled_posts(
+    background_tasks: BackgroundTasks,
+    limit: int = Query(default=10, ge=1, le=100),
+    tenant_id: str = Depends(require_token),
+):
+    claimed_ids = _claim_due_scheduled_posts(tenant_id=tenant_id, limit=limit)
+    for scheduled_post_id in claimed_ids:
+        background_tasks.add_task(_execute_scheduled_post, scheduled_post_id)
+    return {"claimed": len(claimed_ids), "scheduled_post_ids": claimed_ids}
 
 
 @app.get("/pipeline/auto-produce/{job_id}", dependencies=[Depends(require_token)])
@@ -1786,6 +2325,7 @@ def list_agents():
 @api.get("/production-status")
 def production_status():
     missing = _production_missing()
+    image_missing = _production_missing(post_type="image")
     return {
         "research_configured": bool(agents.llm_provider()),
         "storage_configured": storage_pipeline.is_configured(),
@@ -1794,6 +2334,7 @@ def production_status():
         "tts_configured": media_pipeline.tts_is_configured(),
         "tts_provider": media_pipeline.tts_provider(),
         "visuals_configured": media_pipeline.visuals_are_configured(),
+        "image_visuals_configured": media_pipeline.image_visual_provider() is not None,
         "visual_provider": media_pipeline.visual_provider(),
         "pexels_configured": media_pipeline.pexels_is_configured(),
         "unsplash_configured": media_pipeline.unsplash_is_configured(),
@@ -1810,7 +2351,9 @@ def production_status():
             for platform, flag in PLATFORM_FLAGS.items()
         },
         "production_configured": not missing,
+        "image_production_configured": not image_missing,
         "missing": missing,
+        "image_missing": image_missing,
     }
 
 

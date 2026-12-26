@@ -120,6 +120,43 @@ class CloudinaryUploader:
         )
         return media_url
 
+    def upload_image(self, file_path: Path, title: str, *, dry_run: bool = False) -> str:
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", title).strip("-_").lower()[:60] or "image-post"
+        public_id = f"{slug}-{uuid4().hex[:12]}"
+        if dry_run:
+            return f"https://dry-run.invalid/{public_id}.png"
+
+        credentials = cloudinary_credentials()
+        if not credentials:
+            raise StorageError("Configure CLOUDINARY_URL or the CLOUDINARY_CLOUD_NAME/API_KEY/API_SECRET values")
+        cloud_name, api_key, api_secret = credentials
+        timestamp = str(int(time.time()))
+        signed_values = {"public_id": public_id, "timestamp": timestamp}
+        signature_base = "&".join(f"{key}={signed_values[key]}" for key in sorted(signed_values))
+        signature = hashlib.sha1(f"{signature_base}{api_secret}".encode("utf-8")).hexdigest()
+        endpoint = f"https://api.cloudinary.com/v1_1/{quote(cloud_name, safe='')}/image/upload"
+        try:
+            with file_path.open("rb") as media_file:
+                response = httpx.post(
+                    endpoint,
+                    data={
+                        "api_key": api_key,
+                        "timestamp": timestamp,
+                        "public_id": public_id,
+                        "signature": signature,
+                    },
+                    files={"file": (file_path.name, media_file, "image/png")},
+                    timeout=STORAGE_TIMEOUT,
+                )
+                response.raise_for_status()
+                result = response.json()
+        except (OSError, httpx.HTTPError, ValueError) as exc:
+            log.error("image_upload event=failed provider=cloudinary error_type=%s", type(exc).__name__)
+            raise StorageError(f"Cloudinary image upload failed ({type(exc).__name__})") from exc
+        if not isinstance(result, dict):
+            raise StorageError("Cloudinary returned invalid image upload data")
+        return _validate_https_url(result.get("secure_url"), require_mp4=False)
+
 
 class LegacyHttpUploader:
     def upload(self, file_path: Path, title: str, *, dry_run: bool = False) -> str:
@@ -168,6 +205,32 @@ class LegacyHttpUploader:
             round((time.monotonic() - started) * 1000),
         )
         return media_url
+
+    def upload_image(self, file_path: Path, title: str, *, dry_run: bool = False) -> str:
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", title).strip("-_").lower()[:60] or "image-post"
+        if dry_run:
+            return f"https://dry-run.invalid/{slug}.png"
+        endpoint = os.getenv("MEDIA_UPLOAD_URL", "").strip()
+        api_key = os.getenv("MEDIA_UPLOAD_API_KEY", "").strip()
+        if not endpoint or not api_key:
+            raise StorageError("Configure MEDIA_UPLOAD_URL and MEDIA_UPLOAD_API_KEY")
+        try:
+            with file_path.open("rb") as media_file:
+                response = httpx.post(
+                    endpoint,
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    files={"file": (file_path.name, media_file, "image/png")},
+                    data={"title": title, "content_type": "image/png"},
+                    timeout=STORAGE_TIMEOUT,
+                )
+                response.raise_for_status()
+                result = response.json()
+        except (OSError, httpx.HTTPError, ValueError) as exc:
+            log.error("image_upload event=failed provider=legacy error_type=%s", type(exc).__name__)
+            raise StorageError(f"Image upload failed ({type(exc).__name__})") from exc
+        if not isinstance(result, dict):
+            raise StorageError("Media upload provider returned invalid image data")
+        return _validate_https_url(result.get("media_url") or result.get("url"), require_mp4=False)
 
 
 def get_uploader(*, dry_run: bool = False):

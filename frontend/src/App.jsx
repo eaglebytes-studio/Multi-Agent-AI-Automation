@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 const API = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/+$/, '');
 const DEMO_TOKEN = import.meta.env.VITE_DEMO_TOKEN || '';
 const TOKEN_KEY = 'api_access_token';
-const PRODUCTION_PLATFORMS = ['Instagram Reels', 'YouTube Shorts', 'Facebook'];
+const PRODUCTION_PLATFORMS = ['Instagram Reels', 'YouTube Shorts', 'Facebook', 'LinkedIn'];
 const PRODUCTION_STAGES = [
   { id: 'researching', label: 'Research', stages: ['researching'], icon: 'search' },
   { id: 'scripting', label: 'Script', stages: ['scripting'], icon: 'script' },
@@ -806,6 +806,18 @@ function CompactStudio() {
   const [platform, setPlatform] = useState('YouTube Shorts');
   const [language, setLanguage] = useState('');
   const [dryRun, setDryRun] = useState(true);
+  const [postType, setPostType] = useState('video');
+  const [visualStyle, setVisualStyle] = useState('real_cinematic');
+  const [narrativeMode, setNarrativeMode] = useState('single');
+  const [seriesId, setSeriesId] = useState('');
+  const [episodeNumber, setEpisodeNumber] = useState('1');
+  const [scheduleMode, setScheduleMode] = useState('manual');
+  const [scheduleAt, setScheduleAt] = useState('');
+  const [dailySlots, setDailySlots] = useState('09:00, 18:00');
+  const [scheduleTimezone, setScheduleTimezone] = useState('Asia/Kolkata');
+  const [caption, setCaption] = useState('');
+  const [hashtags, setHashtags] = useState([]);
+  const [scheduledPosts, setScheduledPosts] = useState([]);
   const [busy, setBusy] = useState(false);
   const [viewMode, setViewMode] = useState(false);
   const [error, setError] = useState('');
@@ -923,14 +935,16 @@ function CompactStudio() {
 
   const load = useCallback(async () => {
     try {
-      const [readiness, recent, totals] = await Promise.all([
+      const [readiness, recent, totals, scheduled] = await Promise.all([
         request('/api/production-status', token),
         request('/pipeline/auto-produce?limit=25', token),
         request('/api/dashboard/stats', token),
+        request('/pipeline/scheduled-posts?limit=25', token),
       ]);
       setProductionStatus(readiness);
       const recentJobs = Array.isArray(recent?.jobs) ? recent.jobs : [];
       setProductionJobs(recentJobs);
+      setScheduledPosts(Array.isArray(scheduled?.scheduled_posts) ? scheduled.scheduled_posts : []);
       setJob((current) => current && !current.is_showcase ? current : recentJobs[0] || null);
       if (recentJobs[0] && !isProductionTerminal(recentJobs[0].status)) setBusy(true);
       setStats({ ...EMPTY_STATS, ...(totals || {}) });
@@ -941,6 +955,7 @@ function CompactStudio() {
         setViewMode(true);
         setProductionStatus(null);
         setProductionJobs([SHOWCASE_JOB]);
+        setScheduledPosts([]);
         setJob(SHOWCASE_JOB);
         setStats(EMPTY_STATS);
         setBusy(false);
@@ -1025,20 +1040,47 @@ function CompactStudio() {
   async function produce(event) {
     event.preventDefault();
     if (busy || viewMode) return;
+    if (scheduleMode === 'once' && !scheduleAt) {
+      setError('Choose a date and time for the scheduled post.');
+      return;
+    }
+    if (narrativeMode === 'episode' && !seriesId.trim()) {
+      setError('Enter a series name or ID for episode mode.');
+      return;
+    }
     setBusy(true);
     setJob(null);
     setError('');
     setMissing([]);
     const id = window.crypto?.randomUUID?.().replace(/-/g, '') || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     try {
-      const result = await request('/pipeline/auto-produce', token, {
+      const body = {
         niche: niche.trim(),
         platform,
         ...(language ? { language } : {}),
         target_account_ids: selectedAccountIds,
         dry_run: dryRun,
+        post_type: postType,
+        visual_style: visualStyle,
+        narrative_mode: narrativeMode,
+        ...(narrativeMode === 'episode' ? { series_id: seriesId.trim(), episode_number: Number(episodeNumber) } : {}),
+        ...(caption.trim() ? { caption: caption.trim() } : {}),
+        hashtags,
+        schedule: scheduleMode === 'manual'
+          ? { mode: 'manual', timezone: scheduleTimezone }
+          : scheduleMode === 'once'
+            ? { mode: 'cron', timezone: scheduleTimezone, run_at_iso: scheduleAt }
+            : { mode: 'cron', timezone: scheduleTimezone, slots: dailySlots.split(',').map((slot) => slot.trim()).filter(Boolean) },
         idempotency_key: `${dryRun ? 'dry-run' : 'live'}-${id}`,
-      });
+      };
+      const result = scheduleMode === 'manual'
+        ? await request('/pipeline/auto-produce', token, body)
+        : await request('/pipeline/scheduled-posts', token, body);
+      if (result?.scheduled_post) {
+        setScheduledPosts((current) => [result.scheduled_post, ...current.filter((item) => item.scheduled_post_id !== result.scheduled_post.scheduled_post_id)]);
+        setBusy(false);
+        return;
+      }
       if (!result?.job) throw new Error('The backend did not return a production job.');
       setJob(result.job);
       setProductionJobs((current) => [result.job, ...current.filter((item) => item.job_id !== result.job.job_id)].slice(0, 25));
@@ -1048,6 +1090,20 @@ function CompactStudio() {
       if (produceError.status === 401) setViewMode(true);
       setError(produceError.message);
       setMissing(Array.isArray(produceError.data?.missing) ? produceError.data.missing : []);
+    }
+  }
+
+  async function updateScheduledPost(post, action) {
+    try {
+      const response = action === 'cancel'
+        ? await request(`/pipeline/scheduled-posts/${post.scheduled_post_id}`, token, undefined, undefined, 30000, 'DELETE')
+        : await request(`/pipeline/scheduled-posts/${post.scheduled_post_id}/${action}`, token, undefined, undefined, 30000, 'POST');
+      const updated = response?.scheduled_post;
+      if (!updated) throw new Error('The backend did not return the updated scheduled post.');
+      setScheduledPosts((current) => current.map((item) => item.scheduled_post_id === updated.scheduled_post_id ? updated : item));
+    } catch (scheduleError) {
+      setError(scheduleError.message);
+      if (scheduleError.status === 401) setViewMode(true);
     }
   }
 
@@ -1165,10 +1221,10 @@ function CompactStudio() {
                   <div className="section-heading"><div><p className="eyebrow">{job?.is_showcase ? 'PUBLIC SHOWCASE' : 'LIVE OUTPUT'}</p><h2>{job ? job.is_showcase ? 'Sample completed job' : `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.is_showcase ? 'illustrative sample' : job.status.replace('_', ' ')}</span>}</div>
                   {job && <ProductionStageTracker job={job} />}
                   <div className="video-preview-frame">
-                    {job?.media_url && !job.media_url.includes('.invalid/') ? <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.is_showcase ? 'ILLUSTRATIVE SHOWCASE' : job?.media_url ? 'Dry-run preview' : '9:16 VIDEO PREVIEW'}</span><small>{job?.is_showcase ? job.script?.title : job?.media_url ? 'No video rendered in dry run' : 'Your rendered short will appear here'}</small></div>}
+                    {job?.media_url && !job.media_url.includes('.invalid/') ? job.post_type === 'image' ? <img className="generated-image-preview" src={job.media_url} alt={job.script?.title || 'Generated branded post'} /> : <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.is_showcase ? 'ILLUSTRATIVE SHOWCASE' : job?.media_url ? 'Dry-run preview' : postType === 'image' ? 'IMAGE POST PREVIEW' : '9:16 VIDEO PREVIEW'}</span><small>{job?.is_showcase ? job.script?.title : job?.media_url ? 'No media rendered in dry run' : 'Your generated post will appear here'}</small></div>}
                   </div>
                   {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
-                  {job?.status === 'completed' && job.media_url && !job.is_showcase && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><a className="button button-quiet" href={job.media_url} download>Download MP4 <Icon name="arrow" size={14} /></a><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
+                  {job?.status === 'completed' && job.media_url && !job.is_showcase && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><a className="button button-quiet" href={job.media_url} download>Download {job.post_type === 'image' ? 'Image' : 'MP4'} <Icon name="arrow" size={14} /></a><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
                   {job?.is_showcase && <div className="showcase-data"><span className="showcase-label">ILLUSTRATIVE SAMPLE · NO LIVE METRICS</span><strong>{job.script.title}</strong><p><b>Hook:</b> {job.script.hook}</p><details><summary>Inspect sample job payload</summary><pre>{JSON.stringify({ job_id: job.job_id, status: job.status, niche: job.niche, platform: job.platform, hook_score: job.hook_score, script: job.script, agent_trace: job.result.agent_trace }, null, 2)}</pre></details></div>}
                   {(error || job?.error) && <div className="production-error" role="alert"><strong>{failed ? `Failed at ${stageFromError(job.error) || 'production'}` : 'Production status'}</strong><span>{job?.error || error}</span></div>}
                 </article>
@@ -1206,6 +1262,28 @@ function CompactStudio() {
                     <label className="form-field"><span className="field-label">Platform</span><select className="text-input" value={platform} onChange={(event) => setPlatform(event.target.value)}>{PRODUCTION_PLATFORMS.map((value) => <option key={value}>{value}</option>)}</select></label>
                     <label className="form-field"><span className="field-label">Language</span><select className="text-input" value={language} onChange={(event) => setLanguage(event.target.value)}><option value="">Default ({productionStatus?.tts_default_language || 'en-US'})</option>{PRODUCTION_LANGUAGES.map((value) => <option key={value}>{value}</option>)}</select></label>
                   </div>
+                  <div className="production-options-grid">
+                    <label className="form-field"><span className="field-label">Post type</span><select className="text-input" value={postType} onChange={(event) => setPostType(event.target.value)}><option value="video">Video (Faceless)</option><option value="image">Image + Copy</option></select></label>
+                    {postType === 'video' && <label className="form-field"><span className="field-label">Video style</span><select className="text-input" value={visualStyle} onChange={(event) => setVisualStyle(event.target.value)}><option value="real_cinematic">Real Cinematic</option><option value="cartoon">Cartoon</option></select></label>}
+                    <label className="form-field"><span className="field-label">Series mode</span><select className="text-input" value={narrativeMode} onChange={(event) => setNarrativeMode(event.target.value)}><option value="single">Single Post</option><option value="episode">Episode Series</option></select></label>
+                  </div>
+                  {narrativeMode === 'episode' && <div className="studio-form-row"><label className="form-field"><span className="field-label">Series name / ID</span><input className="text-input" value={seriesId} onChange={(event) => setSeriesId(event.target.value)} maxLength={128} placeholder="e.g. garden-basics" required /></label><label className="form-field"><span className="field-label">Episode number</span><input className="text-input" type="number" min="1" max="100000" value={episodeNumber} onChange={(event) => setEpisodeNumber(event.target.value)} required /></label></div>}
+                  <div className="schedule-editor">
+                    <span className="field-label">Schedule timing</span>
+                    <div className="schedule-mode-options">{[['manual', 'Post Now'], ['once', 'Schedule Date/Time'], ['daily', 'Daily Slots']].map(([value, label]) => <button key={value} className={scheduleMode === value ? 'is-selected' : ''} type="button" onClick={() => setScheduleMode(value)} aria-pressed={scheduleMode === value}>{label}</button>)}</div>
+                    {scheduleMode === 'once' && <label className="form-field schedule-detail-field"><span className="field-label">Local date & time</span><input className="text-input" type="datetime-local" value={scheduleAt} onChange={(event) => setScheduleAt(event.target.value)} required /></label>}
+                    {scheduleMode === 'daily' && <label className="form-field schedule-detail-field"><span className="field-label">Daily slots (HH:MM, comma separated)</span><input className="text-input" value={dailySlots} onChange={(event) => setDailySlots(event.target.value)} placeholder="09:00, 18:00" /></label>}
+                    <label className="form-field schedule-timezone"><span className="field-label">Timezone</span><input className="text-input" value={scheduleTimezone} onChange={(event) => setScheduleTimezone(event.target.value)} placeholder="Asia/Kolkata" /></label>
+                    <small>{scheduleMode === 'manual' ? 'Start production immediately.' : scheduleMode === 'once' ? 'The server queue will create the production job at this time.' : 'Repeats daily at these local times; the backend scheduler must be running.'}</small>
+                  </div>
+                  <div className="form-field content-editor">
+                    <label className="field-label" htmlFor="post-caption">Editable caption & hashtags</label>
+                    <textarea id="post-caption" className="text-input topic-input" value={caption} onChange={(event) => setCaption(event.target.value)} maxLength={5000} rows={3} placeholder="Add or refine the post caption..." />
+                    <input className="text-input" aria-label="Hashtags separated by spaces or commas" value={hashtags.join(' ')} onChange={(event) => setHashtags(event.target.value.split(/[\s,]+/).filter(Boolean).slice(0, 30))} placeholder="#gardening #shorts" />
+                    <small className="platform-preview-label">{platform} preview</small>
+                    <div className="platform-content-preview">{caption.trim() || 'Your caption preview will appear here.'}{hashtags.length > 0 && <span>{hashtags.join(' ')}</span>}</div>
+                    <small>{platform === 'LinkedIn' ? 'Professional tone · concise hashtags' : platform === 'Facebook' ? 'Facebook Page / Reels caption' : platform === 'Instagram Reels' ? 'Reels caption with hashtags' : 'Shorts description and hashtags'} · {(caption || '').length}/5000 characters</small>
+                  </div>
                   <div className="watermark-preview"><span className="field-label">Video watermark</span><span className="watermark-preview-card"><BrandLogo className="watermark-preview-logo" /><strong>Eaglebytes</strong><small>BRAND MARK</small></span></div>
                   <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Safe default · builds a preview without publishing</small></span></label>
                   {!dryRun && !liveReady && <p className="production-live-note">Live production needs all providers and this platform enabled.</p>}
@@ -1213,6 +1291,17 @@ function CompactStudio() {
                   {missing.length > 0 && <div className="production-missing"><strong>Setup required</strong>{missing.map((item) => <p key={item.component}>{item.component}: {item.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}</p>)}</div>}
                   <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
                 </form>
+              </article>
+              <article className="panel scheduled-queue-panel">
+                <div className="section-heading"><div><p className="eyebrow">UPCOMING AUTOMATIONS</p><h2>Scheduled Queue</h2></div><span className="queue-count">{scheduledPosts.length} queued</span></div>
+                {scheduledPosts.length ? <div className="scheduled-queue-list">{scheduledPosts.map((post) => {
+                  const schedule = post.schedule || {};
+                  return <div className="scheduled-queue-item" key={post.scheduled_post_id}>
+                    <div className="scheduled-queue-copy"><strong>{post.niche || 'Scheduled post'}</strong><span>{post.next_run_at ? new Date(post.next_run_at).toLocaleString() : 'No next run'}</span></div>
+                    <div className="scheduled-queue-badges"><span>{post.post_type === 'image' ? 'Image' : 'Video'}</span>{post.post_type !== 'image' && <span>{post.visual_style === 'cartoon' ? 'Cartoon' : 'Real Cinematic'}</span>}{post.narrative_mode === 'episode' && <span>Episode {post.episode_number || ''}</span>}<span>{post.status}</span>{schedule.timezone && <span>{schedule.timezone}</span>}</div>
+                    <div className="scheduled-queue-actions">{post.status === 'paused' ? <button type="button" onClick={() => updateScheduledPost(post, 'resume')}>Resume</button> : ['scheduled', 'queued'].includes(post.status) ? <button type="button" onClick={() => updateScheduledPost(post, 'pause')}>Pause</button> : null}{['scheduled', 'queued', 'paused'].includes(post.status) && <button type="button" onClick={() => updateScheduledPost(post, 'cancel')}>Cancel</button>}</div>
+                  </div>;
+                })}</div> : <p className="scheduled-queue-empty">No scheduled posts yet. Choose a date/time or daily slots above to add one.</p>}
               </article>
             </>
           )}

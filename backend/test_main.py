@@ -18,6 +18,7 @@ for key in (
     "INSTAGRAM_OAUTH_CLIENT_ID", "INSTAGRAM_OAUTH_CLIENT_SECRET",
     "FACEBOOK_OAUTH_CLIENT_ID", "FACEBOOK_OAUTH_CLIENT_SECRET",
     "LINKEDIN_OAUTH_CLIENT_ID", "LINKEDIN_OAUTH_CLIENT_SECRET",
+    "ENABLE_LI",
 ):
     os.environ[key] = ""
 os.environ["PRODUCTION_JOB_STALE_SECONDS"] = "600"
@@ -314,8 +315,8 @@ animated_filter = animated_command[animated_command.index("-filter_complex") + 1
 assert animated_filter.count("zoompan=") == 3
 assert animated_filter.count("xfade=transition=fade:duration=0.35:") == 1
 assert animated_filter.count("xfade=transition=smoothleft:duration=0.35:") == 1
-assert "z='min(1.08,1+0.08*on/127)'" in animated_filter
-assert "z='max(1,1.08-0.08*on/127)'" in animated_filter
+assert "z='min(1+0.08,1+0.08*on/127)'" in animated_filter
+assert "z='max(1,1+0.08-0.08*on/127)'" in animated_filter
 assert "offset=3.883333" in animated_filter and "offset=7.766667" in animated_filter
 with tempfile.TemporaryDirectory() as caption_dir:
     captions_path = Path(caption_dir) / "captions.srt"
@@ -1210,6 +1211,7 @@ with TestClient(main.app) as client:
         "ENABLE_IG": True,
         "ENABLE_YT": True,
         "ENABLE_FB": False,
+        "ENABLE_LI": False,
     }
     assert agent_config["webhook_configured"] is False
     initial_production_status = client.get("/api/production-status", headers=AUTH).json()
@@ -1233,7 +1235,7 @@ with TestClient(main.app) as client:
     ]
     assert missing_by_component["tts"]["options"][1]["required_env"] == ["TTS_PROVIDER"]
     assert missing_by_component["tts"]["options"][1]["required_values"] == {"TTS_PROVIDER": "edge"}
-    assert [option["required_env"] for option in missing_by_component["visuals_or_video"]["options"]] == [
+    assert [option["required_env"] for option in missing_by_component["visuals"]["options"]] == [
         ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
         ["PEXELS_API_KEY"],
         ["UNSPLASH_ACCESS_KEY"],
@@ -1351,6 +1353,7 @@ with TestClient(main.app) as client:
         "content_item_id", "idempotency_key", "topic_hash", "title", "description", "hashtags",
         "media_url", "platform", "publish_at", "pinned_comment", "status", "hook_score",
         "dry_run", "video_url", "external_post_id", "script",
+        "post_type", "visual_style", "narrative_mode", "series_id", "episode_number", "caption",
     }
     assert webhook_payloads[0]["media_url"] == "https://media.example/garden.mp4"
     assert webhook_payloads[0]["publish_at"] == "2026-12-25T04:30:00Z"
@@ -1487,7 +1490,7 @@ with TestClient(main.app) as client:
     assert completed_job["media_url"] == "https://cdn.example.test/mock-production.mp4"
     assert completed_job["result"]["handoff"]["dispatch_status"] == "skipped"
     assert "Dry-run is enabled" in completed_job["result"]["handoff"]["dispatch_reason"]
-    assert completed_job["script"]["description"] and completed_job["script"]["hashtags"]
+    assert completed_job["script"]["description"] and completed_job["script"]["hashtags"], completed_job["script"]
     assert completed_job["script"]["seo_title"] == completed_job["script"]["title"]
     assert len(completed_job["script"]["hook_candidates"]) == 3
     assert completed_job["result"]["hook_score"] >= 70
@@ -1663,14 +1666,14 @@ with TestClient(main.app) as client:
     preflight_missing = {
         item["component"]: item for item in preflight_body["missing"]
     }
-    assert set(preflight_missing) == {"storage", "tts", "visuals_or_video"}
+    assert set(preflight_missing) == {"storage", "tts", "visuals"}
     assert preflight_missing["storage"]["options"][0]["missing_env"] == ["CLOUDINARY_URL"]
     assert preflight_missing["tts"]["options"][0]["missing_env"] == [
         "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY",
     ]
     assert preflight_missing["tts"]["options"][1]["missing_env"] == ["TTS_PROVIDER"]
     assert preflight_missing["tts"]["options"][1]["required_values"] == {"TTS_PROVIDER": "edge"}
-    assert [option["required_env"] for option in preflight_missing["visuals_or_video"]["options"]] == [
+    assert [option["required_env"] for option in preflight_missing["visuals"]["options"]] == [
         ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
         ["PEXELS_API_KEY"],
         ["UNSPLASH_ACCESS_KEY"],
@@ -1915,6 +1918,108 @@ with TestClient(main.app) as client:
     assert disabled_platform_missing[0]["component"] == "platform"
     assert disabled_platform_missing[0]["options"][0]["missing_env"] == ["ENABLE_IG"]
     assert len(queued_live_jobs) == 1
+
+    for invalid_schedule in (
+        {"mode": "cron", "timezone": "Not/A_Timezone", "slots": ["09:00"]},
+        {"mode": "cron", "timezone": "Asia/Kolkata", "slots": []},
+        {"mode": "cron", "timezone": "Asia/Kolkata", "slots": ["25:00"]},
+        {"mode": "cron", "timezone": "Asia/Kolkata", "slots": ["09:00"], "run_at_iso": "2030-01-01T10:00:00Z"},
+    ):
+        try:
+            main.ScheduleInput(**invalid_schedule)
+            raise AssertionError(f"Invalid schedule accepted: {invalid_schedule}")
+        except ValidationError:
+            pass
+    scheduled_for = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    scheduled_response = client.post("/pipeline/scheduled-posts", json={
+        "niche": "scheduled gardening post",
+        "platform": "Facebook",
+        "idempotency_key": "tenant-scheduled-post",
+        "schedule": {"mode": "cron", "timezone": "Asia/Kolkata", "run_at_iso": scheduled_for},
+        "post_type": "image",
+        "caption": "A scheduled tip",
+        "hashtags": ["#gardening"],
+    }, headers=tenant_a_headers)
+    assert scheduled_response.status_code == 200, scheduled_response.text
+    scheduled_post = scheduled_response.json()["scheduled_post"]
+    scheduled_id = scheduled_post["scheduled_post_id"]
+    assert scheduled_post["post_type"] == "image"
+    assert scheduled_post["status"] == "scheduled"
+    assert client.get("/pipeline/scheduled-posts", headers=tenant_b_headers).json()["scheduled_posts"] == []
+    assert client.post(f"/pipeline/scheduled-posts/{scheduled_id}/pause", headers=tenant_b_headers).status_code == 404
+    assert client.post(f"/pipeline/scheduled-posts/{scheduled_id}/pause", headers=tenant_a_headers).json()["scheduled_post"]["status"] == "paused"
+    assert client.post(f"/pipeline/scheduled-posts/{scheduled_id}/resume", headers=tenant_a_headers).json()["scheduled_post"]["status"] == "scheduled"
+    assert client.delete(f"/pipeline/scheduled-posts/{scheduled_id}", headers=tenant_a_headers).json()["scheduled_post"]["status"] == "cancelled"
+
+    with db.Session() as session:
+        session.add_all((
+            db.ProductionJob(
+                tenant_id="tenant-a", idempotency_key="episode-prior-1", niche="series",
+                platform="Facebook", status="completed", series_id="garden-series", episode_number=1,
+                script_json={"title": "Episode One", "description": "Prepare the soil"},
+            ),
+            db.ProductionJob(
+                tenant_id="tenant-a", idempotency_key="episode-prior-2", niche="series",
+                platform="Facebook", status="completed", series_id="garden-series", episode_number=2,
+                script_json={"title": "Episode Two", "description": "Plant the seeds"},
+            ),
+            db.ProductionJob(
+                tenant_id="tenant-b", idempotency_key="episode-other-tenant", niche="series",
+                platform="Facebook", status="completed", series_id="garden-series", episode_number=2,
+                script_json={"title": "Other tenant", "description": "Not visible"},
+            ),
+        ))
+        session.commit()
+    prior_episode_context = main._episode_summaries("tenant-a", "garden-series", 3)
+    assert [entry["episode_number"] for entry in prior_episode_context] == [1, 2]
+    assert [entry["summary"] for entry in prior_episode_context] == ["Prepare the soil", "Plant the seeds"]
+    assert main._episode_summaries("tenant-a", "garden-series", 1) == []
+
+    class CapturingEpisodeScriptProvider:
+        def __init__(self):
+            self.prior_episodes = None
+
+        def create_script(self, topic, platform, research):
+            self.prior_episodes = research["prior_episode_summaries"]
+            return production_pipeline.MockScriptProvider().create_script(topic, platform, research)
+
+    image_video_calls = []
+
+    class MockImageProducer:
+        def render_and_upload(self, script, uploader, **options):
+            image_video_calls.append(("image", options.get("visual_style")))
+            return {"status": "mock_image", "media_url": "https://cdn.example.test/post.png"}
+
+    class MockVideoProducer:
+        def render_and_upload(self, script, uploader):
+            image_video_calls.append(("video", None))
+            return {"status": "mock_video", "media_url": "https://cdn.example.test/post.mp4"}
+
+    original_image_producer = production_pipeline.DryRunImageMediaProducer
+    original_video_producer = production_pipeline.DryRunMediaProducer
+    production_pipeline.DryRunImageMediaProducer = MockImageProducer
+    production_pipeline.DryRunMediaProducer = MockVideoProducer
+    episode_script_provider = CapturingEpisodeScriptProvider()
+    try:
+        image_result = production_pipeline.run_production(
+            "gardening", "Facebook", dry_run=True, post_type="image", visual_style="cartoon",
+            narrative_mode="episode", episode_summaries=prior_episode_context,
+            script_provider=episode_script_provider, research_provider=production_pipeline.MockResearchProvider(),
+            uploader=object(),
+        )
+        video_result = production_pipeline.run_production(
+            "gardening", "Facebook", dry_run=True, post_type="video",
+            script_provider=production_pipeline.MockScriptProvider(),
+            research_provider=production_pipeline.MockResearchProvider(), uploader=object(),
+        )
+    finally:
+        production_pipeline.DryRunImageMediaProducer = original_image_producer
+        production_pipeline.DryRunMediaProducer = original_video_producer
+    assert image_result["post_type"] == "image" and image_result["media_url"].endswith(".png")
+    assert video_result["post_type"] == "video" and video_result["media_url"].endswith(".mp4")
+    assert image_video_calls == [("image", "cartoon"), ("video", None)]
+    assert episode_script_provider.prior_episodes == prior_episode_context
+
     main._run_production_job = original_production_worker
     main._ffmpeg_available = original_ffmpeg_available
     agents.send_to_activepieces = original_send_to_activepieces

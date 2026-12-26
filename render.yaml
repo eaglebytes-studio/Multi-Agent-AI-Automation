@@ -29,6 +29,8 @@ services:
         value: "true"
       - key: ENABLE_FB
         value: "true"
+      - key: ENABLE_LI
+        value: "false"
       # Required adapter pairs for live auto-production; choose visuals or video generation.
       - key: MEDIA_TTS_URL
         sync: false
