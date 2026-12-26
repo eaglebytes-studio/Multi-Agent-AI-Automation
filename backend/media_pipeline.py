@@ -1047,12 +1047,12 @@ def build_ffmpeg_command(
         "-map", f"{audio_index}:a:0",
         "-c:v", "libx264",
         "-preset", "ultrafast",
+        "-crf", "27",
         "-tune", "fastdecode",
         "-threads", "1",
     ])
     if format_length == "short":
         command.extend([
-            "-b:v", "2500k",
             "-maxrate", "2500k",
             "-bufsize", "5000k",
         ])

@@ -375,9 +375,10 @@ ffmpeg_command = media_pipeline.build_ffmpeg_command(
 assert "720:1280" in " ".join(ffmpeg_command)
 assert "subtitles=" in " ".join(ffmpeg_command)
 assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "ultrafast"
+assert ffmpeg_command[ffmpeg_command.index("-crf") + 1] == "27"
 assert "-tune" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-tune") + 1] == "fastdecode"
 assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "1"
-assert ffmpeg_command[ffmpeg_command.index("-b:v") + 1] == "2500k"
+assert "-b:v" not in ffmpeg_command
 assert ffmpeg_command[ffmpeg_command.index("-maxrate") + 1] == "2500k"
 assert ffmpeg_command[ffmpeg_command.index("-bufsize") + 1] == "5000k"
 assert ffmpeg_command[ffmpeg_command.index("-r") + 1] == "24"
@@ -984,6 +985,7 @@ try:
     assert "text='Eaglebytes'" in fallback_filter
     assert all(name not in fallback_filter for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
     assert fallback_command[fallback_command.index("-preset") + 1] == "ultrafast"
+    assert fallback_command[fallback_command.index("-crf") + 1] == "27"
     assert fallback_command[fallback_command.index("-tune") + 1] == "fastdecode"
     assert fallback_command[fallback_command.index("-threads") + 1] == "1"
     assert fallback_command[fallback_command.index("-r") + 1] == "24"
