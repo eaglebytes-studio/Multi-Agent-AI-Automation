@@ -1728,6 +1728,7 @@ with TestClient(main.app) as client:
     )
     assert recent_job["current_stage"] == "completed" and recent_job["stage_updated_at"]
     assert recent_jobs_response.json()["totals"]["jobs"] >= 1
+
     assert recent_jobs_response.json()["totals"]["views"] == 0
     assert client.patch(
         f"/pipeline/auto-produce/{production_job_id}/metrics",
@@ -1780,6 +1781,31 @@ with TestClient(main.app) as client:
     assert production_mocks["upload_title"] == completed_job["script"]["title"]
     with db.Session() as session:
         assert session.query(db.PipelineRun).count() == pipeline_count_before_dry_run
+
+    original_score_hook = main._score_hook
+    main._score_hook = lambda _hook: 60
+    try:
+        warning_response = client.post("/pipeline/auto-produce", json={
+            "niche": "cinematic nature documentary",
+            "platform": "YouTube Shorts",
+            "idempotency_key": "borderline-hook-warning",
+            "dry_run": True,
+        }, headers=AUTH)
+    finally:
+        main._score_hook = original_score_hook
+    assert warning_response.status_code == 200
+    warning_job_id = warning_response.json()["job"]["job_id"]
+    warning_job = client.get(
+        f"/pipeline/auto-produce/{warning_job_id}", headers=AUTH
+    ).json()["job"]
+    assert warning_job["status"] == "completed"
+    warning_trace = {
+        entry["agent_id"]: entry for entry in warning_job["result"]["agent_trace"]
+    }["retention_optimizer"]
+    assert warning_trace["status"] == "done"
+    assert warning_trace["hook_quality_warning"] is True
+    assert "60/100" in warning_trace["detail"]
+
     localized_response = client.post("/pipeline/auto-produce", json={
         "niche": "beginner home gardening",
         "platform": "Instagram Reels",
@@ -1821,6 +1847,9 @@ with TestClient(main.app) as client:
         raise AssertionError("Production accepted a hook below the required score")
     except production_pipeline.HookValidationError as exc:
         assert exc.hook_score < 70 and exc.retries_used == 2
+        assert f"{exc.hook_score}/100" in str(exc)
+        assert "70/100" in str(exc)
+        assert "50/100" in str(exc)
     assert bad_hook_provider.calls == 3
 
     class CandidateScriptProvider:
@@ -1853,6 +1882,25 @@ with TestClient(main.app) as client:
     assert candidate_result["hook_score"] >= 70
     assert candidate_result["script"]["seo_title"] == candidate_result["script"]["title"]
     assert candidate_result["agent_trace"][5]["status"] == "completed"
+    borderline_result = production_pipeline.run_production(
+        "home gardening",
+        "YouTube Shorts",
+        dry_run=True,
+        hook_scorer=lambda _hook: 60,
+        research_provider=production_pipeline.MockResearchProvider(),
+        script_provider=CandidateScriptProvider(),
+        media_producer=CandidateMediaProducer(),
+        uploader=mock_uploader,
+    )
+    borderline_optimizer = next(
+        entry for entry in borderline_result["agent_trace"]
+        if entry["agent_id"] == "retention_optimizer"
+    )
+    assert borderline_result["hook_score"] == 60
+    assert borderline_optimizer["status"] == "completed"
+    assert borderline_optimizer["hook_quality_warning"] is True
+    assert "60/100" in borderline_optimizer["detail"]
+    assert "70/100" in borderline_optimizer["detail"]
     storage_pipeline.get_uploader = real_get_uploader
     production_pipeline.DryRunMediaProducer.render_and_upload = real_dry_run_render
     agents.send_to_activepieces = real_send_to_activepieces

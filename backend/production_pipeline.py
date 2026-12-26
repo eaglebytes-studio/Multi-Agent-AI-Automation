@@ -14,6 +14,8 @@ import storage_pipeline
 from text_normalization import normalize_strings, normalize_text
 
 log = logging.getLogger("production_pipeline")
+HOOK_MINIMUM_SCORE = 70
+HOOK_WARNING_FLOOR = 50
 AGENT_ROLES = (
     "trend_scout",
     "competitor_analyzer",
@@ -48,9 +50,15 @@ class HookValidationError(ProductionError):
         retries_used: int,
         agent_trace: list[dict] | None = None,
     ):
-        super().__init__("The generated hook did not meet the minimum quality score")
+        super().__init__(
+            f"The generated hook scored {hook_score}/100, below the minimum quality "
+            f"threshold of {HOOK_MINIMUM_SCORE}/100 (hard rejection below "
+            f"{HOOK_WARNING_FLOOR}/100)"
+        )
         self.hook_score = hook_score
         self.retries_used = retries_used
+        self.minimum_score = HOOK_MINIMUM_SCORE
+        self.warning_floor = HOOK_WARNING_FLOOR
         self.agent_trace = agent_trace or initial_agent_trace()
 
 
@@ -616,15 +624,37 @@ def run_production(
         script["seo_title"] = script.get("seo_title") or script.get("title", "")
         finish_agent("retention_optimizer", optimizer_started)
         retries_used = attempt
-        if hook_score >= 70:
+        if hook_score >= HOOK_MINIMUM_SCORE:
             break
     else:
-        report_agent(
-            "retention_optimizer",
-            "failed",
-            detail=f"Best hook score {hook_score} remained below threshold 70 after {retries_used} retries",
-        )
-        raise HookValidationError(hook_score, retries_used, agent_trace)
+        if hook_score >= HOOK_WARNING_FLOOR:
+            warning_detail = (
+                f"hook_quality_warning: score {hook_score}/100 is below the preferred "
+                f"threshold of {HOOK_MINIMUM_SCORE}/100"
+            )
+            trace_by_id["retention_optimizer"]["hook_quality_warning"] = True
+            report_agent(
+                "retention_optimizer",
+                "completed",
+                detail=warning_detail,
+            )
+            log.warning(
+                "production_stage stage=scripting event=hook_quality_warning "
+                "score=%s minimum_score=%s",
+                hook_score,
+                HOOK_MINIMUM_SCORE,
+            )
+        else:
+            report_agent(
+                "retention_optimizer",
+                "failed",
+                detail=(
+                    f"Best hook score {hook_score}/100 is below the minimum threshold "
+                    f"{HOOK_MINIMUM_SCORE}/100 and hard rejection floor "
+                    f"{HOOK_WARNING_FLOOR}/100 after {retries_used} retries"
+                ),
+            )
+            raise HookValidationError(hook_score, retries_used, agent_trace)
     log.info("production_stage stage=scripting event=done")
     if on_step is not None:
         on_step("scripting_done")

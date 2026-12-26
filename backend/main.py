@@ -699,6 +699,11 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
                 "status": trace_statuses.get(item.get("status"), "idle"),
                 "latency_ms": max(0, latency) if isinstance(latency, int) else 0,
                 **({"detail": item["detail"]} if isinstance(item.get("detail"), str) else {}),
+                **(
+                    {"hook_quality_warning": True}
+                    if item.get("hook_quality_warning") is True
+                    else {}
+                ),
             })
         result["agent_trace"] = public_trace
     return {
@@ -1237,6 +1242,14 @@ def _run_production_job(job_id: int) -> None:
             on_step=mark_production_progress,
             on_agent=update_agent_trace,
         )
+        for production_agent in production.get("agent_trace", []):
+            if (
+                isinstance(production_agent, dict)
+                and production_agent.get("hook_quality_warning") is True
+            ):
+                job_agent = agent_trace_by_id.get(production_agent.get("agent_id"))
+                if job_agent is not None:
+                    job_agent["hook_quality_warning"] = True
         result = {
             "selected_topic": production["selected_topic"],
             "angle_summary": production["angle_summary"],
@@ -1306,7 +1319,14 @@ def _run_production_job(job_id: int) -> None:
             error_message=None,
         )
     except production_pipeline.HookValidationError as exc:
-        log.warning("production_job job_id=%s stage=scripting event=hook_failed", job_id)
+        log.warning(
+            "production_job job_id=%s stage=scripting event=hook_failed "
+            "hook_score=%s minimum_score=%s warning_floor=%s",
+            job_id,
+            exc.hook_score,
+            exc.minimum_score,
+            exc.warning_floor,
+        )
         finish_unstarted_agents("Not reached because hook quality validation failed")
         _update_production_job(
             job_id,
@@ -1315,6 +1335,8 @@ def _run_production_job(job_id: int) -> None:
             error_message=f"scripting failed: {str(exc)}",
             result_json={
                 "hook_score": exc.hook_score,
+                "minimum_score": exc.minimum_score,
+                "warning_floor": exc.warning_floor,
                 "retries_used": exc.retries_used,
                 "agent_trace": [dict(item) for item in agent_trace],
             },
