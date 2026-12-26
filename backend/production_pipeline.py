@@ -226,9 +226,10 @@ class LiveScriptProvider:
         video_context["grounded_summary"] = (
             f"{existing_summary}\nResearch angle: {research['angle_summary']}{continuity}"
         )
-        return agents.content_script(
+        result = agents.content_script(
             topic,
             platform,
+            fallback_topic=research.get("original_brief") or topic,
             hook_max_words=12,
             video_context=video_context,
             gemini_max_attempts=2,
@@ -237,7 +238,11 @@ class LiveScriptProvider:
             visual_style=research.get("visual_style", "real_cinematic"),
             format_length=research.get("format_length", "short"),
             world_consistency=continuity.strip() or None,
-        )["script"]
+        )
+        script = result["script"]
+        if result.get("scripting_diagnostics"):
+            script["_scripting_diagnostics"] = result["scripting_diagnostics"]
+        return script
 
 
 class MockScriptProvider:
@@ -507,6 +512,7 @@ def run_production(
         research = normalize_strings(research)
         if not isinstance(research, dict):
             raise ProductionError("Trend research must return a JSON object")
+        research["original_brief"] = niche
         research["trending_angles"] = research.get("trending_angles") or []
         research["competitor_analysis"] = research.get("competitor_analysis") or {
             "winning_hook_patterns": [],
@@ -532,6 +538,7 @@ def run_production(
     stage("scripting")
     retries_used = 0
     hook_score = 100
+    scripting_diagnostics = []
     for attempt in range(3):
         if on_step is not None:
             on_step("scripting_progress")
@@ -555,12 +562,34 @@ def run_production(
                 script["caption"] = normalize_text(caption)
             if hashtags:
                 script["hashtags"] = list(hashtags)
-        except Exception:
+        except Exception as exc:
+            diagnostics = getattr(exc, "scripting_diagnostics", None)
+            if not isinstance(diagnostics, list) or not diagnostics:
+                diagnostics = [agents.scripting_error_details(exc)]
+            detail = json.dumps(diagnostics, ensure_ascii=False)[:1200]
+            log.error(
+                "production_stage stage=scripting event=failed diagnostics=%s",
+                detail,
+            )
             finish_agent("hook_writer", hook_writer_started, "failed")
-            finish_agent("script_architect", architect_started, "failed")
+            finish_agent(
+                "script_architect",
+                architect_started,
+                "failed",
+                detail=f"Scripting failed: {detail}",
+            )
             raise
+        script_diagnostics = script.pop("_scripting_diagnostics", [])
+        if isinstance(script_diagnostics, list):
+            scripting_diagnostics.extend(script_diagnostics)
+        recovery_detail = None
+        if script_diagnostics:
+            recovery_detail = "Recovered from scripting LLM error(s): " + json.dumps(
+                script_diagnostics,
+                ensure_ascii=False,
+            )[:900]
         finish_agent("hook_writer", hook_writer_started)
-        finish_agent("script_architect", architect_started)
+        finish_agent("script_architect", architect_started, detail=recovery_detail)
 
         optimizer_started = start_agent("retention_optimizer")
         raw_candidates = script.get("hook_candidates")
@@ -660,6 +689,7 @@ def run_production(
         "angle_summary": research["angle_summary"],
         "research": research,
         "script": script,
+        "scripting_diagnostics": scripting_diagnostics,
         "hook_score": hook_score,
         "retries_used": retries_used,
         "agent_trace": [dict(entry) for entry in agent_trace],

@@ -1253,6 +1253,7 @@ def _run_production_job(job_id: int) -> None:
             "series_id": series_id,
             "episode_number": episode_number,
             "world_consistency": world_consistency,
+            "scripting_diagnostics": production.get("scripting_diagnostics", []),
             "caption": production["script"].get("caption"),
             "hashtags": production["script"].get("hashtags", []),
             "prior_episode_summaries": episode_summaries,
@@ -1320,7 +1321,21 @@ def _run_production_job(job_id: int) -> None:
         )
     except Exception as exc:
         stage = getattr(exc, "stage", None) or current_stage["name"]
-        if (
+        scripting_diagnostics = getattr(exc, "scripting_diagnostics", None)
+        trace_error_detail = f"{stage} stage failed"
+        if stage == "scripting":
+            if not isinstance(scripting_diagnostics, list) or not scripting_diagnostics:
+                scripting_diagnostics = [agents.scripting_error_details(exc)]
+            diagnostic_json = json.dumps(scripting_diagnostics, ensure_ascii=False)
+            error_message = f"scripting failed: {diagnostic_json}"
+            trace_error_detail = f"Scripting failed: {diagnostic_json[:1200]}"
+            log.error(
+                "production_job job_id=%s stage=%s event=failed diagnostics=%s",
+                job_id,
+                stage,
+                diagnostic_json,
+            )
+        elif (
             isinstance(exc, TimeoutError)
             or "timeout" in type(exc).__name__.lower()
             or isinstance(exc, agents.AgentError) and exc.status == 504
@@ -1358,7 +1373,7 @@ def _run_production_job(job_id: int) -> None:
                     item["agent_id"],
                     "failed",
                     elapsed,
-                    f"{stage} stage failed",
+                    trace_error_detail,
                 )
             elif item["status"] == "pending":
                 update_agent_trace(
@@ -1371,7 +1386,14 @@ def _run_production_job(job_id: int) -> None:
             status="failed",
             current_stage="failed",
             error_message=error_message,
-            result_json={"agent_trace": [dict(item) for item in agent_trace]},
+            result_json={
+                "agent_trace": [dict(item) for item in agent_trace],
+                **(
+                    {"scripting_diagnostics": scripting_diagnostics}
+                    if stage == "scripting"
+                    else {}
+                ),
+            },
         )
 
 

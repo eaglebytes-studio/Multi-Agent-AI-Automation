@@ -287,6 +287,70 @@ assert "The setting remains a balcony garden." in script_prompts[0]
 assert len(long_form_script["voiceover"].split()) == 500
 assert long_form_script["scenes"][0]["aspect_ratio"] == "16:9"
 assert "Landscape 16:9" in long_form_script["scenes"][0]["visual"]
+
+scripting_responses = iter([
+    "```json\n{malformed response}\n```",
+    json.dumps(SCRIPT),
+])
+scripting_retry_calls = []
+scripting_backoffs = []
+real_sleep = agents.time.sleep
+class ScriptingRetryUploader:
+    def upload(self, file_path, title, *, dry_run=False):
+        assert dry_run is True
+        return "https://cdn.example.test/scripting-retry.mp4"
+
+
+agents.call_llm = lambda prompt, **kwargs: (
+    scripting_retry_calls.append(prompt) or {"text": next(scripting_responses)}
+)
+agents.time.sleep = scripting_backoffs.append
+agents.video_discovery_context = lambda *args, **kwargs: {"source": "mock", "videos": []}
+try:
+    scripting_recovery = production_pipeline.run_production(
+        "urban gardening for beginners",
+        "YouTube Shorts",
+        dry_run=True,
+        research_provider=production_pipeline.MockResearchProvider(),
+        script_provider=production_pipeline.LiveScriptProvider(),
+        media_producer=production_pipeline.DryRunMediaProducer(),
+        uploader=ScriptingRetryUploader(),
+    )
+finally:
+    agents.call_llm = real_call_llm
+    agents.time.sleep = real_sleep
+    agents.video_discovery_context = real_video_discovery_context
+recovered_architect = {
+    entry["agent_id"]: entry for entry in scripting_recovery["agent_trace"]
+}["script_architect"]
+assert len(scripting_retry_calls) == 2
+assert scripting_backoffs == [0.5]
+assert recovered_architect["status"] == "completed"
+assert "Recovered from scripting LLM error" in recovered_architect["detail"]
+assert scripting_recovery["scripting_diagnostics"][0]["status_code"] == 502
+assert scripting_recovery["script"]["title"] == SCRIPT["title"]
+redacted_scripting_error = agents.scripting_error_details(
+    RuntimeError("upstream HTTP 503 token=do-not-log")
+)
+assert redacted_scripting_error["status_code"] == 503
+assert "do-not-log" not in redacted_scripting_error["snippet"]
+
+scripting_fallback_backoffs = []
+agents.call_llm = lambda *args, **kwargs: {"text": "```json\n{malformed}\n```"}
+agents.time.sleep = scripting_fallback_backoffs.append
+try:
+    scripting_fallback = agents.content_script(
+        "long cinematic brief about an urban garden",
+        "YouTube Shorts",
+        video_context={"videos": [], "grounded_summary": ""},
+    )
+finally:
+    agents.call_llm = real_call_llm
+    agents.time.sleep = real_sleep
+assert scripting_fallback["provider"] == "deterministic_fallback"
+assert len(scripting_fallback_backoffs) == 2
+assert len(scripting_fallback["script"]["voiceover"].split()) >= 80
+
 assert media_pipeline.visual_style_prompt(
     "a mysterious old observatory",
     "3d_animated",
@@ -1388,13 +1452,19 @@ with TestClient(main.app) as client:
     assert run("optimization", content_item_id=999).status_code == 404
 
     missing = run("content-script", topic="x")
-    assert missing.status_code == 503 and missing.json()["run"]["status"] == "error"
+    assert missing.status_code == 200
+    assert missing.json()["status"] == "success"
+    assert missing.json()["output_result"]["provider"] == "deterministic_fallback"
 
     os.environ["GROQ_API_KEY"] = "k"
     agents.httpx.post = reply(429, {"error": "rate limited"})
-    assert run("content-script", topic="x").status_code == 502
+    rate_limited_fallback = run("content-script", topic="x")
+    assert rate_limited_fallback.status_code == 200
+    assert rate_limited_fallback.json()["output_result"]["provider"] == "deterministic_fallback"
     agents.httpx.post = reply(200, {"choices": [{"message": {"content": "not json"}}]})
-    assert run("content-script", topic="x").status_code == 502
+    malformed_fallback = run("content-script", topic="x")
+    assert malformed_fallback.status_code == 200
+    assert malformed_fallback.json()["output_result"]["provider"] == "deterministic_fallback"
     agents.httpx.post = reply(200, {"choices": [{"message": {"content": json.dumps(SCRIPT)}}]})
     made = run("content-script", topic="x").json()
     item_id = made["output_result"]["content_item_id"]
@@ -1415,10 +1485,10 @@ with TestClient(main.app) as client:
     agents.httpx.post = real_post
 
     items = client.get("/api/content", headers=AUTH).json()
-    assert len(items) == 2 and items[-1]["status"] == "sent"
+    assert len(items) == 5 and any(item["status"] == "sent" for item in items)
     totals = client.get("/api/dashboard/stats", headers=AUTH).json()
-    assert (totals["total_runs"], totals["successful_runs"], totals["failed_runs"]) == (8, 4, 4), totals
-    assert totals["success_rate"] == 50.0 and totals["content_items"] == 2
+    assert (totals["total_runs"], totals["successful_runs"], totals["failed_runs"]) == (8, 7, 1), totals
+    assert totals["success_rate"] == 87.5 and totals["content_items"] == 5
 
     preflight = client.options("/api/runs", headers={"Origin": "https://frontend-livc.vercel.app", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"})
     assert preflight.headers["access-control-allow-origin"] == "https://frontend-livc.vercel.app"
@@ -2045,6 +2115,36 @@ with TestClient(main.app) as client:
         assert failed_tts_job.status == "failed"
         assert failed_tts_job.error_message == "tts timed out"
         assert "secret" not in failed_tts_job.error_message
+
+    scripting_failure_id = create_failure_job("scripting-diagnostic-failure")
+
+    def fail_during_scripting(*args, on_stage, on_agent, **kwargs):
+        on_stage("scripting")
+        on_agent("script_architect", "running", None, None)
+        failure = agents.AgentError("malformed model response", 502)
+        failure.scripting_diagnostics = [{
+            "status_code": 502,
+            "error_type": "AgentError",
+            "snippet": "malformed model response",
+        }]
+        raise failure
+
+    production_pipeline.run_production = fail_during_scripting
+    try:
+        original_production_worker(scripting_failure_id)
+    finally:
+        production_pipeline.run_production = original_run_production
+    with db.Session() as session:
+        failed_scripting_job = session.get(db.ProductionJob, scripting_failure_id)
+        assert failed_scripting_job.status == "failed"
+        assert "status_code" in failed_scripting_job.error_message
+        assert "AgentError" in failed_scripting_job.error_message
+        scripting_trace = {
+            entry["agent_id"]: entry
+            for entry in failed_scripting_job.result_json["agent_trace"]
+        }
+        assert scripting_trace["script_architect"]["status"] == "failed"
+        assert "malformed model response" in scripting_trace["script_architect"]["detail"]
 
     os.environ["ENABLE_IG"] = "false"
     disabled_platform_response = client.post("/pipeline/auto-produce", json={

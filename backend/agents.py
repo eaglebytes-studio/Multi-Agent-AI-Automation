@@ -11,7 +11,7 @@ import httpx
 import discovery
 from text_normalization import normalize_strings, normalize_text
 
-LLM_TIMEOUT = httpx.Timeout(90, connect=10)
+LLM_TIMEOUT = httpx.Timeout(60, connect=10)
 N8N_TIMEOUT = httpx.Timeout(30, connect=10)
 log = logging.getLogger("agents")
 
@@ -33,6 +33,77 @@ class AgentError(Exception):
     def __init__(self, message: str, status: int = 502):
         super().__init__(message)
         self.status = status
+
+
+def scripting_error_details(exc: Exception) -> dict:
+    message = str(exc)
+    upstream_statuses = re.findall(r"\bHTTP\s+(\d{3})\b", message, flags=re.IGNORECASE)
+    status_code = int(upstream_statuses[-1]) if upstream_statuses else getattr(exc, "status", None)
+    message = re.sub(r"https?://\S+", "[url]", message, flags=re.IGNORECASE)
+    message = re.sub(r"(?i)\bBearer\s+\S+", "Bearer [REDACTED]", message)
+    message = re.sub(
+        r"""(?i)(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|authorization|client[_-]?secret|secret|password)["']?\s*[:=]\s*["']?)[^"',\s}]+""",
+        r"\1[REDACTED]",
+        message,
+    )
+    snippet = " ".join(message.split())[:320]
+    return {
+        "status_code": status_code,
+        "error_type": type(exc).__name__,
+        "snippet": snippet or type(exc).__name__,
+    }
+
+
+def is_transient_scripting_error(exc: Exception) -> bool:
+    details = scripting_error_details(exc)
+    return (
+        details["status_code"] in {429, 502, 503, 504}
+        or isinstance(exc, (TimeoutError, httpx.TimeoutException))
+        or "timeout" in type(exc).__name__.casefold()
+    )
+
+
+def _extract_json_object(text: str) -> dict:
+    cleaned = re.sub(r"^\s*```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```\s*$", "", cleaned)
+    for start, character in enumerate(cleaned):
+        if character != "{":
+            continue
+        depth = 0
+        quoted = False
+        escaped = False
+        for index in range(start, len(cleaned)):
+            current = cleaned[index]
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif current == "\\":
+                    escaped = True
+                elif current == '"':
+                    quoted = False
+                continue
+            if current == '"':
+                quoted = True
+            elif current == "{":
+                depth += 1
+            elif current == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        value = json.loads(cleaned[start:index + 1])
+                    except ValueError:
+                        break
+                    if isinstance(value, dict):
+                        return value
+                    break
+    detail = scripting_error_details(AgentError(
+        f"The model did not return valid JSON: {cleaned[:320]}",
+    ))
+    raise AgentError(
+        f"The model did not return valid JSON (status_code={detail['status_code']}; "
+        f"error_type=AgentError; snippet={detail['snippet']})",
+        502,
+    )
 
 
 def env(name: str) -> str:
@@ -228,9 +299,16 @@ def call_llm(
 
 def parse_script(text: str, *, format_length: str = "short") -> dict:
     try:
-        script = json.loads(text)
-    except ValueError:
-        raise AgentError("The model did not return valid JSON")
+        script = _extract_json_object(text)
+    except AgentError:
+        raise
+    except (TypeError, ValueError) as exc:
+        details = scripting_error_details(exc)
+        raise AgentError(
+            f"The model did not return valid JSON (status_code=502; "
+            f"error_type={details['error_type']}; snippet={details['snippet']})",
+            502,
+        ) from exc
     script = normalize_strings(script)
     if not isinstance(script, dict) or not isinstance(script.get("scenes"), list) or not script["scenes"]:
         raise AgentError("The model's JSON is missing a title or scenes")
@@ -472,6 +550,68 @@ def video_discovery_context(topic: str, *, gemini_max_attempts: int | None = Non
     })
 
 
+def deterministic_content_script(
+    topic: str,
+    platform: str,
+    *,
+    language: str = "en-US",
+    genre: str = "auto",
+    visual_style: str = "real_cinematic",
+    format_length: str = "short",
+) -> dict:
+    subject = normalize_text(topic)[:240].strip() or "the creative brief"
+    title = f"Understanding {subject}"[:39].rstrip()
+    hook_candidates = [
+        f"What should you know about {subject}?",
+        f"Here is a clearer way to explore {subject}.",
+        f"Let us break down {subject} step by step.",
+    ]
+    beats = (
+        f"Begin with the central idea of {subject}. Establish the question, give the audience useful context, and show why this subject deserves a closer look. "
+        f"Use a clear opening image and explain the goal in plain language for {platform}.",
+        f"Move into the first detail of {subject}. Separate what is known from what still needs context, then connect the detail to a practical example. "
+        f"Keep the visual focused, the narration measured, and the explanation appropriate for {genre}.",
+        f"Build the next beat around a meaningful contrast in {subject}. Show how the parts connect, point out a common misunderstanding, and clarify the main takeaway. "
+        f"Use {visual_style} direction without relying on unsupported claims.",
+        f"Bring the explanation of {subject} toward a useful conclusion. Recap the key idea, suggest one reasonable next step, and leave room for the viewer to decide what matters. "
+        f"Keep the narration natural in {language} and tailored to {format_length} pacing.",
+    )
+    target_words = {"short": 80, "episode": 450, "film": 1300}[format_length]
+    words = []
+    beat_index = 0
+    while len(words) < target_words:
+        words.extend(beats[beat_index % len(beats)].split())
+        beat_index += 1
+    voiceover = " ".join(words[:target_words]).rstrip(" ,;:") + "."
+    scene_count = {"short": 4, "episode": 6, "film": 8}[format_length]
+    voiceover_words = voiceover.split()
+    scenes = []
+    for index in range(scene_count):
+        start = index * len(voiceover_words) // scene_count
+        end = (index + 1) * len(voiceover_words) // scene_count
+        framing = "vertical 9:16" if format_length == "short" else "landscape 16:9"
+        scenes.append({
+            "visual": (
+                f"Faceless {framing} B-roll for {subject}: establish one clear visual detail, "
+                f"using {genre} tone and {visual_style} treatment."
+            ),
+            "voiceover": " ".join(voiceover_words[start:end]),
+            "on_screen_caption": "",
+        })
+    return parse_script(json.dumps({
+        "title": title,
+        "seo_title": title,
+        "hook": hook_candidates[0],
+        "hook_candidates": hook_candidates,
+        "voiceover": voiceover,
+        "scenes": scenes,
+        "description": f"A structured {format_length} explainer about {subject}.",
+        "hashtags": ["#Shorts", "#Explainer", "#Learn"],
+        "pinned_comment": "What detail would you explore next?",
+        "caption": f"Explore the key ideas in {subject}.",
+    }), format_length=format_length)
+
+
 def trend_research(topic: str, platform: str) -> dict:
     topic = normalize_text(topic)
     video_context = video_discovery_context(topic)
@@ -494,6 +634,7 @@ def content_script(
     topic: str,
     platform: str,
     *,
+    fallback_topic: str | None = None,
     hook_max_words: int | None = None,
     video_context: dict | None = None,
     gemini_max_attempts: int | None = None,
@@ -556,22 +697,70 @@ def content_script(
         f"{hook_guidance}"
         f"{script_shape}"
     )
-    if gemini_max_attempts is not None:
-        result = call_llm(
-            prompt,
-            as_json=True,
-            gemini_max_attempts=gemini_max_attempts,
-        )
-    else:
-        result = call_llm(prompt, as_json=True)
-    script = parse_script(result["text"], format_length=format_length)
-    minimum_words = {"short": 80, "episode": 450, "film": 1300}[format_length]
-    if len(script["voiceover"].split()) < minimum_words:
-        raise AgentError(
-            f"The generated {format_length} narration is too short; expected at least {minimum_words} words"
-        )
+    result = None
+    script = None
+    diagnostics = []
+    for attempt in range(3):
+        try:
+            if gemini_max_attempts is not None:
+                result = call_llm(
+                    prompt,
+                    as_json=True,
+                    gemini_max_attempts=gemini_max_attempts,
+                )
+            else:
+                result = call_llm(prompt, as_json=True)
+            script = parse_script(result["text"], format_length=format_length)
+            minimum_words = {"short": 80, "episode": 450, "film": 1300}[format_length]
+            if len(script["voiceover"].split()) < minimum_words:
+                raise AgentError(
+                    f"The generated {format_length} narration is too short; expected at least {minimum_words} words"
+                )
+            break
+        except Exception as exc:
+            detail = scripting_error_details(exc)
+            diagnostics.append(detail)
+            retryable = is_transient_scripting_error(exc)
+            log.warning(
+                "scripting_llm_attempt_failed attempt=%s max_attempts=3 status_code=%s "
+                "error_type=%s snippet=%s",
+                attempt + 1,
+                detail["status_code"],
+                detail["error_type"],
+                detail["snippet"],
+            )
+            if retryable and attempt < 2:
+                delay = 0.5 * (2 ** attempt)
+                time.sleep(delay)
+                continue
+            if retryable:
+                script = deterministic_content_script(
+                    fallback_topic or topic,
+                    platform,
+                    language=language,
+                    genre=genre,
+                    visual_style=visual_style,
+                    format_length=format_length,
+                )
+                result = {
+                    "provider": "deterministic_fallback",
+                    "model": None,
+                    "text": "",
+                    "sources": [],
+                }
+                log.warning(
+                    "scripting_fallback event=used reason=llm_unavailable attempts=%s",
+                    len(diagnostics),
+                )
+                break
+            exc.scripting_diagnostics = diagnostics
+            raise
+    if script is None or result is None:
+        raise AgentError("Scripting did not produce a result", 502)
     result["script"] = script
     result["video_discovery"] = video_context
+    if diagnostics:
+        result["scripting_diagnostics"] = diagnostics
     return normalize_strings(result)
 
 
