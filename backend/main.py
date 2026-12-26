@@ -202,13 +202,13 @@ OAUTH_PROVIDERS = {
         "scopes": "instagram_basic,instagram_content_publish,pages_show_list",
         "token_method": "GET",
     },
-    "tiktok": {
-        "client_id_env": "TIKTOK_OAUTH_CLIENT_KEY",
-        "client_secret_env": "TIKTOK_OAUTH_CLIENT_SECRET",
-        "authorize_url": "https://www.tiktok.com/v2/auth/authorize/",
-        "token_url": "https://open.tiktokapis.com/v2/oauth/token/",
-        "scopes": "user.info.basic,video.publish",
-        "token_method": "POST",
+    "facebook": {
+        "client_id_env": "FACEBOOK_OAUTH_CLIENT_ID",
+        "client_secret_env": "FACEBOOK_OAUTH_CLIENT_SECRET",
+        "authorize_url": "https://www.facebook.com/v21.0/dialog/oauth",
+        "token_url": "https://graph.facebook.com/v21.0/oauth/access_token",
+        "scopes": "pages_show_list,pages_read_engagement,pages_manage_posts,publish_video",
+        "token_method": "GET",
     },
     "linkedin": {
         "client_id_env": "LINKEDIN_OAUTH_CLIENT_ID",
@@ -283,15 +283,7 @@ def _oauth_json(method: str, url: str, **kwargs) -> dict:
 
 
 def _oauth_token_data(platform: str, config: dict, code: str | None = None, refresh_token: str | None = None) -> dict:
-    if platform == "tiktok":
-        payload = {
-            "client_key": config["client_id"],
-            "client_secret": config["client_secret"],
-            "grant_type": "refresh_token" if refresh_token else "authorization_code",
-            "redirect_uri": config["redirect_uri"],
-        }
-        payload["refresh_token" if refresh_token else "code"] = refresh_token or code
-    elif refresh_token:
+    if refresh_token:
         payload = {
             "client_id": config["client_id"],
             "client_secret": config["client_secret"],
@@ -306,9 +298,9 @@ def _oauth_token_data(platform: str, config: dict, code: str | None = None, refr
             "code": code,
             "redirect_uri": config["redirect_uri"],
         }
-    method = "GET" if platform == "instagram" and refresh_token else config["token_method"]
+    method = "GET" if platform in {"instagram", "facebook"} else config["token_method"]
     if method == "GET":
-        if platform == "instagram" and refresh_token:
+        if refresh_token:
             payload = {
                 "grant_type": "fb_exchange_token",
                 "client_id": config["client_id"],
@@ -356,13 +348,16 @@ def _oauth_account_profile(platform: str, access_token: str) -> tuple[str, str]:
                     break
         external_id = linked_account.get("id") if linked_account else None
         handle = linked_account.get("username") if linked_account else None
-    elif platform == "tiktok":
+    elif platform == "facebook":
         profile = _oauth_json(
-            "GET", "https://open.tiktokapis.com/v2/user/info/",
-            headers=headers, params={"fields": "open_id,display_name"},
+            "GET",
+            "https://graph.facebook.com/v21.0/me/accounts",
+            headers=headers,
+            params={"fields": "id,name,access_token"},
         )
-        user = profile.get("data", {}).get("user", {}) if isinstance(profile.get("data"), dict) else {}
-        external_id, handle = user.get("open_id"), user.get("display_name")
+        pages = profile.get("data")
+        page = pages[0] if isinstance(pages, list) and pages and isinstance(pages[0], dict) else {}
+        external_id, handle = page.get("id"), page.get("name")
     else:
         profile = _oauth_json("GET", "https://api.linkedin.com/v2/userinfo", headers=headers)
         external_id, handle = profile.get("sub"), profile.get("name") or profile.get("email")
@@ -1247,9 +1242,8 @@ def start_integration_connect(platform: str, tenant_id: str = Depends(require_to
             tenant_id=tenant_id,
             platform=platform,
         ))
-    client_key = "client_key" if platform == "tiktok" else "client_id"
     params = {
-        client_key: config["client_id"],
+        "client_id": config["client_id"],
         "redirect_uri": config["redirect_uri"],
         "response_type": "code",
         "scope": config["scopes"],
@@ -1347,7 +1341,7 @@ def refresh_connected_account(
         external_id = account.external_account_id
     config = _oauth_config(platform)
     try:
-        if platform == "instagram":
+        if platform in {"instagram", "facebook"}:
             old_access = _decrypt_oauth_token(encrypted_access)
             token_data = _oauth_token_data(platform, config, refresh_token=old_access)
         else:

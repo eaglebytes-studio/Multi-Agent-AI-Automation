@@ -16,7 +16,7 @@ for key in (
     "TENANT_API_KEYS", "OAUTH_ENCRYPTION_KEY", "OAUTH_REDIRECT_BASE_URL", "FRONTEND_BASE_URL",
     "YOUTUBE_OAUTH_CLIENT_ID", "YOUTUBE_OAUTH_CLIENT_SECRET",
     "INSTAGRAM_OAUTH_CLIENT_ID", "INSTAGRAM_OAUTH_CLIENT_SECRET",
-    "TIKTOK_OAUTH_CLIENT_KEY", "TIKTOK_OAUTH_CLIENT_SECRET",
+    "FACEBOOK_OAUTH_CLIENT_ID", "FACEBOOK_OAUTH_CLIENT_SECRET",
     "LINKEDIN_OAUTH_CLIENT_ID", "LINKEDIN_OAUTH_CLIENT_SECRET",
 ):
     os.environ[key] = ""
@@ -36,6 +36,7 @@ import subprocess
 import httpx
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect, text
 
 import agents
@@ -826,6 +827,20 @@ with TestClient(main.app) as client:
     os.environ["OAUTH_ENCRYPTION_KEY"] = Fernet.generate_key().decode("ascii")
     os.environ["OAUTH_REDIRECT_BASE_URL"] = "http://backend.example.test"
     os.environ["FRONTEND_BASE_URL"] = "http://studio.example.test"
+    assert set(main.OAUTH_PROVIDERS) == {"youtube", "instagram", "facebook", "linkedin"}
+    assert main.AutoProduceInput(niche="test", platform="Facebook").platform == "Facebook"
+    assert main.PipelineInput(topic="test", platform="Facebook", idempotency_key="facebook-test").platform == "Facebook"
+    try:
+        main.AutoProduceInput(niche="test", platform="TikTok")
+        raise AssertionError("TikTok should no longer be accepted as a production platform")
+    except ValidationError:
+        pass
+    try:
+        main.PipelineInput(topic="test", platform="TikTok", idempotency_key="tiktok-test")
+        raise AssertionError("TikTok should no longer be accepted as a pipeline platform")
+    except ValidationError:
+        pass
+    assert client.get("/integrations/tiktok/connect", headers=tenant_a_headers).status_code == 404
 
     with db.Session() as session:
         account_a = db.ConnectedAccount(
@@ -1029,6 +1044,62 @@ with TestClient(main.app) as client:
         )
         assert disconnected.json() == {"disconnected": True}
         assert all(call[1] for call in oauth_http_calls)
+    finally:
+        main.httpx.request = original_oauth_request
+
+    os.environ["FACEBOOK_OAUTH_CLIENT_ID"] = "facebook-client"
+    os.environ["FACEBOOK_OAUTH_CLIENT_SECRET"] = "facebook-client-secret"
+    facebook_connect = client.get("/integrations/facebook/connect", headers=tenant_a_headers)
+    assert facebook_connect.status_code == 200
+    facebook_query = parse_qs(urlparse(facebook_connect.json()["authorization_url"]).query)
+    assert facebook_query["client_id"] == ["facebook-client"]
+    assert facebook_query["redirect_uri"] == ["http://backend.example.test/integrations/facebook/callback"]
+    assert "pages_show_list" in facebook_query["scope"][0]
+    facebook_oauth_state = facebook_query["state"][0]
+    facebook_token_calls = []
+
+    def fake_facebook_oauth_request(method, url, **kwargs):
+        facebook_token_calls.append((method, url, kwargs))
+        if url == "https://graph.facebook.com/v21.0/oauth/access_token":
+            params = kwargs.get("params", {})
+            return httpx.Response(200, json={
+                "access_token": "facebook-refreshed-secret" if "fb_exchange_token" in params else "facebook-user-secret",
+                "expires_in": 3600,
+            })
+        if url == "https://graph.facebook.com/v21.0/me/accounts":
+            return httpx.Response(200, json={
+                "data": [{
+                    "id": "facebook-page-id",
+                    "name": "Eaglebytes Page",
+                    "access_token": "facebook-page-secret",
+                }],
+            })
+        raise AssertionError(f"Unexpected Facebook OAuth request URL: {url}")
+
+    main.httpx.request = fake_facebook_oauth_request
+    try:
+        facebook_callback = client.get(
+            "/integrations/facebook/callback",
+            params={"code": "facebook-authorization-code", "state": facebook_oauth_state},
+            follow_redirects=False,
+        )
+        assert facebook_callback.status_code == 303
+        assert "integration_result=connected" in facebook_callback.headers["location"]
+        facebook_account = next(
+            row for row in client.get("/integrations/accounts", headers=tenant_a_headers).json()["accounts"]
+            if row["platform"] == "facebook"
+        )
+        assert facebook_account["handle"] == "Eaglebytes Page"
+        assert "facebook-user-secret" not in json.dumps(facebook_account)
+        assert "facebook-page-secret" not in json.dumps(facebook_account)
+        refreshed_facebook = client.post(
+            f"/integrations/facebook/accounts/{facebook_account['id']}/refresh",
+            headers=tenant_a_headers,
+        )
+        assert refreshed_facebook.status_code == 200
+        assert refreshed_facebook.json()["account"]["status"] == "connected"
+        assert "facebook-refreshed-secret" not in refreshed_facebook.text
+        assert any("fb_exchange_token" in call[2].get("params", {}) for call in facebook_token_calls)
     finally:
         main.httpx.request = original_oauth_request
 

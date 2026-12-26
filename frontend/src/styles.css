@@ -958,7 +958,7 @@ select.text-input option { background: #18181b; color: #f4f4f5; }
 .integration-mark { display: inline-grid; width: 27px; height: 27px; flex: 0 0 auto; place-items: center; border: 1px solid rgba(167,139,250,.2); border-radius: 8px; background: rgba(139,92,246,.09); color: #d3c7ff; font-family: var(--display); font-size: 9px; font-weight: 800; }
 .mark-youtube { border-color: rgba(248,113,113,.25); background: rgba(239,68,68,.09); color: #fca5a5; }
 .mark-instagram { border-color: rgba(244,114,182,.24); background: rgba(217,70,139,.09); color: #f9a8d4; }
-.mark-tiktok { border-color: rgba(103,232,249,.2); background: rgba(8,145,178,.09); color: #a5f3fc; }
+.mark-facebook { border-color: rgba(96,165,250,.22); background: rgba(37,99,235,.1); color: #93c5fd; }
 .mark-linkedin { border-color: rgba(96,165,250,.22); background: rgba(37,99,235,.1); color: #93c5fd; }
 .integration-platform-name { display: grid; min-width: 0; flex: 1; gap: 2px; }
 .integration-platform-name strong { overflow: hidden; color: #e7e7ec; font-size: 9px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }

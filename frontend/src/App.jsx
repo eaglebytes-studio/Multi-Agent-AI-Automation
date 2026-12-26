@@ -160,7 +160,7 @@ const STUDIO_NAV_ITEMS = [
 const SOCIAL_PLATFORMS = [
   { id: 'youtube', label: 'YouTube Shorts', mark: 'YT' },
   { id: 'instagram', label: 'Instagram Reels', mark: 'IG' },
-  { id: 'tiktok', label: 'TikTok', mark: 'TT' },
+  { id: 'facebook', label: 'Facebook', mark: 'FB' },
   { id: 'linkedin', label: 'LinkedIn', mark: 'in' },
 ];
 const STUDIO_DOCK_ITEMS = [
