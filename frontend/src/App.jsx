@@ -153,14 +153,26 @@ function BrandLogo({ className = '' }) {
 
 function ProductionWorkflow({ job }) {
   const [selectedNode, setSelectedNode] = useState(PRODUCTION_WORKFLOW[0].id);
+  const [reducedMotion, setReducedMotion] = useState(
+    () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || false,
+  );
   const failed = ['failed', 'hook_failed'].includes(job?.status);
   const failedStage = failed ? stageFromError(job?.error) || (job?.status === 'hook_failed' ? 'scripting' : null) : null;
   const activeStage = failed ? failedStage : job?.current_stage;
   const activeIndex = PRODUCTION_WORKFLOW.findIndex(({ stages }) => stages.includes(activeStage));
+  const energized = Boolean(job) && (job.status === 'completed' || !isProductionTerminal(job.status));
 
   useEffect(() => {
     if (activeIndex >= 0) setSelectedNode(PRODUCTION_WORKFLOW[activeIndex].id);
   }, [job?.job_id, activeStage]);
+
+  useEffect(() => {
+    const preference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    if (!preference) return undefined;
+    const updatePreference = () => setReducedMotion(preference.matches);
+    preference.addEventListener?.('change', updatePreference);
+    return () => preference.removeEventListener?.('change', updatePreference);
+  }, []);
 
   const selected = PRODUCTION_WORKFLOW.find(({ id }) => id === selectedNode) || PRODUCTION_WORKFLOW[0];
   return (
@@ -171,25 +183,34 @@ function ProductionWorkflow({ job }) {
       </div>
       <div className="workflow-scroll">
         <div className="workflow-canvas">
-        <svg className="workflow-connectors" viewBox="0 0 1200 144" preserveAspectRatio="none" aria-hidden="true">
+        <svg className="workflow-connectors" viewBox="0 0 1200 146" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="workflow-flow-gradient" x1="0" x2="1">
+              <stop offset="0" stopColor="#a78bfa" />
+              <stop offset="1" stopColor="#67e8f9" />
+            </linearGradient>
+            <marker id="workflow-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse">
+              <path d="M1 1 7 4 1 7" fill="none" stroke="#94a3b8" strokeWidth="1.4" />
+            </marker>
+          </defs>
           {PRODUCTION_WORKFLOW.slice(0, -1).map((node, index) => {
-            const start = 184 + index * 200;
+            const start = 173 + index * 205;
             const end = start + 32;
-            const path = `M ${start} 72 C ${start + 12} 48, ${end - 12} 96, ${end} 72`;
+            const path = `M ${start} 73 C ${start + 10} 73, ${end - 10} 73, ${end} 73`;
             const active = Boolean(job) && (job.status === 'completed' || index < activeIndex);
-            const flowing = Boolean(job) && !isProductionTerminal(job.status) && index === activeIndex;
             return (
               <g key={node.id}>
-                <path className="workflow-track" d={path} />
+                <path className="workflow-track" d={path} markerEnd="url(#workflow-arrow)" />
                 {active && <path className="workflow-complete-line" d={path} />}
-                {flowing && (
-                  <>
-                    <path className="workflow-flow-line" d={path} />
-                    <circle className="workflow-packet" r="3">
-                      <animateMotion dur="1.35s" repeatCount="indefinite" path={path} />
-                    </circle>
-                  </>
-                )}
+                <path className={`workflow-flow-line ${energized ? 'is-energized' : ''} ${index === activeIndex && !failed ? 'is-current' : ''}`} d={path} />
+                <circle
+                  className={`workflow-packet ${energized ? 'is-energized' : ''}`}
+                  cx={reducedMotion ? (start + end) / 2 : 0}
+                  cy={reducedMotion ? 73 : 0}
+                  r="3"
+                >
+                  {!reducedMotion && <animateMotion dur={energized ? '1.2s' : '2.4s'} repeatCount="indefinite" path={path} />}
+                </circle>
               </g>
             );
           })}
