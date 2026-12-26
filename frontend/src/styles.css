@@ -718,3 +718,81 @@ select.text-input option { background: #18181b; color: #f4f4f5; }
   .workflow-canvas .workflow-node.is-selected,
   .workflow-canvas .workflow-node.node-running { animation: none; }
 }
+
+.workflow-panel { padding: 17px 18px 13px; }
+.workflow-panel .section-heading { align-items: center; }
+.agent-workflow-legend { display: inline-flex; align-items: center; gap: 7px; border: 1px solid rgba(167, 139, 250, .2); border-radius: 999px; padding: 6px 9px; background: rgba(139, 92, 246, .08); color: #c4b5fd; font-family: var(--mono); font-size: 8px; white-space: nowrap; }
+.agent-workflow-legend i { width: 6px; height: 6px; border-radius: 50%; background: #a78bfa; box-shadow: 0 0 8px rgba(167, 139, 250, .7); }
+.agent-workflow-scroll { overflow-x: auto; overflow-y: hidden; margin: 13px -2px 0; padding: 2px 2px 8px; scrollbar-color: #363344 transparent; scrollbar-width: thin; }
+.agent-workflow-canvas { position: relative; width: 1200px; min-width: 1200px; height: 790px; overflow: hidden; border: 1px solid rgba(148, 163, 184, .12); border-radius: 12px; background-color: #0a0c13; background-image: radial-gradient(circle, rgba(148, 163, 184, .2) 1px, transparent 1.4px), linear-gradient(145deg, rgba(139, 92, 246, .035), transparent 44%, rgba(34, 211, 238, .025)); background-position: 0 0, center; background-size: 22px 22px, cover; }
+.agent-flow-svg { position: absolute; z-index: 1; inset: 0 auto auto 0; display: block; width: 1200px; height: 790px; overflow: visible; pointer-events: none; }
+.agent-flow-track, .agent-flow-dash { fill: none; stroke-linecap: round; }
+.agent-flow-track { stroke: rgba(148, 163, 184, .28); stroke-width: 1.25; }
+.agent-flow-dash { stroke: rgba(167, 139, 250, .75); stroke-width: 1.7; stroke-dasharray: 8 10; opacity: .72; filter: drop-shadow(0 0 3px rgba(139, 92, 246, .45)); animation: agentFlowDash 2.8s linear infinite; }
+.agent-flow-dash.is-energized { stroke: url(#agent-flow-gradient); stroke-width: 2.2; opacity: 1; filter: drop-shadow(0 0 6px rgba(103, 232, 249, .7)); animation-duration: 1.2s; }
+.agent-flow-pulse { fill: #c4b5fd; filter: drop-shadow(0 0 5px rgba(167, 139, 250, .9)); }
+.agent-flow-pulse.is-energized { fill: #a5f3fc; filter: drop-shadow(0 0 7px rgba(103, 232, 249, .95)); }
+.agent-tier-label { position: absolute; z-index: 2; left: 18px; color: #7d8293; font-family: var(--mono); font-size: 8px; letter-spacing: .13em; }
+.research-tier { top: 143px; }
+.script-tier { top: 308px; }
+.production-tier { top: 465px; }
+.completion-tier { top: 640px; }
+.agent-lane-label { position: absolute; z-index: 2; top: 473px; border: 1px solid rgba(103, 232, 249, .18); border-radius: 999px; padding: 3px 7px; background: rgba(8, 145, 178, .08); color: #7dd3fc; font-family: var(--mono); font-size: 7px; letter-spacing: .1em; }
+.audio-lane-label { left: 58px; }
+.visual-lane-label { left: 657px; border-color: rgba(110, 231, 183, .18); background: rgba(16, 185, 129, .07); color: #86efac; }
+.agent-node { position: absolute; z-index: 2; display: flex; flex-direction: column; align-items: stretch; gap: 5px; overflow: hidden; border: 1px solid rgba(148, 163, 184, .2); border-radius: 10px; padding: 10px 11px 9px; background: linear-gradient(145deg, rgba(25, 28, 39, .97), rgba(15, 17, 25, .97)); box-shadow: inset 0 1px rgba(255,255,255,.025), 0 8px 18px rgba(0,0,0,.14); color: #f4f4f5; text-align: left; transition: border-color .2s ease, box-shadow .2s ease, background .2s ease; cursor: pointer; }
+.agent-node:hover { border-color: rgba(196, 181, 253, .48); background: linear-gradient(145deg, rgba(31, 33, 47, .98), rgba(16, 18, 27, .98)); }
+.agent-node.is-selected { border-color: rgba(196, 181, 253, .58); box-shadow: 0 0 0 1px rgba(167, 139, 250, .13), 0 0 22px rgba(139, 92, 246, .13); animation: agentNodeGlow 2.7s ease-in-out infinite; }
+.agent-node.state-running { border-color: rgba(167, 139, 250, .62); box-shadow: 0 0 22px rgba(139, 92, 246, .19); animation: agentNodeGlow 1.7s ease-in-out infinite; }
+.agent-node.state-done { border-color: rgba(110, 231, 183, .3); }
+.agent-node.state-failed { border-color: rgba(251, 113, 133, .52); box-shadow: 0 0 16px rgba(244, 63, 94, .12); }
+.agent-node.tone-trigger { border-color: rgba(167, 139, 250, .4); background: linear-gradient(120deg, rgba(76, 52, 136, .54), rgba(17, 25, 43, .97)); }
+.agent-node.tone-purple .agent-node-icon { color: #c4b5fd; border-color: rgba(167, 139, 250, .3); background: rgba(139, 92, 246, .13); }
+.agent-node.tone-amber .agent-node-icon { color: #fcd34d; border-color: rgba(251, 191, 36, .28); background: rgba(245, 158, 11, .11); }
+.agent-node.tone-indigo .agent-node-icon { color: #a5b4fc; border-color: rgba(129, 140, 248, .28); background: rgba(99, 102, 241, .11); }
+.agent-node.tone-cyan .agent-node-icon { color: #67e8f9; border-color: rgba(103, 232, 249, .28); background: rgba(6, 182, 212, .1); }
+.agent-node.tone-emerald .agent-node-icon { color: #6ee7b7; border-color: rgba(110, 231, 183, .27); background: rgba(16, 185, 129, .1); }
+.agent-node.tone-green .agent-node-icon { color: #86efac; border-color: rgba(134, 239, 172, .27); background: rgba(34, 197, 94, .1); }
+.agent-node-lane { align-self: flex-start; margin: -1px 0 0; color: #8c91a0; font-family: var(--mono); font-size: 7px; letter-spacing: .08em; text-transform: uppercase; }
+.agent-node-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.agent-node-icon { display: grid; width: 25px; height: 25px; flex: 0 0 auto; place-items: center; border: 1px solid rgba(167, 139, 250, .21); border-radius: 7px; background: rgba(139, 92, 246, .09); color: #b9a5ff; }
+.agent-node-state { display: inline-flex; align-items: center; gap: 5px; color: #808594; font-family: var(--mono); font-size: 7px; text-transform: uppercase; }
+.agent-node-state i { width: 5px; height: 5px; border-radius: 50%; background: #6b7280; }
+.state-running .agent-node-state { color: #c4b5fd; }
+.state-running .agent-node-state i { background: #a78bfa; box-shadow: 0 0 8px #a78bfa; animation: pulse-dot 1.3s infinite; }
+.state-done .agent-node-state { color: #6ee7b7; }
+.state-done .agent-node-state i { background: #6ee7b7; }
+.state-failed .agent-node-state { color: #fda4af; }
+.state-failed .agent-node-state i { background: #fb7185; }
+.agent-node > strong { display: block; color: #eeeef4; font-size: 10px; font-weight: 600; line-height: 1.25; }
+.agent-node > small { display: block; color: #9095a5; font-size: 8px; line-height: 1.4; }
+.agent-node-latency { position: absolute; right: 9px; bottom: 7px; color: #818696; font-family: var(--mono); font-size: 7px; }
+.state-running .agent-node-latency { color: #c4b5fd; }
+.state-done .agent-node-latency { color: #86efac; }
+.agent-selected-detail { display: flex; min-height: 38px; align-items: center; gap: 9px; margin-top: 9px; border-top: 1px solid rgba(148, 163, 184, .1); padding: 8px 2px 0; }
+.agent-detail-indicator { width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: #6b7280; }
+.agent-detail-indicator.state-running { background: #a78bfa; box-shadow: 0 0 9px #a78bfa; }
+.agent-detail-indicator.state-done { background: #6ee7b7; box-shadow: 0 0 8px rgba(110, 231, 183, .55); }
+.agent-detail-indicator.state-failed { background: #fb7185; }
+.agent-detail-copy { display: grid; min-width: 0; gap: 3px; }
+.agent-detail-copy strong { color: #e4e4e7; font-size: 9px; }
+.agent-detail-copy small { color: #8b8b96; font-size: 8px; }
+.agent-detail-meta { margin-left: auto; color: #a1a1aa; font-family: var(--mono); font-size: 8px; text-transform: uppercase; white-space: nowrap; }
+@keyframes agentFlowDash { to { stroke-dashoffset: -36; } }
+@keyframes agentNodeGlow {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(167, 139, 250, .08), 0 0 12px rgba(139, 92, 246, .08); }
+  50% { box-shadow: 0 0 0 1px rgba(167, 139, 250, .19), 0 0 23px rgba(139, 92, 246, .19); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-flow-dash { animation: none; stroke-dashoffset: 0; opacity: .55; }
+  .agent-node.is-selected, .agent-node.state-running { animation: none; }
+}
+@media (max-width: 650px) {
+  .workflow-panel { padding: 14px 12px 11px; }
+  .workflow-panel .section-heading { align-items: flex-start; flex-direction: column; gap: 8px; }
+  .agent-workflow-legend { font-size: 7px; }
+  .agent-workflow-scroll { margin-top: 10px; }
+  .agent-selected-detail { align-items: flex-start; }
+  .agent-detail-copy { flex: 1; }
+  .agent-detail-meta { margin-left: 0; }
+}

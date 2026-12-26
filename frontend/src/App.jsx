@@ -21,6 +21,77 @@ const PRODUCTION_WORKFLOW = [
   { ...PRODUCTION_STAGES[4], description: 'Render a vertical short with the Eaglebytes brand.' },
   { ...PRODUCTION_STAGES[5], description: 'Publish in live mode and sync verified results.' },
 ];
+const AGENT_PIPELINE_NODES = [
+  {
+    id: 'brief', title: 'New Video Brief', description: 'Niche · Platform · Language · Shape the brief before research starts.',
+    x: 450, y: 25, width: 300, height: 96, icon: 'sparkles', tone: 'trigger', tier: 'brief',
+  },
+  {
+    id: 'trend_scout', title: 'Trend Scout', description: 'Find 3–5 timely angles suited to this niche and platform.',
+    x: 50, y: 170, width: 340, height: 104, icon: 'search', tone: 'purple', tier: 'research',
+  },
+  {
+    id: 'competitor_analyzer', title: 'Competitor Analyzer', description: 'Identify strong hook patterns and filter out tired clichés.',
+    x: 430, y: 170, width: 340, height: 104, icon: 'chart', tone: 'purple', tier: 'research',
+  },
+  {
+    id: 'topic_ranker', title: 'Topic Ranker', description: 'Choose one promising topic and summarize its angle.',
+    x: 810, y: 170, width: 340, height: 104, icon: 'layers', tone: 'purple', tier: 'research',
+  },
+  {
+    id: 'hook_writer', title: 'Hook Writer', description: 'Draft three concise opening hooks built around a curiosity loop.',
+    x: 50, y: 335, width: 340, height: 104, icon: 'sparkles', tone: 'amber', tier: 'script',
+  },
+  {
+    id: 'script_architect', title: 'Script Architect', description: 'Build the narration, scene beats, and a clear audience CTA.',
+    x: 430, y: 335, width: 340, height: 104, icon: 'script', tone: 'indigo', tier: 'script',
+  },
+  {
+    id: 'retention_optimizer', title: 'Retention Optimizer', description: 'Score hooks, retry weak drafts, and package SEO metadata.',
+    x: 810, y: 335, width: 340, height: 104, icon: 'chart', tone: 'indigo', tier: 'script',
+  },
+  {
+    id: 'voiceover_producer', title: 'Voiceover Producer', description: 'Generate the selected language voiceover with neural TTS.',
+    x: 58, y: 500, width: 220, height: 120, icon: 'voice', tone: 'cyan', tier: 'production', lane: 'Audio Lane',
+  },
+  {
+    id: 'caption_sync', title: 'Caption Sync', description: 'Time short, readable caption chunks to the scene pacing.',
+    x: 323, y: 500, width: 220, height: 120, icon: 'script', tone: 'emerald', tier: 'production', lane: 'Audio Lane',
+  },
+  {
+    id: 'scene_director', title: 'Scene Director', description: 'Source portrait visuals that match each scripted scene.',
+    x: 657, y: 500, width: 220, height: 120, icon: 'visuals', tone: 'cyan', tier: 'production', lane: 'Visual Lane',
+  },
+  {
+    id: 'brand_compositor', title: 'Render & Eaglebytes Watermark', description: 'Assemble the vertical short and apply one Eaglebytes brand mark.',
+    x: 922, y: 500, width: 220, height: 120, icon: 'render', tone: 'emerald', tier: 'production', lane: 'Visual Lane',
+  },
+  {
+    id: 'publish_dispatcher', title: 'Publish Dispatcher', description: 'Send eligible live jobs to the configured publishing webhook.',
+    x: 300, y: 665, width: 260, height: 105, icon: 'publish', tone: 'green', tier: 'completion',
+  },
+  {
+    id: 'analytics_tracker', title: 'Analytics & Earnings Tracker', description: 'Show verified metrics only; sync results via webhook or metrics update.',
+    x: 640, y: 665, width: 260, height: 105, icon: 'chart', tone: 'green', tier: 'completion',
+  },
+];
+const AGENT_PIPELINE_NODE_BY_ID = Object.fromEntries(
+  AGENT_PIPELINE_NODES.map((node) => [node.id, node]),
+);
+const AGENT_PIPELINE_EDGES = [
+  ...['trend_scout', 'competitor_analyzer', 'topic_ranker'].map((to) => ({ from: 'brief', to })),
+  ...['trend_scout', 'competitor_analyzer', 'topic_ranker'].flatMap((from) => (
+    ['hook_writer', 'script_architect', 'retention_optimizer'].map((to) => ({ from, to }))
+  )),
+  ...['hook_writer', 'script_architect', 'retention_optimizer'].flatMap((from) => (
+    ['voiceover_producer', 'scene_director'].map((to) => ({ from, to }))
+  )),
+  { from: 'voiceover_producer', to: 'caption_sync' },
+  { from: 'scene_director', to: 'brand_compositor' },
+  { from: 'caption_sync', to: 'publish_dispatcher' },
+  { from: 'brand_compositor', to: 'publish_dispatcher' },
+  { from: 'publish_dispatcher', to: 'analytics_tracker', horizontal: true },
+];
 const PRODUCTION_LANGUAGES = ['en-US', 'hi-IN', 'bn-IN', 'es-ES', 'fr-FR', 'pt-BR'];
 const isProductionTerminal = (status) => ['completed', 'failed', 'hook_failed'].includes(status);
 const EMPTY_STATS = {
@@ -152,19 +223,25 @@ function BrandLogo({ className = '' }) {
 }
 
 function ProductionWorkflow({ job }) {
-  const [selectedNode, setSelectedNode] = useState(PRODUCTION_WORKFLOW[0].id);
+  const [selectedNode, setSelectedNode] = useState('brief');
   const [reducedMotion, setReducedMotion] = useState(
     () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches || false,
   );
-  const failed = ['failed', 'hook_failed'].includes(job?.status);
-  const failedStage = failed ? stageFromError(job?.error) || (job?.status === 'hook_failed' ? 'scripting' : null) : null;
-  const activeStage = failed ? failedStage : job?.current_stage;
-  const activeIndex = PRODUCTION_WORKFLOW.findIndex(({ stages }) => stages.includes(activeStage));
-  const energized = Boolean(job) && (job.status === 'completed' || !isProductionTerminal(job.status));
-
-  useEffect(() => {
-    if (activeIndex >= 0) setSelectedNode(PRODUCTION_WORKFLOW[activeIndex].id);
-  }, [job?.job_id, activeStage]);
+  const agentTrace = Array.isArray(job?.result?.agent_trace) ? job.result.agent_trace : [];
+  const traceById = Object.fromEntries(agentTrace.map((entry) => [entry.agent_id, entry]));
+  const stateFor = (node) => {
+    if (node.id === 'brief') return job ? 'done' : 'idle';
+    const rawStatus = traceById[node.id]?.status;
+    if (rawStatus === 'running') return 'running';
+    if (rawStatus === 'completed') return 'done';
+    if (rawStatus === 'failed') return 'failed';
+    if (rawStatus === 'skipped' || rawStatus === 'pending') return 'idle';
+    if (job?.status === 'completed') return node.id === 'analytics_tracker' ? 'idle' : 'done';
+    return 'idle';
+  };
+  const runningNode = AGENT_PIPELINE_NODES.find((node) => stateFor(node) === 'running');
+  const selected = AGENT_PIPELINE_NODE_BY_ID[selectedNode] || AGENT_PIPELINE_NODES[0];
+  const selectedTrace = traceById[selected.id];
 
   useEffect(() => {
     const preference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
@@ -174,85 +251,102 @@ function ProductionWorkflow({ job }) {
     return () => preference.removeEventListener?.('change', updatePreference);
   }, []);
 
-  const selected = PRODUCTION_WORKFLOW.find(({ id }) => id === selectedNode) || PRODUCTION_WORKFLOW[0];
+  useEffect(() => {
+    if (runningNode) setSelectedNode(runningNode.id);
+  }, [job?.job_id, runningNode?.id]);
+
   return (
     <section className="panel workflow-panel" aria-labelledby="workflow-heading">
       <div className="section-heading">
-        <div><p className="eyebrow">PRODUCTION PIPELINE</p><h2 id="workflow-heading">From signal to short</h2></div>
-        <span className="pipeline-caption"><span className="tiny-live-dot" /> 6 connected stages</span>
+        <div><p className="eyebrow">PRODUCTION PIPELINE</p><h2 id="workflow-heading">12 connected agents</h2></div>
+        <span className="agent-workflow-legend"><i />10 AI Agents · 2 Media Workers · 12 Connected Nodes</span>
       </div>
-      <div className="workflow-scroll">
-        <div className="workflow-canvas">
-        <svg className="workflow-connectors" viewBox="0 0 1200 146" preserveAspectRatio="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="workflow-flow-gradient" x1="0" x2="1">
-              <stop offset="0" stopColor="#a78bfa" />
-              <stop offset="1" stopColor="#67e8f9" />
-            </linearGradient>
-            <marker id="workflow-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse">
-              <path d="M1 1 7 4 1 7" fill="none" stroke="#94a3b8" strokeWidth="1.4" />
-            </marker>
-          </defs>
-          {PRODUCTION_WORKFLOW.slice(0, -1).map((node, index) => {
-            const start = 173 + index * 205;
-            const end = start + 32;
-            const path = `M ${start} 73 C ${start + 10} 73, ${end - 10} 73, ${end} 73`;
-            const active = Boolean(job) && (job.status === 'completed' || index < activeIndex);
-            return (
-              <g key={node.id}>
-                <path className="workflow-track" d={path} markerEnd="url(#workflow-arrow)" />
-                {active && <path className="workflow-complete-line" d={path} />}
-                <path className={`workflow-flow-line ${energized ? 'is-energized' : ''} ${index === activeIndex && !failed ? 'is-current' : ''}`} d={path} />
-                <circle
-                  className={`workflow-packet ${energized ? 'is-energized' : ''}`}
-                  cx={reducedMotion ? (start + end) / 2 : 0}
-                  cy={reducedMotion ? 73 : 0}
-                  r="3"
-                >
-                  {!reducedMotion && <animateMotion dur={energized ? '1.2s' : '2.4s'} repeatCount="indefinite" path={path} />}
-                </circle>
-              </g>
-            );
-          })}
-        </svg>
-        <div className="workflow-nodes">
-          {PRODUCTION_WORKFLOW.map((node, index) => {
-            const state = !job
-              ? 'idle'
-              : job.status === 'completed'
-                ? 'done'
-                : failed && index === activeIndex
-                  ? 'failed'
-                  : activeIndex >= 0 && index < activeIndex
-                    ? 'done'
-                    : !failed && index === activeIndex
-                      ? 'running'
-                      : 'idle';
+      <div className="agent-workflow-scroll">
+        <div className="agent-workflow-canvas">
+          <div className="agent-tier-label research-tier">02 · RESEARCH BRANCH</div>
+          <div className="agent-tier-label script-tier">03 · SCRIPT &amp; QA BRANCH</div>
+          <div className="agent-tier-label production-tier">04 · PRODUCTION MERGE</div>
+          <div className="agent-tier-label completion-tier">05 · COMPLETION</div>
+          <div className="agent-lane-label audio-lane-label">AUDIO LANE</div>
+          <div className="agent-lane-label visual-lane-label">VISUAL LANE</div>
+          <svg className="agent-flow-svg" viewBox="0 0 1200 790" aria-hidden="true">
+            <defs>
+              <linearGradient id="agent-flow-gradient" x1="0" x2="1">
+                <stop offset="0" stopColor="#a78bfa" />
+                <stop offset=".52" stopColor="#67e8f9" />
+                <stop offset="1" stopColor="#6ee7b7" />
+              </linearGradient>
+              <marker id="agent-flow-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse">
+                <path d="M1 1 7 4 1 7" fill="none" stroke="#94a3b8" strokeWidth="1.3" />
+              </marker>
+            </defs>
+            {AGENT_PIPELINE_EDGES.map((edge) => {
+              const from = AGENT_PIPELINE_NODE_BY_ID[edge.from];
+              const to = AGENT_PIPELINE_NODE_BY_ID[edge.to];
+              const startX = edge.horizontal ? from.x + from.width : from.x + from.width / 2;
+              const startY = edge.horizontal ? from.y + from.height / 2 : from.y + from.height;
+              const endX = edge.horizontal ? to.x : to.x + to.width / 2;
+              const endY = edge.horizontal ? to.y + to.height / 2 : to.y;
+              const distance = edge.horizontal ? endX - startX : endY - startY;
+              const path = edge.horizontal
+                ? `M ${startX} ${startY} C ${startX + distance * 0.4} ${startY}, ${endX - distance * 0.4} ${endY}, ${endX} ${endY}`
+                : `M ${startX} ${startY} C ${startX} ${startY + distance * 0.48}, ${endX} ${endY - distance * 0.48}, ${endX} ${endY}`;
+              const sourceState = stateFor(from);
+              const targetState = stateFor(to);
+              const energized = sourceState === 'running'
+                || targetState === 'running'
+                || sourceState === 'done' && targetState === 'done';
+              return (
+                <g key={`${edge.from}-${edge.to}`}>
+                  <path className="agent-flow-track" d={path} markerEnd="url(#agent-flow-arrow)" />
+                  <path className={`agent-flow-dash ${energized ? 'is-energized' : ''}`} d={path} />
+                  <circle
+                    className={`agent-flow-pulse ${energized ? 'is-energized' : ''}`}
+                    cx={reducedMotion ? (startX + endX) / 2 : 0}
+                    cy={reducedMotion ? (startY + endY) / 2 : 0}
+                    r="3"
+                  >
+                    {!reducedMotion && <animateMotion dur={energized ? '1.8s' : '3.2s'} repeatCount="indefinite" path={path} />}
+                  </circle>
+                </g>
+              );
+            })}
+          </svg>
+          {AGENT_PIPELINE_NODES.map((node) => {
+            const state = stateFor(node);
+            const latency = selectedNode === node.id && selectedTrace?.latency_ms != null
+              ? selectedTrace.latency_ms
+              : traceById[node.id]?.latency_ms;
             return (
               <button
                 type="button"
                 key={node.id}
-                className={`workflow-node node-${state} ${selectedNode === node.id ? 'is-selected' : ''}`}
+                className={`agent-node tone-${node.tone} state-${state} ${selectedNode === node.id ? 'is-selected' : ''}`}
+                style={{ left: node.x, top: node.y, width: node.width, height: node.height }}
                 onClick={() => setSelectedNode(node.id)}
                 aria-pressed={selectedNode === node.id}
               >
-                <span className="workflow-node-top">
-                  <span className={`workflow-node-icon icon-${state}`}><Icon name={node.icon} size={16} /></span>
-                  <span className={`workflow-status workflow-status-${state}`}><i />{state}</span>
+                {node.lane && <span className="agent-node-lane">{node.lane}</span>}
+                <span className="agent-node-heading">
+                  <span className="agent-node-icon"><Icon name={node.icon} size={15} /></span>
+                  <span className="agent-node-state"><i />{state}</span>
                 </span>
-                <strong>{node.label}</strong>
+                <strong>{node.title}</strong>
                 <small>{node.description}</small>
-                {node.id === 'ffmpeg' && <span className="workflow-brand"><BrandLogo className="workflow-brand-logo" />Eaglebytes</span>}
+                {node.id !== 'brief' && (
+                  <span className="agent-node-latency">{state === 'running' ? `LIVE · ${latency ?? 0} ms` : latency != null && state !== 'idle' ? `${latency} ms` : '— ms'}</span>
+                )}
               </button>
             );
           })}
         </div>
-        </div>
       </div>
-      <div className="workflow-selected-detail">
-        <span className={`workflow-detail-dot ${job && PRODUCTION_WORKFLOW[activeIndex]?.id === selected.id ? 'is-active' : ''}`} />
-        <span><strong>{selected.label}</strong><small>{selected.description}</small></span>
-        {job && <small className="workflow-job-context">Job #{job.job_id} · {job.current_stage || job.status}</small>}
+      <div className="agent-selected-detail">
+        <span className={`agent-detail-indicator state-${stateFor(selected)}`} />
+        <span className="agent-detail-copy"><strong>{selected.title}</strong><small>{selected.description}</small></span>
+        <span className="agent-detail-meta">
+          {selected.id === 'brief' ? job ? `Job #${job.job_id}` : 'Ready for a new brief' : `${stateFor(selected)}${selectedTrace?.latency_ms != null ? ` · ${selectedTrace.latency_ms} ms` : ''}`}
+        </span>
       </div>
     </section>
   );
