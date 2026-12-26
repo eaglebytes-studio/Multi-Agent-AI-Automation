@@ -5,46 +5,26 @@ const DEMO_TOKEN = import.meta.env.VITE_DEMO_TOKEN || '';
 const TOKEN_KEY = 'api_access_token';
 const PRODUCTION_PLATFORMS = ['Instagram Reels', 'YouTube Shorts', 'Facebook'];
 const PRODUCTION_STAGES = [
-  { id: 'researching', label: 'Research' },
-  { id: 'scripting', label: 'Script' },
-  { id: 'tts', label: 'Voice' },
-  { id: 'visuals', label: 'Visuals' },
-  { id: 'ffmpeg', label: 'Render' },
-  { id: 'upload', label: 'Upload' },
-  { id: 'webhook', label: 'Handoff' },
-  { id: 'completed', label: 'Complete' },
+  { id: 'researching', label: 'Research', stages: ['researching'], icon: 'search' },
+  { id: 'scripting', label: 'Script', stages: ['scripting'], icon: 'script' },
+  { id: 'tts', label: 'Voice (TTS)', stages: ['tts'], icon: 'voice' },
+  { id: 'visuals', label: 'Motion Visuals', stages: ['visuals'], icon: 'visuals' },
+  { id: 'ffmpeg', label: 'Render & Watermark', stages: ['ffmpeg', 'simulating_media'], icon: 'render' },
+  { id: 'publish', label: 'Publish & Track', stages: ['upload', 'webhook', 'completed'], icon: 'publish' },
 ];
+const PRODUCTION_STAGE_IDS = ['researching', 'scripting', 'tts', 'visuals', 'ffmpeg', 'upload', 'webhook', 'completed'];
 const PRODUCTION_WORKFLOW = [
-  { id: 'trigger', label: 'Trigger', description: 'Submit a niche, platform, and safe run mode.' },
-  { id: 'researching', label: 'Research', description: 'Find an original angle; sanitize provider text.' },
-  { id: 'scripting', label: 'Script Writer', description: 'Build a high-retention hook, scenes, and CTA.' },
-  { id: 'tts', label: 'Multi-Lang Voice', description: 'Speak the requested language with Edge neural TTS.' },
-  { id: 'visuals', label: 'Visuals', description: 'Find portrait 9:16 stock imagery for each scene.' },
-  { id: 'ffmpeg', label: 'FFmpeg + Watermark', description: 'Render H.264 with captions and Eaglebytes branding.' },
-  { id: 'upload', label: 'Cloudinary', description: 'Upload the rendered MP4 to public storage.' },
-  { id: 'webhook', label: 'Activepieces', description: 'Hand off only in explicit live mode.' },
-  { id: 'completed', label: 'Results & Earnings', description: 'Track results only when synced by webhook or PATCH.' },
+  { ...PRODUCTION_STAGES[0], description: 'Research a clear angle and audience hook.' },
+  { ...PRODUCTION_STAGES[1], description: 'Shape the idea into a concise, high-retention script.' },
+  { ...PRODUCTION_STAGES[2], description: 'Create a natural neural voiceover in your chosen language.' },
+  { ...PRODUCTION_STAGES[3], description: 'Gather portrait visuals matched to each scene.' },
+  { ...PRODUCTION_STAGES[4], description: 'Render a vertical short with the Eaglebytes brand.' },
+  { ...PRODUCTION_STAGES[5], description: 'Publish in live mode and sync verified results.' },
 ];
 const PRODUCTION_LANGUAGES = ['en-US', 'hi-IN', 'bn-IN', 'es-ES', 'fr-FR', 'pt-BR'];
-
-const AGENTS = [
-  { name: 'trend-research', label: 'Trend Research', short: 'Research', description: 'Find the signal in what is trending.' },
-  { name: 'content-script', label: 'Content Script', short: 'Script', description: 'Turn an idea into a ready-to-shoot script.' },
-  { name: 'optimization', label: 'Optimization', short: 'Optimize', description: 'Tune a saved script for stronger retention.' },
-  { name: 'n8n-publish', label: 'n8n Publish', short: 'Publish', description: 'Send approved content into your workflow.' },
-];
-const NEEDS_ITEM = new Set(['optimization', 'n8n-publish']);
-const PLATFORMS = ['Instagram Reels', 'TikTok', 'YouTube Shorts', 'YouTube', 'LinkedIn'];
 const isProductionTerminal = (status) => ['completed', 'failed', 'hook_failed'].includes(status);
-const EMPTY_DATA = {
-  agents: AGENTS.map(({ name }) => ({ name, configured: false })),
-  platformFlags: {},
-  stats: {
-    total_runs: 0, success_rate: null, avg_latency_ms: null, content_items: 0,
-    jobs: 0, published: 0, views: 0, likes: 0, shares: 0, comments: 0, estimated_earnings_usd: 0,
-  },
-  runs: [],
-  items: [],
+const EMPTY_STATS = {
+  jobs: 0, published: 0, views: 0, likes: 0, shares: 0, estimated_earnings_usd: 0,
 };
 
 class ApiError extends Error {
@@ -145,6 +125,14 @@ function Icon({ name, size = 18 }) {
     sparkles: <><path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z" /><path d="m19 14 .9 2.1L22 17l-2.1.9L19 20l-.9-2.1L16 17l2.1-.9L19 14Z" /></>,
     layers: <><path d="m12 3 9 5-9 5-9-5 9-5Z" /><path d="m3 12 9 5 9-5" /><path d="m3 16 9 5 9-5" /></>,
     clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></>,
+    search: <><circle cx="10.8" cy="10.8" r="6.8" /><path d="m16 16 4.5 4.5" /></>,
+    script: <><path d="M6 3.5h8l4 4V20a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" /><path d="M14 3.5v4h4M8 12h8m-8 4h8" /></>,
+    voice: <><rect x="9" y="3" width="6" height="12" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8" /></>,
+    visuals: <><rect x="3" y="4" width="18" height="16" rx="2" /><circle cx="8.5" cy="9" r="1.5" /><path d="m21 15-5-5L5 20" /></>,
+    render: <><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Z" /><path d="m4 7.5 8 4.5 8-4.5m-8 4.5V21" /></>,
+    publish: <><path d="M7 17 17 7M8 7h9v9" /><path d="M20 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h6" /></>,
+    play: <path d="m8 5 12 7-12 7V5Z" />,
+    chart: <><path d="M4 19V5m0 14h17" /><path d="m7 15 4-4 3 2 6-7" /></>,
     files: <><path d="M14 2H6a2 2 0 0 0-2 2v14" /><path d="M10 6h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z" /><path d="M12 11h4m-4 4h4" /></>,
     settings: <><circle cx="12" cy="12" r="3" /><path d="m19.4 15 .1.1 1.4 1.1-1.4 2.4-1.7-.7a8 8 0 0 1-1.8 1l-.3 1.8h-2.8l-.3-1.8a8 8 0 0 1-1.8-1l-1.7.7-1.4-2.4 1.4-1.1a7 7 0 0 1 0-2l-1.4-1.1 1.4-2.4 1.7.7a8 8 0 0 1 1.8-1l.3-1.8h2.8l.3 1.8a8 8 0 0 1 1.8 1l1.7-.7 1.4 2.4-1.4 1.1a7 7 0 0 1 0 2Z" transform="translate(-1 -1) scale(1.08)" /></>,
     copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></>,
@@ -164,77 +152,84 @@ function BrandLogo({ className = '' }) {
 }
 
 function ProductionWorkflow({ job }) {
-  const [selectedNode, setSelectedNode] = useState('trigger');
+  const [selectedNode, setSelectedNode] = useState(PRODUCTION_WORKFLOW[0].id);
   const failed = ['failed', 'hook_failed'].includes(job?.status);
-  const failedStage = failed ? stageFromError(job?.error) : null;
-  const activeStage = failed ? (failedStage || 'completed') : job?.current_stage;
-  const activeIndex = PRODUCTION_WORKFLOW.findIndex(({ id }) => id === activeStage);
+  const failedStage = failed ? stageFromError(job?.error) || (job?.status === 'hook_failed' ? 'scripting' : null) : null;
+  const activeStage = failed ? failedStage : job?.current_stage;
+  const activeIndex = PRODUCTION_WORKFLOW.findIndex(({ stages }) => stages.includes(activeStage));
 
   useEffect(() => {
-    setSelectedNode(activeStage || 'trigger');
+    if (activeIndex >= 0) setSelectedNode(PRODUCTION_WORKFLOW[activeIndex].id);
   }, [job?.job_id, activeStage]);
 
   const selected = PRODUCTION_WORKFLOW.find(({ id }) => id === selectedNode) || PRODUCTION_WORKFLOW[0];
   return (
     <section className="panel workflow-panel" aria-labelledby="workflow-heading">
       <div className="section-heading">
-        <div><p className="eyebrow">EAGLEBYTES VIDEO FACTORY</p><h2 id="workflow-heading">Production workflow</h2></div>
-        <span className="pipeline-caption"><span className="tiny-live-dot" /> 9 connected stages</span>
+        <div><p className="eyebrow">PRODUCTION PIPELINE</p><h2 id="workflow-heading">From signal to short</h2></div>
+        <span className="pipeline-caption"><span className="tiny-live-dot" /> 6 connected stages</span>
       </div>
-      <div className="workflow-canvas">
-        <svg className="workflow-connectors" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
+      <div className="workflow-scroll">
+        <div className="workflow-canvas">
+        <svg className="workflow-connectors" viewBox="0 0 1200 144" preserveAspectRatio="none" aria-hidden="true">
           {PRODUCTION_WORKFLOW.slice(0, -1).map((node, index) => {
-            const start = 56 + index * 111;
+            const start = 184 + index * 200;
+            const end = start + 32;
+            const path = `M ${start} 72 C ${start + 12} 48, ${end - 12} 96, ${end} 72`;
             const active = Boolean(job) && (job.status === 'completed' || index < activeIndex);
             const flowing = Boolean(job) && !isProductionTerminal(job.status) && index === activeIndex;
-            const path = `M ${start} 50 H ${start + 111}`;
             return (
               <g key={node.id}>
                 <path className="workflow-track" d={path} />
                 {active && <path className="workflow-complete-line" d={path} />}
-                {flowing && <path className="workflow-flow-line" d={path} />}
+                {flowing && (
+                  <>
+                    <path className="workflow-flow-line" d={path} />
+                    <circle className="workflow-packet" r="3">
+                      <animateMotion dur="1.35s" repeatCount="indefinite" path={path} />
+                    </circle>
+                  </>
+                )}
               </g>
             );
           })}
         </svg>
         <div className="workflow-nodes">
           {PRODUCTION_WORKFLOW.map((node, index) => {
-            const nodeIndex = index;
-            const state = node.id === 'trigger' && job
-              ? 'completed'
-              : job?.status === 'completed'
-                ? 'completed'
-                : failed && node.id === (failedStage || 'completed')
-                  ? 'error'
-                  : activeIndex >= 0 && nodeIndex < activeIndex
-                    ? 'completed'
-                    : activeIndex >= 0 && nodeIndex === activeIndex
+            const state = !job
+              ? 'idle'
+              : job.status === 'completed'
+                ? 'done'
+                : failed && index === activeIndex
+                  ? 'failed'
+                  : activeIndex >= 0 && index < activeIndex
+                    ? 'done'
+                    : !failed && index === activeIndex
                       ? 'running'
                       : 'idle';
             return (
               <button
                 type="button"
                 key={node.id}
-                className={`workflow-node workflow-${state} ${selectedNode === node.id ? 'is-selected' : ''}`}
+                className={`workflow-node node-${state} ${selectedNode === node.id ? 'is-selected' : ''}`}
                 onClick={() => setSelectedNode(node.id)}
                 aria-pressed={selectedNode === node.id}
               >
-                <span className="workflow-node-index">{state === 'completed' ? <Icon name="check" size={12} /> : `0${index + 1}`}</span>
+                <span className="workflow-node-top">
+                  <span className={`workflow-node-icon icon-${state}`}><Icon name={node.icon} size={16} /></span>
+                  <span className={`workflow-status workflow-status-${state}`}><i />{state}</span>
+                </span>
                 <strong>{node.label}</strong>
                 <small>{node.description}</small>
-                {node.id === 'ffmpeg' && (
-                  <span className="watermark-node-preview">
-                    <BrandLogo className="watermark-node-logo" />
-                    <span>{job?.script?.watermark_text || 'Eaglebytes'}</span>
-                  </span>
-                )}
+                {node.id === 'ffmpeg' && <span className="workflow-brand"><BrandLogo className="workflow-brand-logo" />Eaglebytes</span>}
               </button>
             );
           })}
         </div>
+        </div>
       </div>
       <div className="workflow-selected-detail">
-        <span className={`workflow-detail-dot ${job && selected.id === activeStage ? 'is-active' : ''}`} />
+        <span className={`workflow-detail-dot ${job && PRODUCTION_WORKFLOW[activeIndex]?.id === selected.id ? 'is-active' : ''}`} />
         <span><strong>{selected.label}</strong><small>{selected.description}</small></span>
         {job && <small className="workflow-job-context">Job #{job.job_id} · {job.current_stage || job.status}</small>}
       </div>
@@ -427,85 +422,9 @@ function HealthPill({ status, onRefresh }) {
   );
 }
 
-function AgentPipeline({ agent, onSelect, runs, runningAgent }) {
-  const currentIndex = AGENTS.findIndex((entry) => entry.name === runningAgent);
-  const latest = useMemo(() => {
-    const byAgent = new Map();
-    runs.forEach((run) => {
-      if (!byAgent.has(run.agent_name)) byAgent.set(run.agent_name, run);
-    });
-    return byAgent;
-  }, [runs]);
-
-  function statusFor(name) {
-    if (runningAgent === name) return 'running';
-    const last = latest.get(name);
-    if (last?.status === 'success') return 'completed';
-    if (last?.status === 'error') return 'error';
-    return 'idle';
-  }
-
-  return (
-    <section className="panel pipeline-panel" aria-labelledby="pipeline-heading">
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">YOUR CONTENT ENGINE</p>
-          <h2 id="pipeline-heading">Agent workflow</h2>
-        </div>
-        <span className="pipeline-caption"><span className="tiny-live-dot" /> 4 agents · connected flow</span>
-      </div>
-      <div className="pipeline">
-        <svg className="pipeline-lines" viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
-          {[250, 500, 750].map((x, index) => {
-            const active = currentIndex >= 0 && (index === currentIndex || index === currentIndex - 1);
-            return (
-              <g key={x}>
-                <path className="pipeline-track" d={`M ${x - 30} 50 H ${x + 30}`} />
-                {active && <path className="pipeline-flow" d={`M ${x - 30} 50 H ${x + 30}`} />}
-                {active && <circle className="pipeline-packet" r="3.5"><animateMotion dur="1.15s" repeatCount="indefinite" path={`M ${x - 30} 50 H ${x + 30}`} /></circle>}
-              </g>
-            );
-          })}
-        </svg>
-        <div className="pipeline-nodes">
-          {AGENTS.map((entry, index) => {
-            const status = statusFor(entry.name);
-            const selected = agent === entry.name;
-            return (
-              <button
-                type="button"
-                key={entry.name}
-                className={`pipeline-node ${selected ? 'is-selected' : ''} ${status !== 'idle' ? `node-${status}` : ''}`}
-                onClick={() => onSelect(entry.name)}
-                aria-pressed={selected}
-              >
-                <span className="node-topline"><span className={`node-index ${status === 'completed' ? 'index-complete' : ''}`}>{status === 'completed' ? <Icon name="check" size={14} /> : `0${index + 1}`}</span><StatusBadge status={status} compact /></span>
-                <span className="node-name">{entry.label}</span>
-                <span className="node-description">{entry.description}</span>
-                <span className="node-select">{selected ? 'Selected' : 'Select agent'} <Icon name="arrow" size={14} /></span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </section>
-  );
-}
-
-function StatusBadge({ status, compact = false }) {
-  const label = status === 'completed' ? 'Completed' : status === 'running' ? 'Running' : status === 'error' ? 'Error' : 'Idle';
-  return (
-    <span className={`status-badge status-${status} ${compact ? 'status-compact' : ''}`}>
-      {status === 'running' ? <span className="status-spinner" /> : status === 'completed' ? <Icon name="check" size={12} /> : <span className="status-mark" />}
-      <span>{label}</span>
-    </span>
-  );
-}
-
 function stageFromError(error) {
   if (typeof error !== 'string') return null;
-  return PRODUCTION_STAGES
-    .map(({ id }) => id)
+  return PRODUCTION_STAGE_IDS
     .filter((id) => id !== 'completed')
     .find((id) => error.toLowerCase().startsWith(`${id} `)) || null;
 }
@@ -513,33 +432,26 @@ function stageFromError(error) {
 function ProductionStageTracker({ job }) {
   if (!job) return null;
   const failed = ['failed', 'hook_failed'].includes(job.status);
-  const failedStage = failed ? stageFromError(job.error) : null;
-  const activeStage = failed ? failedStage : job.current_stage;
-  const activeIndex = PRODUCTION_STAGES.findIndex(({ id }) => id === activeStage);
+  const activeStage = failed ? stageFromError(job.error) || 'scripting' : job.current_stage;
+  const activeIndex = PRODUCTION_STAGES.findIndex(({ stages }) => stages.includes(activeStage));
   const finished = job.status === 'completed';
 
   return (
-    <div className="production-tracker" aria-label="Production stages">
-      <div className="production-stage-list">
+    <div className="production-progress" aria-label="Production progress">
+      <div className="production-progress-steps">
         {PRODUCTION_STAGES.map((stage, index) => {
-          const isFailed = failed && stage.id === failedStage;
           const state = finished || (activeIndex >= 0 && index < activeIndex)
-            ? 'completed'
-            : isFailed
-              ? 'error'
+            ? 'done'
+            : failed && index === activeIndex
+              ? 'failed'
               : !failed && index === activeIndex
                 ? 'running'
                 : 'idle';
-          return (
-            <div className={`production-stage stage-${state}`} key={stage.id}>
-              <span className="production-stage-mark">{state === 'completed' ? <Icon name="check" size={11} /> : state === 'running' ? <span className="status-spinner" /> : <span />}</span>
-              <span>{stage.label}</span>
-            </div>
-          );
+          return <span className={`progress-step progress-${state}`} key={stage.id} title={stage.label} />;
         })}
       </div>
-      <div className="production-stage-meta">
-        <span>{job.current_stage === 'failed' ? 'Production failed' : `Current stage: ${job.current_stage || job.status}`}</span>
+      <div className="production-progress-meta">
+        <span>{finished ? 'Production complete' : failed ? `Failed at ${activeStage}` : `Now ${PRODUCTION_STAGES[activeIndex]?.label || job.current_stage || job.status}`}</span>
         <time>{job.stage_updated_at ? new Date(job.stage_updated_at).toLocaleTimeString() : ''}</time>
       </div>
     </div>
@@ -547,25 +459,20 @@ function ProductionStageTracker({ job }) {
 }
 
 function ProductionReadiness({ status, platform }) {
-  if (!status) {
-    return <div className="production-readiness readiness-loading" role="status">Loading production readiness…</div>;
-  }
-
   const platformFlag = {
     'Instagram Reels': 'ENABLE_IG',
     'YouTube Shorts': 'ENABLE_YT',
     Facebook: 'ENABLE_FB',
   }[platform];
   const checks = [
-    { label: 'Research', value: status.research_configured, detail: status.research_configured ? 'LLM ready' : 'Missing provider' },
-    { label: 'TTS', value: status.tts_configured, detail: status.tts_provider === 'edge' ? 'Edge TTS' : status.tts_provider || 'Not configured' },
-    { label: 'Visuals', value: status.visuals_configured, detail: status.visual_provider === 'unsplash' ? 'Unsplash' : status.visual_provider || 'Not configured' },
-    { label: 'Storage', value: status.storage_configured, detail: status.cloudinary_configured ? 'Cloudinary' : status.legacy_upload_configured ? 'Legacy upload' : 'Not configured' },
-    { label: 'FFmpeg', value: status.ffmpeg_configured, detail: status.ffmpeg_configured ? 'Available' : 'Missing' },
-    { label: 'Webhook', value: status.webhook_configured, detail: status.webhook_configured ? 'Connected' : 'Not configured' },
-    { label: 'Platform', value: Boolean(status.platform_flags?.[platformFlag]), detail: platform },
+    ['Research', status?.research_configured],
+    ['TTS', status?.tts_configured],
+    ['Visuals', status?.visuals_configured],
+    ['Storage', status?.storage_configured],
+    ['FFmpeg', status?.ffmpeg_configured],
+    ['Publish', status?.webhook_configured && Boolean(status?.platform_flags?.[platformFlag])],
   ];
-  const missing = Array.isArray(status.missing)
+  const missing = Array.isArray(status?.missing)
     ? status.missing.map((entry) => {
       const missingEnv = entry.options?.flatMap((option) => option.missing_env || []) || [];
       return missingEnv.length ? `${entry.component} (${missingEnv.join(', ')})` : entry.component;
@@ -573,24 +480,16 @@ function ProductionReadiness({ status, platform }) {
     : [];
 
   return (
-    <div className="production-readiness">
-      <div className="readiness-heading">
-        <span>
-          <strong>{status.production_configured && status.platform_flags?.[platformFlag] ? 'Production ready' : 'Production readiness'}</strong>
-          <small>{missing.length ? `Missing: ${missing.join('; ')}` : 'Provider checks are passing'}</small>
+    <div className="readiness-inline" aria-label="Production provider readiness">
+      {checks.map(([label, ready]) => (
+        <span className={`readiness-chip ${ready ? 'is-ready' : ''}`} key={label} title={`${label}: ${ready ? 'ready' : status ? 'not configured' : 'checking'}`}>
+          <i />{label}
         </span>
-        <span className={`readiness-summary ${status.production_configured && status.platform_flags?.[platformFlag] ? 'is-ready' : ''}`}>
-          <span />{status.production_configured && status.platform_flags?.[platformFlag] ? 'READY' : 'CHECK'}
-        </span>
-      </div>
-      <div className="readiness-checks">
-        {checks.map((check) => (
-          <div className={`readiness-check ${check.value ? 'is-ready' : ''}`} key={check.label}>
-            <span className="readiness-check-icon">{check.value ? <Icon name="check" size={11} /> : <span />}</span>
-            <span><strong>{check.label}</strong><small>{check.detail}</small></span>
-          </div>
-        ))}
-      </div>
+      ))}
+      <span className={`readiness-summary ${status?.production_configured && status?.platform_flags?.[platformFlag] ? 'is-ready' : ''}`}>
+        <i />{!status ? 'CHECKING' : status.production_configured && status.platform_flags?.[platformFlag] ? 'READY' : 'SETUP NEEDED'}
+      </span>
+      {missing.length > 0 && <span className="readiness-missing" title={missing.join('; ')}>{missing.join(' · ')}</span>}
     </div>
   );
 }
@@ -604,80 +503,249 @@ function RecentProductionJob({ job, selected, onSelect }) {
       </span>
       <span className="recent-job-copy">
         <strong>{job.niche}</strong>
-        <small>{job.platform} · {job.current_stage || job.status}</small>
+        <small>{job.platform} · {job.current_stage || job.status} · #{job.job_id}</small>
       </span>
-      <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.status.replace('_', ' ')}</span>
-      <time>{job.created_at ? new Date(job.created_at).toLocaleString() : ''}</time>
+      <time>{job.created_at ? new Date(job.created_at).toLocaleDateString() : ''}</time>
     </button>
   );
 }
 
-function MetricCard({ label, value, prefix = '', suffix = '', decimals = 0, icon, tone, helper }) {
+function MetricCard({ label, value, prefix = '', decimals = 0 }) {
   return (
-    <article className={`metric-card metric-${tone}`}>
-      <div className="metric-top">
-        <span className="metric-icon"><Icon name={icon} /></span>
-        <span className="metric-live">LIVE</span>
-      </div>
-      <p className="metric-label">{label}</p>
-      <p className="metric-value"><Count value={value} prefix={prefix} suffix={suffix} decimals={decimals} /></p>
-      <p className="metric-helper">{helper}</p>
+    <article className="metric-card">
+      <span className="metric-label">{label}</span>
+      <strong className="metric-value"><Count value={value} prefix={prefix} decimals={decimals} /></strong>
     </article>
   );
 }
 
-function RunCard({ run }) {
-  const detail = JSON.stringify({ input: run.input_payload, output: run.output_result, error: run.error_message }, null, 2);
+function CompactStudio() {
+  const [token, setToken] = useState(readToken);
+  const [health, setHealth] = useState('waking');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
+  const [productionStatus, setProductionStatus] = useState(null);
+  const [productionJobs, setProductionJobs] = useState([]);
+  const [job, setJob] = useState(null);
+  const [niche, setNiche] = useState('');
+  const [platform, setPlatform] = useState('YouTube Shorts');
+  const [language, setLanguage] = useState('');
+  const [dryRun, setDryRun] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [viewMode, setViewMode] = useState(false);
+  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [missing, setMissing] = useState([]);
+  const [stats, setStats] = useState(EMPTY_STATS);
+
+  const load = useCallback(async () => {
+    try {
+      const [readiness, recent, totals] = await Promise.all([
+        request('/api/production-status', token),
+        request('/pipeline/auto-produce?limit=25', token),
+        request('/api/dashboard/stats', token),
+      ]);
+      setProductionStatus(readiness);
+      const recentJobs = Array.isArray(recent?.jobs) ? recent.jobs : [];
+      setProductionJobs(recentJobs);
+      setJob((current) => current || recentJobs[0] || null);
+      if (recentJobs[0] && !isProductionTerminal(recentJobs[0].status)) setBusy(true);
+      setStats({ ...EMPTY_STATS, ...(totals || {}) });
+      setViewMode(false);
+      setLoadError('');
+    } catch (loadErrorValue) {
+      if (loadErrorValue.status === 401) {
+        setViewMode(true);
+        setLoadError('');
+      } else {
+        setLoadError(loadErrorValue.message);
+      }
+    }
+  }, [token]);
+
+  const checkHealth = useCallback(async () => {
+    if (!API) return setHealth('offline');
+    try {
+      const response = await fetch(`${API}/health`);
+      const result = await response.json().catch(() => null);
+      setHealth(response.ok && result?.status === 'ok' ? 'connected' : 'waking');
+    } catch {
+      setHealth('offline');
+    }
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    checkHealth();
+    const timer = window.setInterval(checkHealth, 30000);
+    return () => window.clearInterval(timer);
+  }, [checkHealth]);
+
+  const activeJobId = job && !isProductionTerminal(job.status) ? job.job_id : null;
+  useEffect(() => {
+    if (!activeJobId) return undefined;
+    const controller = new AbortController();
+    let cancelled = false;
+    let timer;
+    let delay = 1500;
+    const wait = (ms) => new Promise((resolve) => { timer = window.setTimeout(resolve, ms); });
+    async function poll() {
+      while (!cancelled) {
+        try {
+          const result = await request(`/pipeline/auto-produce/${activeJobId}`, token, undefined, controller.signal, 15000);
+          if (!result?.job) throw new Error('The backend returned an invalid production job.');
+          setJob(result.job);
+          setProductionJobs((current) => [result.job, ...current.filter((item) => item.job_id !== result.job.job_id)].slice(0, 25));
+          setError('');
+          if (isProductionTerminal(result.job.status)) {
+            setBusy(false);
+            await load();
+            return;
+          }
+          delay = 1500;
+          await wait(delay);
+        } catch (pollError) {
+          if (cancelled) return;
+          if (pollError.status === 401) {
+            setViewMode(true);
+            setBusy(false);
+            setError('Reconnect your access token in Settings to resume polling.');
+            return;
+          }
+          const transient = !pollError.status || [408, 429, 500, 502, 503, 504].includes(pollError.status);
+          if (!transient) {
+            setBusy(false);
+            setError(pollError.message);
+            return;
+          }
+          setError(`Connection interrupted; retrying in ${Math.round(delay / 1000)}s.`);
+          await wait(delay);
+          delay = Math.min(delay * 2, 30000);
+        }
+      }
+    }
+    poll();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeJobId, token, load]);
+
+  async function produce(event) {
+    event.preventDefault();
+    if (busy || viewMode) return;
+    setBusy(true);
+    setJob(null);
+    setError('');
+    setMissing([]);
+    const id = window.crypto?.randomUUID?.().replace(/-/g, '') || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    try {
+      const result = await request('/pipeline/auto-produce', token, {
+        niche: niche.trim(),
+        platform,
+        ...(language ? { language } : {}),
+        dry_run: dryRun,
+        idempotency_key: `${dryRun ? 'dry-run' : 'live'}-${id}`,
+      });
+      if (!result?.job) throw new Error('The backend did not return a production job.');
+      setJob(result.job);
+      setProductionJobs((current) => [result.job, ...current.filter((item) => item.job_id !== result.job.job_id)].slice(0, 25));
+      if (isProductionTerminal(result.job.status)) setBusy(false);
+    } catch (produceError) {
+      setBusy(false);
+      if (produceError.status === 401) setViewMode(true);
+      setError(produceError.message);
+      setMissing(Array.isArray(produceError.data?.missing) ? produceError.data.missing : []);
+    }
+  }
+
+  function saveToken(value) {
+    setToken(value);
+    setViewMode(false);
+    setError('');
+  }
+
+  async function saveMetrics(updated) {
+    setJob(updated);
+    setProductionJobs((current) => current.map((item) => item.job_id === updated.job_id ? updated : item));
+    await load();
+  }
+
+  const readyFlag = { 'Instagram Reels': 'ENABLE_IG', 'YouTube Shorts': 'ENABLE_YT', Facebook: 'ENABLE_FB' }[platform];
+  const liveReady = Boolean(productionStatus?.production_configured && productionStatus?.platform_flags?.[readyFlag]);
+  const failed = ['failed', 'hook_failed'].includes(job?.status);
+  const copyUrl = async () => {
+    try { await navigator.clipboard.writeText(job.media_url); setError('Video URL copied.'); }
+    catch { setError('Could not access the clipboard.'); }
+  };
+
   return (
-    <details className="history-card">
-      <summary>
-        <span className={`history-agent-icon history-${run.status}`}><Icon name={run.status === 'success' ? 'check' : run.status === 'running' ? 'clock' : 'sparkles'} size={16} /></span>
-        <span className="history-primary"><strong>{AGENTS.find((entry) => entry.name === run.agent_name)?.label || run.agent_name}</strong><small>Run #{run.id} · {run.latency_ms == null ? '—' : `${run.latency_ms} ms`}</small></span>
-        <StatusBadge status={run.status === 'success' ? 'completed' : run.status} />
-        <time>{new Date(run.created_at).toLocaleString()}</time>
-        <CopyButton value={detail} />
-      </summary>
-      <div className="history-preview">
-        {run.error_message && <p className="inline-error">{run.error_message}</p>}
-        <pre>{detail}</pre>
-      </div>
-    </details>
+    <div className="app-shell">
+      <header className="topbar">
+        <a className="brand" href="#" aria-label="Eaglebytes Studio home"><BrandLogo className="brand-logo" /><span className="brand-copy"><strong>Eaglebytes</strong><small>VIDEO STUDIO</small></span></a>
+        <div className="topbar-right"><HealthPill status={health} onRefresh={checkHealth} /><button className="settings-button" type="button" onClick={() => setSettingsOpen(true)}><Icon name="settings" size={16} /><span>Settings</span></button></div>
+      </header>
+      <main className="dashboard studio-dashboard">
+        <section className="studio-hero">
+          <div><p className="eyebrow">EAGLEBYTES · AI VIDEO FACTORY</p><h1>Make ideas <span>move.</span></h1><p>From a sharp hook to a branded short, in one connected workflow.</p></div>
+          <div className="hero-status"><span className="hero-orbit"><Icon name="sparkles" size={20} /></span><span><strong>Creative studio</strong><small>One pipeline. Ready when you are.</small></span></div>
+        </section>
+        {loadError && <aside className="notice-banner" role="alert"><span>{loadError}</span><button className="text-button" type="button" onClick={load}>Retry</button></aside>}
+        {viewMode && <div className="view-inline">View mode <button type="button" onClick={() => setSettingsOpen(true)}>Connect token</button></div>}
+        <ProductionWorkflow job={job} />
+        <section className="metrics-strip" aria-label="Production metrics">
+          <MetricCard label="Jobs" value={stats.jobs} />
+          <MetricCard label="Published" value={stats.published} />
+          <MetricCard label="Views" value={stats.views} />
+          <MetricCard label="Likes" value={stats.likes} />
+          <MetricCard label="Shares" value={stats.shares} />
+          <MetricCard label="Est. earnings" value={stats.estimated_earnings_usd} prefix="$" decimals={2} />
+        </section>
+        <p className="metrics-sync-note">Verified results sync via webhook or authenticated metrics update.</p>
+        <section className="studio-workspace">
+          <article className="panel studio-form-panel">
+            <div className="section-heading"><div><p className="eyebrow">CREATE</p><h2>Create branded short</h2></div><span className={`production-mode ${dryRun ? 'mode-dry-run' : 'mode-live'}`}><i />{dryRun ? 'DRY RUN' : 'LIVE'}</span></div>
+            <ProductionReadiness status={productionStatus} platform={platform} />
+            <form className="production-form" onSubmit={produce}>
+              <label className="form-field production-niche"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={3} placeholder="e.g. beginner home gardening" required /><span className="character-count">{niche.length}/1000</span></label>
+              <div className="studio-form-row">
+                <label className="form-field"><span className="field-label">Platform</span><select className="text-input" value={platform} onChange={(event) => setPlatform(event.target.value)}>{PRODUCTION_PLATFORMS.map((value) => <option key={value}>{value}</option>)}</select></label>
+                <label className="form-field"><span className="field-label">Language</span><select className="text-input" value={language} onChange={(event) => setLanguage(event.target.value)}><option value="">Default ({productionStatus?.tts_default_language || 'en-US'})</option>{PRODUCTION_LANGUAGES.map((value) => <option key={value}>{value}</option>)}</select></label>
+              </div>
+              <div className="watermark-preview"><span className="field-label">Video watermark</span><span className="watermark-preview-card"><BrandLogo className="watermark-preview-logo" /><strong>Eaglebytes</strong><small>BRAND MARK</small></span></div>
+              <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Safe default · no external publish</small></span></label>
+              {!dryRun && !liveReady && <p className="production-live-note">Live production needs all providers and this platform enabled.</p>}
+              <button className="run-button production-button" type="submit" disabled={busy || viewMode || !niche.trim() || (!dryRun && !liveReady)}>{busy ? <><span className="button-spinner" /> Producing</> : <>Produce short <Icon name="arrow" size={17} /></>}</button>
+            </form>
+          </article>
+          <article className="panel preview-panel">
+            <div className="section-heading"><div><p className="eyebrow">LIVE OUTPUT</p><h2>{job ? `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.status.replace('_', ' ')}</span>}</div>
+            {job && <ProductionStageTracker job={job} />}
+            <div className="video-preview-frame">
+              {job?.media_url && !job.media_url.includes('.invalid/') ? <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.media_url ? 'Dry-run preview' : '9:16 VIDEO PREVIEW'}</span><small>{job?.media_url ? 'No video rendered in dry run' : 'Your rendered short will appear here'}</small></div>}
+              <span className="video-brand-badge"><BrandLogo className="watermark-preview-logo" />Eaglebytes</span>
+            </div>
+            {job && <div className="preview-meta"><span>{job.hook_score != null ? `Hook score ${job.hook_score}` : job.platform}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}</div>}
+            {job?.status === 'completed' && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
+            {(error || job?.error) && <div className="production-error" role="alert"><strong>{failed ? `Failed at ${stageFromError(job.error) || 'production'}` : 'Production status'}</strong><span>{job?.error || error}</span></div>}
+            {missing.length > 0 && <div className="production-missing"><strong>Setup required</strong>{missing.map((item) => <p key={item.component}>{item.component}: {item.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}</p>)}</div>}
+            <div className="recent-production">
+              <div className="recent-production-heading"><strong>Recent jobs</strong><button className="text-button" type="button" onClick={load}>Refresh <Icon name="refresh" size={13} /></button></div>
+              <div className="recent-production-list">{productionJobs.slice(0, 6).map((item) => <RecentProductionJob key={item.job_id} job={item} selected={job?.job_id === item.job_id} onSelect={() => { setJob(item); setBusy(!isProductionTerminal(item.status)); setError(''); }} />)}</div>
+              {!productionJobs.length && <p className="recent-production-empty">{viewMode ? 'Connect your workspace to view recent jobs.' : 'No jobs yet. Start with a dry run.'}</p>}
+            </div>
+          </article>
+        </section>
+        <footer className="dashboard-footer"><span><BrandLogo className="footer-logo" /> Eaglebytes Video Studio</span><span>Make ideas move.</span></footer>
+      </main>
+      {settingsOpen && <SettingsModal token={token} onClose={() => setSettingsOpen(false)} onSave={saveToken} />}
+      {metricsOpen && job && <MetricUpdateModal job={job} token={token} onClose={() => setMetricsOpen(false)} onSave={saveMetrics} onUnauthorized={() => { setMetricsOpen(false); setViewMode(true); setError('Reconnect your access token to update metrics.'); }} />}
+    </div>
   );
 }
 
-function ContentCard({ item }) {
-  const [showJson, setShowJson] = useState(false);
-  const script = item.script_json || {};
-  const detail = JSON.stringify({ platform: item.platform, status: item.status, script }, null, 2);
-  return (
-    <article className="content-card">
-      <div className="content-card-heading">
-        <div className="content-card-mark"><Icon name="files" /></div>
-        <div className="content-card-title"><h3>{item.title}</h3><p>{item.platform} <span>·</span> #{item.id}</p></div>
-        <span className={`content-status ${item.status === 'sent' ? 'is-sent' : ''}`}>{item.status === 'sent' ? 'Sent' : 'Draft'}</span>
-        <CopyButton value={detail} />
-      </div>
-      {script.hook && <blockquote>{script.hook}</blockquote>}
-      {Array.isArray(script.scenes) && script.scenes.length > 0 && (
-        <div className="scene-strip">
-          {script.scenes.slice(0, 3).map((scene, index) => (
-            <div className="scene-chip" key={`${item.id}-scene-${index}`}><span>SCENE 0{index + 1}</span><p>{typeof scene === 'string' ? scene : scene?.visual || scene?.voiceover || 'Scene details'}</p></div>
-          ))}
-          {script.scenes.length > 3 && <span className="scene-more">+{script.scenes.length - 3} more</span>}
-        </div>
-      )}
-      <div className="content-card-footer">
-        <time>{new Date(item.created_at).toLocaleString()}</time>
-        <button className="text-button" type="button" onClick={() => setShowJson((shown) => !shown)} aria-expanded={showJson}>
-          {showJson ? 'Hide script' : 'View full script'} <Icon name="arrow" size={14} />
-        </button>
-      </div>
-      {showJson && <pre className="script-json">{JSON.stringify(script, null, 2)}</pre>}
-    </article>
-  );
-}
-
-export default function App() {
+function LegacyApp() {
   const [token, setToken] = useState(readToken);
   const [data, setData] = useState(EMPTY_DATA);
   const [viewMode, setViewMode] = useState(false);
@@ -1244,6 +1312,10 @@ export default function App() {
       />}
     </div>
   );
+}
+
+export default function App() {
+  return <CompactStudio />;
 }
 
 function EmptyState({ icon, title, detail }) {
