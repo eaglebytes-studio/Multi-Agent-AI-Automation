@@ -162,6 +162,7 @@ const STACK_REFERENCES = [
 const STUDIO_NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: 'grid' },
   { id: 'automation', label: 'Automation', icon: 'sparkles' },
+  { id: 'planner', label: 'Schedule Planner', icon: 'clock' },
   { id: 'agents', label: 'AI Agents', icon: 'users' },
   { id: 'integrations', label: 'Integrations', icon: 'plug' },
   { id: 'settings', label: 'Settings', icon: 'settings' },
@@ -175,9 +176,33 @@ const SOCIAL_PLATFORMS = [
 const STUDIO_DOCK_ITEMS = [
   { label: 'Dashboard', view: 'dashboard', icon: 'grid' },
   { label: 'Automation', view: 'automation', icon: 'sparkles' },
+  { label: 'Planner', view: 'planner', icon: 'clock' },
   { label: 'AI Agents', view: 'agents', icon: 'users' },
   { label: 'Integrations', view: 'integrations', icon: 'plug' },
 ];
+
+function dateInTimeZone(timeZone) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function addISODateDays(value, days) {
+  const result = new Date(`${value}T00:00:00.000Z`);
+  result.setUTCDate(result.getUTCDate() + days);
+  return result.toISOString().slice(0, 10);
+}
+
+const PLANNER_WEEKDAYS = [
+  ['mon', 'Mon'], ['tue', 'Tue'], ['wed', 'Wed'], ['thu', 'Thu'],
+  ['fri', 'Fri'], ['sat', 'Sat'], ['sun', 'Sun'],
+];
+const ALL_PLANNER_WEEKDAYS = PLANNER_WEEKDAYS.map(([slug]) => slug);
 
 class ApiError extends Error {
   constructor(message, status, data) {
@@ -838,6 +863,17 @@ function CompactStudio() {
   const [scheduleAt, setScheduleAt] = useState('');
   const [dailySlots, setDailySlots] = useState('09:00, 18:00');
   const [scheduleTimezone, setScheduleTimezone] = useState('Asia/Kolkata');
+  const [plannerHorizon, setPlannerHorizon] = useState('7');
+  const [plannerCustomMode, setPlannerCustomMode] = useState('days');
+  const [plannerCustomDays, setPlannerCustomDays] = useState('15');
+  const [plannerStartDate, setPlannerStartDate] = useState('');
+  const [plannerEndDate, setPlannerEndDate] = useState('');
+  const [plannerWeekdays, setPlannerWeekdays] = useState(ALL_PLANNER_WEEKDAYS);
+  const [plannerSlots, setPlannerSlots] = useState(['09:30', '18:30']);
+  const [plannerContentMix, setPlannerContentMix] = useState(['video', 'image']);
+  const [plannerBusy, setPlannerBusy] = useState(false);
+  const [plannerError, setPlannerError] = useState('');
+  const [plannerMessage, setPlannerMessage] = useState('');
   const [caption, setCaption] = useState('');
   const [hashtags, setHashtags] = useState([]);
   const [scheduledPosts, setScheduledPosts] = useState([]);
@@ -861,6 +897,43 @@ function CompactStudio() {
     try { return window.localStorage.getItem('eaglebytes_autopilot_schedule') || 'manual'; }
     catch { return 'manual'; }
   });
+  const plannerWindow = useMemo(() => {
+    const startDate = plannerHorizon === 'custom' && plannerStartDate
+      ? plannerStartDate
+      : dateInTimeZone('Asia/Kolkata');
+    let days = plannerHorizon === 'custom' ? Number(plannerCustomDays) : Number(plannerHorizon);
+    if (plannerHorizon === 'custom' && plannerCustomMode === 'range') {
+      if (!plannerStartDate || !plannerEndDate) days = 0;
+      else {
+        const start = new Date(`${plannerStartDate}T00:00:00.000Z`);
+        const end = new Date(`${plannerEndDate}T00:00:00.000Z`);
+        days = Math.floor((end - start) / 86_400_000) + 1;
+      }
+    }
+    const eligibleWeekdays = plannerHorizon === 'custom' ? plannerWeekdays : ALL_PLANNER_WEEKDAYS;
+    let postCount = 0;
+    if (days > 0 && days <= 90 && plannerSlots.some(Boolean) && plannerContentMix.length) {
+      for (let offset = 0; offset < days; offset += 1) {
+        const dayIndex = new Date(`${addISODateDays(startDate, offset)}T00:00:00.000Z`).getUTCDay();
+        const slug = PLANNER_WEEKDAYS[(dayIndex + 6) % 7][0];
+        if (eligibleWeekdays.includes(slug)) postCount += plannerSlots.filter(Boolean).length;
+      }
+    }
+    const mixCounts = { video: 0, image: 0 };
+    for (let index = 0; index < postCount; index += 1) {
+      mixCounts[plannerContentMix[index % plannerContentMix.length]] += 1;
+    }
+    return {
+      startDate,
+      days,
+      endDate: days > 0 ? addISODateDays(startDate, days - 1) : '',
+      postCount,
+      mixCounts,
+    };
+  }, [
+    plannerHorizon, plannerCustomMode, plannerCustomDays, plannerStartDate,
+    plannerEndDate, plannerWeekdays, plannerSlots, plannerContentMix,
+  ]);
 
   useEffect(() => {
     try {
@@ -1125,6 +1198,70 @@ function CompactStudio() {
     }
   }
 
+  async function generateSchedulePlan(event) {
+    event.preventDefault();
+    if (plannerBusy || viewMode) return;
+    const slots = plannerSlots.map((slot) => slot.trim()).filter(Boolean);
+    const selectedWeekdays = plannerHorizon === 'custom' ? plannerWeekdays : ALL_PLANNER_WEEKDAYS;
+    if (!niche.trim()) {
+      setPlannerError('Enter a niche or topic before generating a schedule.');
+      return;
+    }
+    if (!plannerWindow.days || plannerWindow.days < 1 || plannerWindow.days > 90) {
+      setPlannerError('Choose a valid schedule window of 1 to 90 days.');
+      return;
+    }
+    if (plannerHorizon === 'custom' && plannerCustomMode === 'range'
+      && (!plannerStartDate || !plannerEndDate || plannerEndDate < plannerStartDate)) {
+      setPlannerError('Choose a valid custom start and end date.');
+      return;
+    }
+    if (!selectedWeekdays.length || !slots.length || new Set(slots).size !== slots.length) {
+      setPlannerError('Select at least one weekday and provide unique time slots.');
+      return;
+    }
+    if (!plannerContentMix.length) {
+      setPlannerError('Select video, image, or both for the content mix.');
+      return;
+    }
+    setPlannerBusy(true);
+    setPlannerError('');
+    setPlannerMessage('');
+    try {
+      const body = {
+        niche: niche.trim(),
+        platform,
+        days: plannerWindow.days,
+        days_of_week: selectedWeekdays,
+        timezone: 'Asia/Kolkata',
+        slots,
+        content_mix: plannerContentMix,
+        dry_run: dryRun,
+        target_account_ids: selectedAccountIds,
+        ...(plannerHorizon === 'custom' && plannerStartDate ? { start_date: plannerStartDate } : {}),
+        ...(plannerHorizon === 'custom' && plannerCustomMode === 'range'
+          ? { end_date: plannerEndDate }
+          : {}),
+      };
+      const result = await request('/schedule/generate-plan', token, body);
+      const generatedPosts = Array.isArray(result?.scheduled_posts) ? result.scheduled_posts : [];
+      setScheduledPosts((current) => {
+        const generatedIds = new Set(generatedPosts.map((post) => post.scheduled_post_id));
+        return [...generatedPosts, ...current.filter((post) => !generatedIds.has(post.scheduled_post_id))];
+      });
+      setPlannerMessage(
+        result?.total_posts
+          ? `Plan ready: ${result.total_posts} queue entries${result.deduplicated ? ` · ${result.deduplicated} already existed` : ''}.`
+          : 'No future slots matched the selected weekdays and time slots.',
+      );
+    } catch (planError) {
+      if (planError.status === 401) setViewMode(true);
+      setPlannerError(planError.message);
+    } finally {
+      setPlannerBusy(false);
+    }
+  }
+
   async function updateScheduledPost(post, action) {
     try {
       const response = action === 'cancel'
@@ -1162,6 +1299,7 @@ function CompactStudio() {
   const viewTitles = {
     dashboard: 'Your production studio',
     automation: 'Automation workspace',
+    planner: 'Autonomous content planner',
     agents: 'AI agent operations',
     integrations: 'Connected platforms',
   };
@@ -1341,6 +1479,98 @@ function CompactStudio() {
                 })}</div> : <p className="scheduled-queue-empty">No scheduled posts yet. Choose a date/time or daily slots above to add one.</p>}
               </article>
             </>
+          )}
+
+          {activeNav === 'planner' && (
+            <section className="panel planner-panel">
+              <div className="section-heading">
+                <div><p className="eyebrow">AUTONOMOUS CONTENT PLANNER</p><h1>Plan your publishing horizon</h1><p>Build a date-aware queue of video and image posts in Asia/Kolkata time.</p></div>
+                <span className="planner-timezone-badge"><Icon name="clock" size={13} /> ASIA/KOLKATA · IST</span>
+              </div>
+              <form className="planner-form" onSubmit={generateSchedulePlan}>
+                <div className="planner-brief-row">
+                  <label className="form-field"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={2} placeholder="What should the agents create content about?" required /></label>
+                  <label className="form-field"><span className="field-label">Publishing platform</span><select className="text-input" value={platform} onChange={(event) => setPlatform(event.target.value)}>{PRODUCTION_PLATFORMS.map((value) => <option key={value}>{value}</option>)}</select></label>
+                </div>
+                <div className="planner-control-group">
+                  <span className="field-label">Schedule horizon</span>
+                  <div className="planner-horizon-options" role="group" aria-label="Schedule horizon">
+                    {[
+                      ['7', '7 Days'], ['15', '15 Days'], ['30', '30 Days'], ['custom', 'Custom'],
+                    ].map(([value, label]) => <button key={value} type="button" className={plannerHorizon === value ? 'is-selected' : ''} onClick={() => setPlannerHorizon(value)} aria-pressed={plannerHorizon === value}>{label}</button>)}
+                  </div>
+                </div>
+                {plannerHorizon === 'custom' && (
+                  <div className="planner-custom-controls">
+                    <div className="planner-custom-mode" role="group" aria-label="Custom schedule window type">
+                      <button type="button" className={plannerCustomMode === 'days' ? 'is-selected' : ''} onClick={() => setPlannerCustomMode('days')} aria-pressed={plannerCustomMode === 'days'}>Day count</button>
+                      <button type="button" className={plannerCustomMode === 'range' ? 'is-selected' : ''} onClick={() => setPlannerCustomMode('range')} aria-pressed={plannerCustomMode === 'range'}>Date range</button>
+                    </div>
+                    {plannerCustomMode === 'days' ? (
+                      <div className="planner-date-fields">
+                        <label className="form-field"><span className="field-label">Number of days (1–90)</span><input className="text-input" type="number" min="1" max="90" value={plannerCustomDays} onChange={(event) => setPlannerCustomDays(event.target.value)} /></label>
+                        <label className="form-field"><span className="field-label">Start date (optional)</span><input className="text-input" type="date" value={plannerStartDate} onChange={(event) => setPlannerStartDate(event.target.value)} /></label>
+                      </div>
+                    ) : (
+                      <div className="planner-date-fields">
+                        <label className="form-field"><span className="field-label">Start date</span><input className="text-input" type="date" value={plannerStartDate} onChange={(event) => setPlannerStartDate(event.target.value)} required /></label>
+                        <label className="form-field"><span className="field-label">End date</span><input className="text-input" type="date" min={plannerStartDate || undefined} value={plannerEndDate} onChange={(event) => setPlannerEndDate(event.target.value)} required /></label>
+                      </div>
+                    )}
+                    <div className="planner-control-group">
+                      <span className="field-label">Posting days</span>
+                      <div className="planner-weekday-options" role="group" aria-label="Posting weekdays">
+                        {PLANNER_WEEKDAYS.map(([slug, label]) => {
+                          const selected = plannerWeekdays.includes(slug);
+                          return <button key={slug} type="button" className={selected ? 'is-selected' : ''} aria-pressed={selected} onClick={() => setPlannerWeekdays((current) => selected ? current.filter((day) => day !== slug) : [...current, slug])}>{label}</button>;
+                        })}
+                      </div>
+                    </div>
+                    <div className="planner-control-group">
+                      <div className="planner-slot-heading"><span className="field-label">Daily time slots · IST</span><button type="button" className="planner-add-slot" onClick={() => setPlannerSlots((current) => [...current, ''])}>+ Add slot</button></div>
+                      <div className="planner-slot-list">
+                        {plannerSlots.map((slot, index) => <div className="planner-slot-input" key={`slot-${index}`}>
+                          <input className="text-input" type="time" value={slot} aria-label={`Time slot ${index + 1} in Asia/Kolkata`} onChange={(event) => setPlannerSlots((current) => current.map((value, slotIndex) => slotIndex === index ? event.target.value : value))} />
+                          <button type="button" onClick={() => setPlannerSlots((current) => current.filter((_, slotIndex) => slotIndex !== index))} aria-label={`Remove time slot ${index + 1}`}><Icon name="close" size={13} /></button>
+                        </div>)}
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div className="planner-control-group">
+                  <span className="field-label">Content mix</span>
+                  <div className="planner-mix-options" role="group" aria-label="Content types to alternate">
+                    {[
+                      ['video', 'Video posts'], ['image', 'Image + copy'],
+                    ].map(([value, label]) => {
+                      const selected = plannerContentMix.includes(value);
+                      return <button key={value} type="button" className={selected ? 'is-selected' : ''} aria-pressed={selected} onClick={() => setPlannerContentMix((current) => selected ? current.filter((type) => type !== value) : [...current, value])}><i />{label}</button>;
+                    })}
+                  </div>
+                </div>
+                <div className="planner-live-summary" aria-live="polite">
+                  <span className="planner-summary-icon"><Icon name="sparkles" size={16} /></span>
+                  <div><strong>{plannerWindow.days > 0 && plannerWindow.days <= 90
+                    ? `Will schedule ${plannerWindow.postCount} posts (${plannerWindow.mixCounts.video} Video + ${plannerWindow.mixCounts.image} Image) across ${plannerWindow.days} days in IST.`
+                    : 'Choose a valid schedule window to preview the plan.'}</strong>
+                    <small>{plannerWindow.startDate}{plannerWindow.endDate ? ` → ${plannerWindow.endDate}` : ''} · {plannerSlots.filter(Boolean).length} time slot{plannerSlots.filter(Boolean).length === 1 ? '' : 's'} per selected day</small>
+                  </div>
+                </div>
+                {plannerError && <p className="planner-error" role="alert">{plannerError}</p>}
+                {plannerMessage && <p className="planner-message" role="status">{plannerMessage}</p>}
+                <button className="run-button planner-submit" type="submit" disabled={plannerBusy || viewMode || !niche.trim() || plannerWindow.days < 1 || plannerWindow.days > 90 || !plannerWindow.postCount || !plannerContentMix.length}>
+                  {plannerBusy ? <><span className="button-spinner" /> Generating schedule</> : <>Generate schedule <Icon name="arrow" size={16} /></>}
+                </button>
+              </form>
+              <div className="planner-queue-preview">
+                <div className="section-heading"><div><p className="eyebrow">PLANNED CONTENT</p><h2>Upcoming queue</h2></div><span className="queue-count">{scheduledPosts.length} queued</span></div>
+                {scheduledPosts.length ? <div className="scheduled-queue-list">{scheduledPosts.slice(0, 8).map((post) => <div className="scheduled-queue-item" key={post.scheduled_post_id}>
+                  <div className="scheduled-queue-copy"><strong>{post.niche || 'Scheduled post'}</strong><span>{post.next_run_at ? new Date(post.next_run_at).toLocaleString() : 'No next run'}</span></div>
+                  <div className="scheduled-queue-badges"><span>{post.post_type === 'image' ? 'Image' : 'Video'}</span><span>{post.platform}</span><span>{post.status}</span></div>
+                  <div className="scheduled-queue-actions">{post.status === 'paused' ? <button type="button" onClick={() => updateScheduledPost(post, 'resume')}>Resume</button> : ['scheduled', 'queued'].includes(post.status) ? <button type="button" onClick={() => updateScheduledPost(post, 'pause')}>Pause</button> : null}{['scheduled', 'queued', 'paused'].includes(post.status) && <button type="button" onClick={() => updateScheduledPost(post, 'cancel')}>Cancel</button>}</div>
+                </div>)}</div> : <p className="scheduled-queue-empty">Your generated plan will appear here. Existing scheduled posts are included.</p>}
+              </div>
+            </section>
           )}
 
           {activeNav === 'agents' && (

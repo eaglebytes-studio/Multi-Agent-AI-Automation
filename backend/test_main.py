@@ -2070,6 +2070,70 @@ with TestClient(main.app) as client:
             raise AssertionError(f"Invalid schedule accepted: {invalid_schedule}")
         except ValidationError:
             pass
+    planner_headers = tenant_a_headers
+    fifteen_day_plan = client.post("/schedule/generate-plan", headers=planner_headers, json={
+        "niche": "planner fifteen day topic",
+        "platform": "YouTube Shorts",
+        "days": 15,
+        "start_date": "2030-01-01",
+        "slots": ["09:30"],
+        "content_mix": ["video", "image"],
+    })
+    assert fifteen_day_plan.status_code == 200, fifteen_day_plan.text
+    fifteen_day_result = fifteen_day_plan.json()
+    assert fifteen_day_result["days"] == 15
+    assert fifteen_day_result["total_posts"] == 15
+    fifteen_day_posts = fifteen_day_result["scheduled_posts"]
+    assert [post["post_type"] for post in fifteen_day_posts] == [
+        "video" if index % 2 == 0 else "image" for index in range(15)
+    ]
+    assert len({post["idempotency_key"] for post in fifteen_day_posts}) == 15
+    repeated_fifteen_day_plan = client.post(
+        "/schedule/generate-plan",
+        headers=planner_headers,
+        json={
+            "niche": "planner fifteen day topic",
+            "platform": "YouTube Shorts",
+            "days": 15,
+            "start_date": "2030-01-01",
+            "slots": ["09:30"],
+            "content_mix": ["video", "image"],
+        },
+    )
+    assert repeated_fifteen_day_plan.status_code == 200
+    assert repeated_fifteen_day_plan.json()["deduplicated"] == 15
+
+    weekday_plan = client.post("/schedule/generate-plan", headers=planner_headers, json={
+        "niche": "weekday filter topic",
+        "platform": "Facebook",
+        "days": 7,
+        "start_date": "2030-01-01",
+        "end_date": "2030-01-07",
+        "days_of_week": ["mon", "wed", "fri"],
+        "slots": ["10:00"],
+        "content_mix": ["image"],
+    })
+    assert weekday_plan.status_code == 200, weekday_plan.text
+    assert weekday_plan.json()["total_posts"] == 3
+    assert [post["post_type"] for post in weekday_plan.json()["scheduled_posts"]] == ["image"] * 3
+    assert [
+        post["next_run_at"][:10]
+        for post in weekday_plan.json()["scheduled_posts"]
+    ] == ["2030-01-02", "2030-01-04", "2030-01-07"]
+
+    for invalid_range in (
+        {"start_date": "2030-01-10", "end_date": "2030-01-09"},
+        {"start_date": "2030-01-01", "end_date": "2030-04-01"},
+    ):
+        invalid_plan = client.post("/schedule/generate-plan", headers=planner_headers, json={
+            "niche": "invalid range topic",
+            "platform": "YouTube Shorts",
+            "days": 7,
+            "slots": ["09:30"],
+            **invalid_range,
+        })
+        assert invalid_plan.status_code == 422, invalid_plan.text
+
     scheduled_for = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
     scheduled_response = client.post("/pipeline/scheduled-posts", json={
         "niche": "scheduled gardening post",

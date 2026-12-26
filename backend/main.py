@@ -8,7 +8,7 @@ import secrets
 import shutil
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, time as datetime_time, timedelta, timezone
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from typing import Callable, Literal
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -263,6 +263,59 @@ class AutoProduceInput(BaseModel):
             raise ValueError("episode mode requires series_id and episode_number")
         if self.narrative_mode == "single" and self.episode_number is not None:
             raise ValueError("episode_number is only valid in episode mode")
+        return self
+
+
+class GenerateSchedulePlanInput(BaseModel):
+    niche: str = Field(min_length=1, max_length=1000)
+    platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook", "LinkedIn"]
+    days: int = Field(ge=1, le=90)
+    start_date: date | None = None
+    end_date: date | None = None
+    days_of_week: list[Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]] | None = Field(
+        default=None, max_length=7,
+    )
+    timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=64)
+    slots: list[str] = Field(default_factory=lambda: ["09:30", "18:30"], max_length=24)
+    content_mix: list[Literal["video", "image"]] = Field(
+        default_factory=lambda: ["video", "image"], min_length=1, max_length=2,
+    )
+    language: Literal["en-US", "hi-IN", "bn-IN", "es-ES", "fr-FR", "pt-BR"] | None = None
+    dry_run: bool = True
+    target_account_ids: list[int] = Field(default_factory=list, max_length=10)
+    genre: Literal[
+        "auto", "cinematic_story", "documentary", "tech_business", "history_mystery",
+        "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom",
+    ] = "auto"
+    visual_style: Literal["real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"] = "real_cinematic"
+    format_length: Literal["short", "episode", "film"] = "short"
+
+    @field_validator("niche", mode="before")
+    @classmethod
+    def strip_niche(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("days_of_week")
+    @classmethod
+    def validate_days_of_week(cls, values):
+        if values is not None and (not values or len(set(values)) != len(values)):
+            raise ValueError("days_of_week must contain unique weekdays")
+        return values
+
+    @field_validator("content_mix")
+    @classmethod
+    def validate_content_mix(cls, values):
+        if len(set(values)) != len(values):
+            raise ValueError("content_mix must not contain duplicates")
+        return values
+
+    @model_validator(mode="after")
+    def validate_schedule_fields(self):
+        ScheduleInput(mode="cron", timezone=self.timezone, slots=self.slots)
+        if self.end_date and self.start_date and self.end_date < self.start_date:
+            raise ValueError("end_date must be on or after start_date")
+        if self.end_date and self.start_date and (self.end_date - self.start_date).days + 1 > 90:
+            raise ValueError("date range must not exceed 90 days")
         return self
 
 
@@ -1556,6 +1609,76 @@ def _create_scheduled_post(
         return post, False
 
 
+def _create_scheduled_post_batch(
+    entries: list[tuple[AutoProduceInput, str]],
+    *,
+    tenant_id: str,
+) -> tuple[list[ScheduledPost], int]:
+    if not entries:
+        return [], 0
+    _validate_selected_accounts(tenant_id, entries[0][0].target_account_ids)
+    idempotency_keys = [key for _, key in entries]
+    with Session() as db:
+        existing = db.scalars(select(ScheduledPost).where(
+            ScheduledPost.tenant_id == tenant_id,
+            ScheduledPost.idempotency_key.in_(idempotency_keys),
+        )).all()
+        posts_by_key = {post.idempotency_key: post for post in existing}
+        pending = []
+        for data, idempotency_key in entries:
+            if idempotency_key in posts_by_key:
+                continue
+            schedule = data.schedule.model_dump(mode="json")
+            pending.append(ScheduledPost(
+                tenant_id=tenant_id,
+                idempotency_key=idempotency_key,
+                schedule_json=schedule,
+                payload_json={
+                    **data.model_dump(mode="json", exclude={"schedule"}),
+                    "idempotency_key": idempotency_key,
+                },
+                status="queued" if schedule["mode"] == "queue" else "scheduled",
+                next_run_at=_schedule_next_run(schedule).replace(tzinfo=None),
+            ))
+        if pending:
+            db.add_all(pending)
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                existing = db.scalars(select(ScheduledPost).where(
+                    ScheduledPost.tenant_id == tenant_id,
+                    ScheduledPost.idempotency_key.in_(idempotency_keys),
+                )).all()
+                posts_by_key = {post.idempotency_key: post for post in existing}
+                retry = []
+                for data, idempotency_key in entries:
+                    if idempotency_key in posts_by_key:
+                        continue
+                    schedule = data.schedule.model_dump(mode="json")
+                    retry.append(ScheduledPost(
+                        tenant_id=tenant_id,
+                        idempotency_key=idempotency_key,
+                        schedule_json=schedule,
+                        payload_json={
+                            **data.model_dump(mode="json", exclude={"schedule"}),
+                            "idempotency_key": idempotency_key,
+                        },
+                        status="queued" if schedule["mode"] == "queue" else "scheduled",
+                        next_run_at=_schedule_next_run(schedule).replace(tzinfo=None),
+                    ))
+                if retry:
+                    db.add_all(retry)
+                    db.commit()
+        posts = db.scalars(select(ScheduledPost).where(
+            ScheduledPost.tenant_id == tenant_id,
+            ScheduledPost.idempotency_key.in_(idempotency_keys),
+        )).all()
+        posts_by_key = {post.idempotency_key: post for post in posts}
+        ordered_posts = [posts_by_key[key] for key in idempotency_keys]
+    return ordered_posts, len({post.idempotency_key for post in existing})
+
+
 def _queue_production_job(
     data: AutoProduceInput,
     *,
@@ -2002,6 +2125,82 @@ def create_scheduled_post(data: AutoProduceInput, tenant_id: str = Depends(requi
         idempotency_key=idempotency_key,
     )
     return {"scheduled_post": _scheduled_post_dict(post), "deduplicated": deduplicated}
+
+
+@app.post("/schedule/generate-plan", dependencies=[Depends(require_token)])
+def generate_schedule_plan(
+    data: GenerateSchedulePlanInput,
+    tenant_id: str = Depends(require_token),
+):
+    zone = ZoneInfo(data.timezone)
+    start_date = data.start_date or datetime.now(zone).date()
+    if data.end_date:
+        if data.end_date < start_date:
+            raise HTTPException(422, "end_date must be on or after start_date")
+        days = (data.end_date - start_date).days + 1
+        if days > 90:
+            raise HTTPException(422, "date range must not exceed 90 days")
+    else:
+        days = data.days
+    end_date = start_date + timedelta(days=days - 1)
+    weekdays = data.days_of_week or ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+    weekday_numbers = {
+        "mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6,
+    }
+    now_utc = datetime.now(timezone.utc)
+    plan_entries = []
+    slot_index = 0
+    current_date = start_date
+
+    while current_date <= end_date:
+        if current_date.weekday() in {weekday_numbers[day] for day in weekdays}:
+            for slot in sorted(data.slots):
+                hour, minute = (int(part) for part in slot.split(":"))
+                local_slot = datetime.combine(
+                    current_date,
+                    datetime_time(hour, minute),
+                    tzinfo=zone,
+                )
+                slot_utc = local_slot.astimezone(timezone.utc)
+                if slot_utc <= now_utc:
+                    continue
+                content_type = data.content_mix[slot_index % len(data.content_mix)]
+                slot_index += 1
+                idempotency_key = f"planner-{slot_utc.strftime('%Y%m%dT%H%M%SZ')}"
+                post_data = AutoProduceInput(
+                    niche=data.niche,
+                    platform=data.platform,
+                    language=data.language,
+                    dry_run=data.dry_run,
+                    idempotency_key=idempotency_key,
+                    target_account_ids=data.target_account_ids,
+                    schedule=ScheduleInput(
+                        mode="cron",
+                        timezone=data.timezone,
+                        run_at_iso=local_slot,
+                    ),
+                    post_type=content_type,
+                    genre=data.genre,
+                    visual_style=data.visual_style,
+                    format_length=data.format_length,
+                )
+                plan_entries.append((post_data, idempotency_key))
+        current_date += timedelta(days=1)
+
+    posts, deduplicated_count = _create_scheduled_post_batch(
+        plan_entries,
+        tenant_id=tenant_id,
+    )
+    scheduled_posts = [_scheduled_post_dict(post) for post in posts]
+    return {
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "days": days,
+        "timezone": data.timezone,
+        "total_posts": len(scheduled_posts),
+        "deduplicated": deduplicated_count,
+        "scheduled_posts": scheduled_posts,
+    }
 
 
 @app.get("/pipeline/scheduled-posts", dependencies=[Depends(require_token)])
