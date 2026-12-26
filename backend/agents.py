@@ -226,7 +226,7 @@ def call_llm(
     raise AgentError("All LLM providers failed: " + " | ".join(errors[-6:]), 502)
 
 
-def parse_script(text: str) -> dict:
+def parse_script(text: str, *, format_length: str = "short") -> dict:
     try:
         script = json.loads(text)
     except ValueError:
@@ -294,9 +294,11 @@ def parse_script(text: str) -> dict:
             "and share your result in the comments."
         )
         warnings.append("voiceover_defaulted")
-    elif word_count > 110:
-        voiceover = " ".join(voiceover.split()[:110])
-        warnings.append("voiceover_truncated")
+    else:
+        max_words = {"short": 110, "episode": 1200, "film": 4000}.get(format_length, 110)
+        if word_count > max_words:
+            voiceover = " ".join(voiceover.split()[:max_words])
+            warnings.append("voiceover_truncated")
     script["voiceover"] = voiceover
 
     normalized_scenes = []
@@ -305,11 +307,15 @@ def parse_script(text: str) -> dict:
             scene = {}
         visual = scene.get("visual")
         if not isinstance(visual, str) or not visual.strip():
-            visual = f"Vertical 9:16 B-roll showing the key idea: {title}."
+            visual = f"{'Vertical 9:16' if format_length == 'short' else 'Landscape 16:9'} B-roll showing the key idea: {title}."
             warnings.append("visual_defaulted")
         visual = " ".join(visual.split())
-        if not re.search(r"\b9\s*:\s*16\b", visual):
-            visual = f"Vertical 9:16 B-roll: {visual}"
+        aspect_ratio = "9:16" if format_length == "short" else "16:9"
+        visual = re.sub(r"\b(?:9\s*:\s*16|16\s*:\s*9)\b", aspect_ratio, visual)
+        orientation = "Vertical" if aspect_ratio == "9:16" else "Landscape"
+        visual = re.sub(r"\b(?:Vertical|Landscape)\b", orientation, visual, count=1)
+        if aspect_ratio not in visual:
+            visual = f"{orientation} {aspect_ratio} B-roll: {visual}"
 
         scene_voiceover = scene.get("voiceover")
         if not isinstance(scene_voiceover, str) or not scene_voiceover.strip():
@@ -330,7 +336,7 @@ def parse_script(text: str) -> dict:
             "visual": visual,
             "voiceover": scene_voiceover,
             "on_screen_caption": caption,
-            "aspect_ratio": "9:16",
+            "aspect_ratio": aspect_ratio,
         })
     script["scenes"] = normalized_scenes
 
@@ -492,6 +498,10 @@ def content_script(
     video_context: dict | None = None,
     gemini_max_attempts: int | None = None,
     language: str = "en-US",
+    genre: str = "auto",
+    visual_style: str = "real_cinematic",
+    format_length: str = "short",
+    world_consistency: str | None = None,
 ) -> dict:
     topic = normalize_text(topic)
     language = normalize_text(language)
@@ -499,20 +509,52 @@ def content_script(
     video_context = video_context or video_discovery_context(topic)
     references = json.dumps(video_context.get("videos", [])[:5], ensure_ascii=False)
     grounded_summary = video_context.get("grounded_summary", "")
+    format_guidance = {
+        "short": ("30-60 seconds", "80-110 words", "vertical 9:16", "quick hook, brisk beats, concise CTA"),
+        "episode": ("3-8 minutes", "450-1000 words", "landscape 16:9", "chaptered explanation, evolving beats, satisfying episode arc"),
+        "film": ("10-25+ minutes", "1300-4000 words", "landscape 16:9", "long-form story structure, deliberate act breaks, sustained payoff"),
+    }
+    if format_length not in format_guidance:
+        raise ValueError("Unsupported format length")
+    duration, voiceover_words, aspect_ratio, pacing = format_guidance[format_length]
+    script_shape = SCRIPT_SHAPE.replace(
+        '"voiceover" (80-110 words, written as a loopable short-form narration)',
+        f'"voiceover" ({voiceover_words}, appropriate to the selected format)',
+    ).replace(
+        '"visual" (specific vertical 9:16 B-roll prompt)',
+        f'"visual" (specific {aspect_ratio} prompt)',
+    )
+    genre_direction = {
+        "auto": "infer the best tone and audience fit from the topic",
+        "cinematic_story": "cinematic story beats, character motivation, and emotional payoff",
+        "documentary": "evidence-led explanation, grounded claims, and observational details",
+        "tech_business": "clear business context, accurate terminology, and practical implications",
+        "history_mystery": "careful historical framing, uncertainty labels, and suspense without fabricated facts",
+        "horror_thriller": "non-graphic suspense, atmosphere, and a tense reveal",
+        "cartoon_kids": "age-appropriate language, playful pacing, and safe friendly themes",
+        "mythology_spiritual": "respectful cultural context and clear distinction between tradition and verified fact",
+        "brand_ad": "benefit-led product storytelling without unsupported promises",
+        "custom": "follow the user's stated creative requirements",
+    }[genre]
     prompt = (
-        f"Create a faceless vertical short-form video package about: {topic}\nTarget platform: {platform}\n"
+        f"Create a genre-appropriate video package about: {topic}\nTarget platform: {platform}\n"
+        f"Genre: {genre} ({genre_direction})\nVisual style: {visual_style}\nFormat: {format_length}, {duration}, {aspect_ratio}\n"
+        f"Target narration: {voiceover_words}. Pacing: {pacing}.\n"
         f"Write all audience-facing content in {language}.\n"
         "Act as three coordinated logical roles in one fast JSON pass: hook_writer drafts three "
         "distinct candidate hooks; script_architect builds the scene-by-scene narration and CTA; "
         "retention_optimizer selects a strong, factual hook and supplies SEO metadata. "
-        "Use a curiosity-led hook that can be spoken in about 3 seconds. Keep all visual prompts "
-        "suitable for 9:16 framing and loop the final narration back to its opening. "
+        "Use a curiosity-led hook that can be spoken in about 3 seconds. Keep visual prompts "
+        f"suitable for {aspect_ratio} framing and adapt tone, lighting, pacing, and shot language "
+        "to the genre and visual style. "
+        f"{'Shared character/world consistency requirements: ' + world_consistency if world_consistency else ''}"
+        "For short videos, loop the final narration back to its opening; for longer formats, build a complete arc. "
         "Use reference videos only to learn high-level hook structure and pacing. Do not copy titles, "
         "dialogue, scene text, exact shot sequences, or claims; invent a distinct concept and wording.\n"
         f"Ranked reference metadata: {references}\n"
         f"Grounded pattern notes: {grounded_summary}\n"
         f"{hook_guidance}"
-        f"{SCRIPT_SHAPE}"
+        f"{script_shape}"
     )
     if gemini_max_attempts is not None:
         result = call_llm(
@@ -522,7 +564,12 @@ def content_script(
         )
     else:
         result = call_llm(prompt, as_json=True)
-    script = parse_script(result["text"])
+    script = parse_script(result["text"], format_length=format_length)
+    minimum_words = {"short": 80, "episode": 450, "film": 1300}[format_length]
+    if len(script["voiceover"].split()) < minimum_words:
+        raise AgentError(
+            f"The generated {format_length} narration is too short; expected at least {minimum_words} words"
+        )
     result["script"] = script
     result["video_discovery"] = video_context
     return normalize_strings(result)

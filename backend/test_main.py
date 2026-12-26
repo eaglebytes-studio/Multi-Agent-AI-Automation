@@ -242,6 +242,9 @@ try:
     researched = production_pipeline.LiveResearchProvider().research(
         "home gardening",
         "YouTube Shorts",
+        genre="documentary",
+        visual_style="motion_graphic",
+        format_length="episode",
     )
 finally:
     agents.call_llm = real_call_llm
@@ -250,6 +253,46 @@ assert len(researched["trending_angles"]) == 3
 assert researched["competitor_analysis"]["avoid_cliches"] == ["This one trick"]
 assert researched["selected_topic"] == "Harvest basil for regrowth"
 assert all(role in research_prompts[0] for role in ("trend_scout", "competitor_analyzer", "topic_ranker"))
+assert "Genre: documentary" in research_prompts[0]
+assert "Visual style: motion_graphic" in research_prompts[0]
+assert "Format length: episode (3-8 minutes" in research_prompts[0]
+
+script_prompts = []
+agents.call_llm = lambda prompt, **kwargs: (
+    script_prompts.append(prompt) or {"text": json.dumps({
+        **SCRIPT,
+        "voiceover": " ".join(["narration"] * 500),
+    })}
+)
+try:
+    long_form_script = agents.content_script(
+        "a small urban garden",
+        "LinkedIn",
+        video_context={"videos": [], "grounded_summary": "Grounded notes"},
+        genre="documentary",
+        visual_style="motion_graphic",
+        format_length="episode",
+        world_consistency="The setting remains a balcony garden.",
+    )["script"]
+finally:
+    agents.call_llm = real_call_llm
+assert "documentary" in script_prompts[0] and "motion_graphic" in script_prompts[0]
+assert "episode, 3-8 minutes, landscape 16:9" in script_prompts[0]
+assert "450-1000 words" in script_prompts[0]
+assert "The setting remains a balcony garden." in script_prompts[0]
+assert len(long_form_script["voiceover"].split()) == 500
+assert long_form_script["scenes"][0]["aspect_ratio"] == "16:9"
+assert "Landscape 16:9" in long_form_script["scenes"][0]["visual"]
+assert media_pipeline.visual_style_prompt(
+    "a mysterious old observatory",
+    "3d_animated",
+    genre="history_mystery",
+    format_length="film",
+).find("16:9") >= 0
+assert 30 <= media_pipeline.target_duration_seconds("short", 80) <= 60
+assert 180 <= media_pipeline.target_duration_seconds("episode", 450) <= 480
+assert 600 <= media_pipeline.target_duration_seconds("film", 1300) <= 1500
+assert media_pipeline.target_duration_seconds("film", 50_000) == 1500
 os.environ["WATERMARK_TEXT"] = "Activepieces FFmpeg Multi-Agent"
 os.environ["WATERMARK_IMAGE_PATH"] = "assets/activepieces-logo.png"
 os.environ["WATERMARK_IMAGE_URL"] = "https://example.invalid/automation-logo.png"
@@ -268,6 +311,19 @@ assert "-pix_fmt" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-pi
 assert "-movflags" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-movflags") + 1] == "+faststart"
 assert "-s" not in ffmpeg_command
 fallback_filter = ffmpeg_command[ffmpeg_command.index("-filter_complex") + 1]
+long_form_command = media_pipeline.build_ffmpeg_command(
+    [Path("scene-1.png"), Path("scene-2.mp4")],
+    Path("voice.wav"),
+    Path("long-captions.srt"),
+    Path("episode.mp4"),
+    visual_style="motion_graphic",
+    format_length="episode",
+    watermark_image_path=media_pipeline.WATERMARK_DEFAULT_PATH,
+)
+long_form_filter = long_form_command[long_form_command.index("-filter_complex") + 1]
+assert "scale=1920:1080" in long_form_filter and "s=1920x1080:fps=30" in long_form_filter
+assert "eq=contrast=1.12:saturation=1.12" in long_form_filter
+assert long_form_filter.count("overlay=") == 1 and long_form_filter.count("drawtext=") == 0
 assert fallback_filter.count("drawtext=") == 1
 assert fallback_filter.count("overlay=") == 0
 fallback_drawtext = fallback_filter.split("drawtext=", 1)[1]
@@ -831,6 +887,28 @@ with TestClient(main.app) as client:
     assert set(main.OAUTH_PROVIDERS) == {"youtube", "instagram", "facebook", "linkedin"}
     assert main.AutoProduceInput(niche="test", platform="Facebook").platform == "Facebook"
     assert main.PipelineInput(topic="test", platform="Facebook", idempotency_key="facebook-test").platform == "Facebook"
+    genre_values = {
+        "auto", "cinematic_story", "documentary", "tech_business", "history_mystery",
+        "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom",
+    }
+    style_values = {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}
+    length_values = {"short", "episode", "film"}
+    for genre_value in genre_values:
+        assert main.AutoProduceInput(niche="test", platform="Facebook", genre=genre_value).genre == genre_value
+    for style_value in style_values:
+        assert main.AutoProduceInput(niche="test", platform="Facebook", visual_style=style_value).visual_style == style_value
+    for length_value in length_values:
+        assert main.AutoProduceInput(niche="test", platform="Facebook", format_length=length_value).format_length == length_value
+    for invalid_fields in (
+        {"genre": "gardening"},
+        {"visual_style": "cartoon"},
+        {"format_length": "medium"},
+    ):
+        try:
+            main.AutoProduceInput(niche="test", platform="Facebook", **invalid_fields)
+            raise AssertionError(f"Invalid production option accepted: {invalid_fields}")
+        except ValidationError:
+            pass
     try:
         main.AutoProduceInput(niche="test", platform="TikTok")
         raise AssertionError("TikTok should no longer be accepted as a production platform")
@@ -1353,7 +1431,8 @@ with TestClient(main.app) as client:
         "content_item_id", "idempotency_key", "topic_hash", "title", "description", "hashtags",
         "media_url", "platform", "publish_at", "pinned_comment", "status", "hook_score",
         "dry_run", "video_url", "external_post_id", "script",
-        "post_type", "visual_style", "narrative_mode", "series_id", "episode_number", "caption",
+        "post_type", "genre", "visual_style", "format_length", "narrative_mode", "series_id",
+        "episode_number", "world_consistency", "caption",
     }
     assert webhook_payloads[0]["media_url"] == "https://media.example/garden.mp4"
     assert webhook_payloads[0]["publish_at"] == "2026-12-25T04:30:00Z"
@@ -1467,6 +1546,13 @@ with TestClient(main.app) as client:
         "platform": "Instagram Reels",
         "idempotency_key": "safe-auto-production-1",
         "publish_at": "2026-12-25T10:00:00+05:30",
+        "genre": "documentary",
+        "visual_style": "motion_graphic",
+        "format_length": "episode",
+        "narrative_mode": "episode",
+        "series_id": "garden-series",
+        "episode_number": 3,
+        "world_consistency": "The host never appears; recurring garden is a small urban balcony.",
     }, headers=AUTH)
     assert production_response.status_code == 200
     production_job_id = production_response.json()["job"]["job_id"]
@@ -1478,6 +1564,13 @@ with TestClient(main.app) as client:
     ).json()["job"]
     assert completed_job["status"] == "completed", completed_job
     assert completed_job["language"] == "en-US"
+    assert completed_job["genre"] == "documentary"
+    assert completed_job["visual_style"] == "motion_graphic"
+    assert completed_job["format_length"] == "episode"
+    assert completed_job["narrative_mode"] == "episode"
+    assert completed_job["world_consistency"] == "The host never appears; recurring garden is a small urban balcony."
+    assert completed_job["result"]["genre"] == "documentary"
+    assert completed_job["result"]["format_length"] == "episode"
     assert (
         completed_job["views"],
         completed_job["likes"],
@@ -1978,21 +2071,29 @@ with TestClient(main.app) as client:
     class CapturingEpisodeScriptProvider:
         def __init__(self):
             self.prior_episodes = None
+            self.story_metadata = None
 
         def create_script(self, topic, platform, research):
             self.prior_episodes = research["prior_episode_summaries"]
+            self.story_metadata = {
+                key: research[key]
+                for key in ("genre", "visual_style", "format_length", "world_consistency")
+            }
             return production_pipeline.MockScriptProvider().create_script(topic, platform, research)
 
     image_video_calls = []
 
     class MockImageProducer:
         def render_and_upload(self, script, uploader, **options):
-            image_video_calls.append(("image", options.get("visual_style")))
+            image_video_calls.append((
+                "image", options.get("visual_style"), options.get("genre"),
+                options.get("format_length"),
+            ))
             return {"status": "mock_image", "media_url": "https://cdn.example.test/post.png"}
 
     class MockVideoProducer:
         def render_and_upload(self, script, uploader):
-            image_video_calls.append(("video", None))
+            image_video_calls.append(("video", None, None, None))
             return {"status": "mock_video", "media_url": "https://cdn.example.test/post.mp4"}
 
     original_image_producer = production_pipeline.DryRunImageMediaProducer
@@ -2002,13 +2103,16 @@ with TestClient(main.app) as client:
     episode_script_provider = CapturingEpisodeScriptProvider()
     try:
         image_result = production_pipeline.run_production(
-            "gardening", "Facebook", dry_run=True, post_type="image", visual_style="cartoon",
+            "gardening", "Facebook", dry_run=True, post_type="image",
+            genre="cartoon_kids", visual_style="2d_cartoon", format_length="short",
             narrative_mode="episode", episode_summaries=prior_episode_context,
+            world_consistency="A gentle animated garden world with one recurring robin.",
             script_provider=episode_script_provider, research_provider=production_pipeline.MockResearchProvider(),
             uploader=object(),
         )
         video_result = production_pipeline.run_production(
             "gardening", "Facebook", dry_run=True, post_type="video",
+            genre="horror_thriller", visual_style="3d_animated", format_length="film",
             script_provider=production_pipeline.MockScriptProvider(),
             research_provider=production_pipeline.MockResearchProvider(), uploader=object(),
         )
@@ -2017,8 +2121,17 @@ with TestClient(main.app) as client:
         production_pipeline.DryRunMediaProducer = original_video_producer
     assert image_result["post_type"] == "image" and image_result["media_url"].endswith(".png")
     assert video_result["post_type"] == "video" and video_result["media_url"].endswith(".mp4")
-    assert image_video_calls == [("image", "cartoon"), ("video", None)]
+    assert image_video_calls == [("image", "2d_cartoon", "cartoon_kids", "short"), ("video", None, None, None)]
     assert episode_script_provider.prior_episodes == prior_episode_context
+    assert episode_script_provider.story_metadata == {
+        "genre": "cartoon_kids",
+        "visual_style": "2d_cartoon",
+        "format_length": "short",
+        "world_consistency": "A gentle animated garden world with one recurring robin.",
+    }
+    assert video_result["genre"] == "horror_thriller"
+    assert video_result["visual_style"] == "3d_animated"
+    assert video_result["format_length"] == "film"
 
     main._run_production_job = original_production_worker
     main._ffmpeg_available = original_ffmpeg_available

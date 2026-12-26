@@ -99,10 +99,13 @@ class ProductionJob(Base):
     niche: Mapped[str] = mapped_column(Text, nullable=False)
     platform: Mapped[str] = mapped_column(String(40), nullable=False)
     post_type: Mapped[str] = mapped_column(String(10), nullable=False, default="video", server_default=text("'video'"))
+    genre: Mapped[str] = mapped_column(String(32), nullable=False, default="auto", server_default=text("'auto'"))
     visual_style: Mapped[str] = mapped_column(String(32), nullable=False, default="real_cinematic", server_default=text("'real_cinematic'"))
+    format_length: Mapped[str] = mapped_column(String(16), nullable=False, default="short", server_default=text("'short'"))
     narrative_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="single", server_default=text("'single'"))
     series_id: Mapped[str | None] = mapped_column(String(128))
     episode_number: Mapped[int | None] = mapped_column(Integer)
+    world_consistency: Mapped[str | None] = mapped_column(Text)
     caption: Mapped[str | None] = mapped_column(Text)
     hashtags: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list, server_default=text("'[]'"))
     language: Mapped[str] = mapped_column(String(10), nullable=False, default="en-US", server_default=text("'en-US'"))
@@ -272,10 +275,13 @@ def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:
         "comments": (Integer(), "DEFAULT 0 NOT NULL"),
         "estimated_earnings_usd": (Float(), "DEFAULT 0 NOT NULL"),
         "post_type": (String(10), "DEFAULT 'video' NOT NULL"),
+        "genre": (String(32), "DEFAULT 'auto' NOT NULL"),
         "visual_style": (String(32), "DEFAULT 'real_cinematic' NOT NULL"),
+        "format_length": (String(16), "DEFAULT 'short' NOT NULL"),
         "narrative_mode": (String(16), "DEFAULT 'single' NOT NULL"),
         "series_id": (String(128), None),
         "episode_number": (Integer(), None),
+        "world_consistency": (Text(), None),
         "caption": (Text(), None),
         "hashtags": (JSON(), "DEFAULT '[]' NOT NULL"),
     }

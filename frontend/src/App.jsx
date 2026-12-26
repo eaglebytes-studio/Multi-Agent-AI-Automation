@@ -4,6 +4,16 @@ const API = (import.meta.env.VITE_API_BASE_URL || (import.meta.env.DEV ? 'http:/
 const DEMO_TOKEN = import.meta.env.VITE_DEMO_TOKEN || '';
 const TOKEN_KEY = 'api_access_token';
 const PRODUCTION_PLATFORMS = ['Instagram Reels', 'YouTube Shorts', 'Facebook', 'LinkedIn'];
+const CONTENT_GENRES = [
+  ['auto', 'Auto (best fit)'], ['cinematic_story', 'Cinematic Story'], ['documentary', 'Documentary'],
+  ['tech_business', 'Tech & Business'], ['history_mystery', 'History & Mystery'],
+  ['horror_thriller', 'Horror & Thriller'], ['cartoon_kids', 'Cartoon for Kids'],
+  ['mythology_spiritual', 'Mythology & Spiritual'], ['brand_ad', 'Brand Ad'], ['custom', 'Custom'],
+];
+const VISUAL_STYLES = [
+  ['real_cinematic', 'Real Cinematic'], ['3d_animated', '3D Animated'],
+  ['2d_cartoon', '2D Cartoon'], ['motion_graphic', 'Motion Graphic'],
+];
 const PRODUCTION_STAGES = [
   { id: 'researching', label: 'Research', stages: ['researching'], icon: 'search' },
   { id: 'scripting', label: 'Script', stages: ['scripting'], icon: 'script' },
@@ -807,10 +817,13 @@ function CompactStudio() {
   const [language, setLanguage] = useState('');
   const [dryRun, setDryRun] = useState(true);
   const [postType, setPostType] = useState('video');
+  const [genre, setGenre] = useState('auto');
   const [visualStyle, setVisualStyle] = useState('real_cinematic');
+  const [formatLength, setFormatLength] = useState('short');
   const [narrativeMode, setNarrativeMode] = useState('single');
   const [seriesId, setSeriesId] = useState('');
   const [episodeNumber, setEpisodeNumber] = useState('1');
+  const [worldConsistency, setWorldConsistency] = useState('');
   const [scheduleMode, setScheduleMode] = useState('manual');
   const [scheduleAt, setScheduleAt] = useState('');
   const [dailySlots, setDailySlots] = useState('09:00, 18:00');
@@ -1061,9 +1074,15 @@ function CompactStudio() {
         target_account_ids: selectedAccountIds,
         dry_run: dryRun,
         post_type: postType,
+        genre,
         visual_style: visualStyle,
+        format_length: postType === 'video' ? formatLength : 'short',
         narrative_mode: narrativeMode,
-        ...(narrativeMode === 'episode' ? { series_id: seriesId.trim(), episode_number: Number(episodeNumber) } : {}),
+        ...(narrativeMode === 'episode' ? {
+          series_id: seriesId.trim(),
+          episode_number: Number(episodeNumber),
+          ...(worldConsistency.trim() ? { world_consistency: worldConsistency.trim() } : {}),
+        } : {}),
         ...(caption.trim() ? { caption: caption.trim() } : {}),
         hashtags,
         schedule: scheduleMode === 'manual'
@@ -1220,10 +1239,10 @@ function CompactStudio() {
                 <article className="panel preview-panel dashboard-preview-panel">
                   <div className="section-heading"><div><p className="eyebrow">{job?.is_showcase ? 'PUBLIC SHOWCASE' : 'LIVE OUTPUT'}</p><h2>{job ? job.is_showcase ? 'Sample completed job' : `Job #${job.job_id}` : 'Your video preview'}</h2></div>{job && <span className={`recent-job-status ${job.status === 'completed' ? 'is-completed' : failed ? 'is-failed' : 'is-running'}`}>{job.is_showcase ? 'illustrative sample' : job.status.replace('_', ' ')}</span>}</div>
                   {job && <ProductionStageTracker job={job} />}
-                  <div className="video-preview-frame">
+                  <div className={`video-preview-frame ${job?.format_length && job.format_length !== 'short' ? `preview-${job.format_length}` : ''}`}>
                     {job?.media_url && !job.media_url.includes('.invalid/') ? job.post_type === 'image' ? <img className="generated-image-preview" src={job.media_url} alt={job.script?.title || 'Generated branded post'} /> : <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.is_showcase ? 'ILLUSTRATIVE SHOWCASE' : job?.media_url ? 'Dry-run preview' : postType === 'image' ? 'IMAGE POST PREVIEW' : '9:16 VIDEO PREVIEW'}</span><small>{job?.is_showcase ? job.script?.title : job?.media_url ? 'No media rendered in dry run' : 'Your generated post will appear here'}</small></div>}
                   </div>
-                  {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
+                  {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span><span>{job.genre || 'auto'} · {job.visual_style || 'real_cinematic'} · {job.format_length || 'short'}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
                   {job?.status === 'completed' && job.media_url && !job.is_showcase && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><a className="button button-quiet" href={job.media_url} download>Download {job.post_type === 'image' ? 'Image' : 'MP4'} <Icon name="arrow" size={14} /></a><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
                   {job?.is_showcase && <div className="showcase-data"><span className="showcase-label">ILLUSTRATIVE SAMPLE · NO LIVE METRICS</span><strong>{job.script.title}</strong><p><b>Hook:</b> {job.script.hook}</p><details><summary>Inspect sample job payload</summary><pre>{JSON.stringify({ job_id: job.job_id, status: job.status, niche: job.niche, platform: job.platform, hook_score: job.hook_score, script: job.script, agent_trace: job.result.agent_trace }, null, 2)}</pre></details></div>}
                   {(error || job?.error) && <div className="production-error" role="alert"><strong>{failed ? `Failed at ${stageFromError(job.error) || 'production'}` : 'Production status'}</strong><span>{job?.error || error}</span></div>}
@@ -1257,17 +1276,19 @@ function CompactStudio() {
                   {connectedAccounts.some((account) => account.status === 'expired') && <p className="expired-channel-note">Some accounts expired. Reconnect them in Integrations before selecting.</p>}
                 </div>
                 <form className="production-form" onSubmit={produce}>
-                  <label className="form-field production-niche"><span className="field-label">Niche or topic</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={3} placeholder="e.g. beginner home gardening" required /><span className="character-count">{niche.length}/1000</span></label>
+                  <label className="form-field production-niche"><span className="field-label">Topic or creative brief</span><textarea className="text-input topic-input" value={niche} onChange={(event) => setNiche(event.target.value)} maxLength={1000} rows={3} placeholder="Describe any subject, audience, product, or story idea..." required /><span className="character-count">{niche.length}/1000</span></label>
                   <div className="studio-form-row">
                     <label className="form-field"><span className="field-label">Platform</span><select className="text-input" value={platform} onChange={(event) => setPlatform(event.target.value)}>{PRODUCTION_PLATFORMS.map((value) => <option key={value}>{value}</option>)}</select></label>
                     <label className="form-field"><span className="field-label">Language</span><select className="text-input" value={language} onChange={(event) => setLanguage(event.target.value)}><option value="">Default ({productionStatus?.tts_default_language || 'en-US'})</option>{PRODUCTION_LANGUAGES.map((value) => <option key={value}>{value}</option>)}</select></label>
                   </div>
                   <div className="production-options-grid">
                     <label className="form-field"><span className="field-label">Post type</span><select className="text-input" value={postType} onChange={(event) => setPostType(event.target.value)}><option value="video">Video (Faceless)</option><option value="image">Image + Copy</option></select></label>
-                    {postType === 'video' && <label className="form-field"><span className="field-label">Video style</span><select className="text-input" value={visualStyle} onChange={(event) => setVisualStyle(event.target.value)}><option value="real_cinematic">Real Cinematic</option><option value="cartoon">Cartoon</option></select></label>}
+                    <label className="form-field"><span className="field-label">Genre</span><select className="text-input" value={genre} onChange={(event) => setGenre(event.target.value)}>{CONTENT_GENRES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                    <label className="form-field"><span className="field-label">Visual style</span><select className="text-input" value={visualStyle} onChange={(event) => setVisualStyle(event.target.value)}>{VISUAL_STYLES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                    {postType === 'video' && <label className="form-field"><span className="field-label">Format length</span><select className="text-input" value={formatLength} onChange={(event) => setFormatLength(event.target.value)}><option value="short">Short · 30–60 sec · 9:16</option><option value="episode">Episode · 3–8 min · 16:9</option><option value="film">Film · 10–25+ min · 16:9</option></select></label>}
                     <label className="form-field"><span className="field-label">Series mode</span><select className="text-input" value={narrativeMode} onChange={(event) => setNarrativeMode(event.target.value)}><option value="single">Single Post</option><option value="episode">Episode Series</option></select></label>
                   </div>
-                  {narrativeMode === 'episode' && <div className="studio-form-row"><label className="form-field"><span className="field-label">Series name / ID</span><input className="text-input" value={seriesId} onChange={(event) => setSeriesId(event.target.value)} maxLength={128} placeholder="e.g. garden-basics" required /></label><label className="form-field"><span className="field-label">Episode number</span><input className="text-input" type="number" min="1" max="100000" value={episodeNumber} onChange={(event) => setEpisodeNumber(event.target.value)} required /></label></div>}
+                  {narrativeMode === 'episode' && <><div className="studio-form-row"><label className="form-field"><span className="field-label">Series name / ID</span><input className="text-input" value={seriesId} onChange={(event) => setSeriesId(event.target.value)} maxLength={128} placeholder="e.g. garden-basics" required /></label><label className="form-field"><span className="field-label">Episode number</span><input className="text-input" type="number" min="1" max="100000" value={episodeNumber} onChange={(event) => setEpisodeNumber(event.target.value)} required /></label></div><label className="form-field world-consistency-field"><span className="field-label">Shared character / world consistency</span><textarea className="text-input topic-input" value={worldConsistency} onChange={(event) => setWorldConsistency(event.target.value)} maxLength={5000} rows={3} placeholder="Recurring characters, setting, visual traits, rules, and ongoing story threads..." /><small>Used as a continuity guide for scripting and scene direction in every episode.</small></label></>}
                   <div className="schedule-editor">
                     <span className="field-label">Schedule timing</span>
                     <div className="schedule-mode-options">{[['manual', 'Post Now'], ['once', 'Schedule Date/Time'], ['daily', 'Daily Slots']].map(([value, label]) => <button key={value} className={scheduleMode === value ? 'is-selected' : ''} type="button" onClick={() => setScheduleMode(value)} aria-pressed={scheduleMode === value}>{label}</button>)}</div>
@@ -1298,7 +1319,7 @@ function CompactStudio() {
                   const schedule = post.schedule || {};
                   return <div className="scheduled-queue-item" key={post.scheduled_post_id}>
                     <div className="scheduled-queue-copy"><strong>{post.niche || 'Scheduled post'}</strong><span>{post.next_run_at ? new Date(post.next_run_at).toLocaleString() : 'No next run'}</span></div>
-                    <div className="scheduled-queue-badges"><span>{post.post_type === 'image' ? 'Image' : 'Video'}</span>{post.post_type !== 'image' && <span>{post.visual_style === 'cartoon' ? 'Cartoon' : 'Real Cinematic'}</span>}{post.narrative_mode === 'episode' && <span>Episode {post.episode_number || ''}</span>}<span>{post.status}</span>{schedule.timezone && <span>{schedule.timezone}</span>}</div>
+                    <div className="scheduled-queue-badges"><span>{post.post_type === 'image' ? 'Image' : 'Video'}</span><span>{post.genre || 'auto'}</span>{post.post_type !== 'image' && <><span>{post.visual_style || 'real_cinematic'}</span><span>{post.format_length || 'short'}</span></>}{post.narrative_mode === 'episode' && <span>Episode {post.episode_number || ''}</span>}<span>{post.status}</span>{schedule.timezone && <span>{schedule.timezone}</span>}</div>
                     <div className="scheduled-queue-actions">{post.status === 'paused' ? <button type="button" onClick={() => updateScheduledPost(post, 'resume')}>Resume</button> : ['scheduled', 'queued'].includes(post.status) ? <button type="button" onClick={() => updateScheduledPost(post, 'pause')}>Pause</button> : null}{['scheduled', 'queued', 'paused'].includes(post.status) && <button type="button" onClick={() => updateScheduledPost(post, 'cancel')}>Cancel</button>}</div>
                   </div>;
                 })}</div> : <p className="scheduled-queue-empty">No scheduled posts yet. Choose a date/time or daily slots above to add one.</p>}

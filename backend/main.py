@@ -218,14 +218,20 @@ class AutoProduceInput(BaseModel):
     target_account_ids: list[int] = Field(default_factory=list, max_length=10)
     schedule: ScheduleInput = Field(default_factory=ScheduleInput)
     post_type: Literal["video", "image"] = "video"
-    visual_style: Literal["real_cinematic", "cartoon"] = "real_cinematic"
+    genre: Literal[
+        "auto", "cinematic_story", "documentary", "tech_business", "history_mystery",
+        "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom",
+    ] = "auto"
+    visual_style: Literal["real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"] = "real_cinematic"
+    format_length: Literal["short", "episode", "film"] = "short"
     narrative_mode: Literal["single", "episode"] = "single"
     series_id: str | None = Field(default=None, max_length=128)
     episode_number: int | None = Field(default=None, ge=1, le=100_000)
+    world_consistency: str | None = Field(default=None, max_length=5000)
     caption: str | None = Field(default=None, max_length=5000)
     hashtags: list[str] = Field(default_factory=list, max_length=30)
 
-    @field_validator("niche", "idempotency_key", "series_id", "caption", mode="before")
+    @field_validator("niche", "idempotency_key", "series_id", "world_consistency", "caption", mode="before")
     @classmethod
     def strip_auto_produce_text(cls, value):
         return value.strip() if isinstance(value, str) else value
@@ -594,10 +600,13 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "niche": job.niche,
         "platform": job.platform,
         "post_type": job.post_type,
+        "genre": job.genre,
         "visual_style": job.visual_style,
+        "format_length": job.format_length,
         "narrative_mode": job.narrative_mode,
         "series_id": job.series_id,
         "episode_number": job.episode_number,
+        "world_consistency": job.world_consistency,
         "caption": job.caption,
         "hashtags": list(job.hashtags or []),
         "target_account_ids": list(job.target_account_ids or []),
@@ -634,10 +643,13 @@ def _scheduled_post_dict(post: ScheduledPost) -> dict:
         "niche": payload.get("niche"),
         "platform": payload.get("platform"),
         "post_type": payload.get("post_type", "video"),
+        "genre": payload.get("genre", "auto"),
         "visual_style": payload.get("visual_style", "real_cinematic"),
+        "format_length": payload.get("format_length", "short"),
         "narrative_mode": payload.get("narrative_mode", "single"),
         "series_id": payload.get("series_id"),
         "episode_number": payload.get("episode_number"),
+        "world_consistency": payload.get("world_consistency"),
         "status": post.status,
         "next_run_at": _iso_utc(post.next_run_at),
         "last_run_at": _iso_utc(post.last_run_at),
@@ -939,10 +951,13 @@ def _handoff_produced_video(
             hook_score=production["hook_score"],
             target_accounts=target_accounts,
             post_type=production.get("post_type", "video"),
+            genre=production.get("genre", "auto"),
             visual_style=production.get("visual_style", "real_cinematic"),
+            format_length=production.get("format_length", "short"),
             narrative_mode=production.get("narrative_mode", "single"),
             series_id=production.get("series_id"),
             episode_number=production.get("episode_number"),
+            world_consistency=production.get("world_consistency"),
         )
         response = agents.send_to_activepieces(payload, webhook_url)
         response = response if isinstance(response, dict) else {}
@@ -993,10 +1008,13 @@ def _run_production_job(job_id: int) -> None:
         niche = job.niche
         platform = job.platform
         post_type = job.post_type
+        genre = job.genre
         visual_style = job.visual_style
+        format_length = job.format_length
         narrative_mode = job.narrative_mode
         series_id = job.series_id
         episode_number = job.episode_number
+        world_consistency = job.world_consistency
         caption = job.caption
         hashtags = list(job.hashtags or [])
         language = job.language
@@ -1097,9 +1115,14 @@ def _run_production_job(job_id: int) -> None:
             dry_run=dry_run,
             language=language,
             post_type=post_type,
+            genre=genre,
             visual_style=visual_style,
+            format_length=format_length,
             narrative_mode=narrative_mode,
             episode_summaries=episode_summaries,
+            series_id=series_id,
+            episode_number=episode_number,
+            world_consistency=world_consistency,
             caption=caption,
             hashtags=hashtags,
             on_stage=mark_pipeline_stage,
@@ -1116,10 +1139,13 @@ def _run_production_job(job_id: int) -> None:
             "media": production["media"],
             "media_url": production["media_url"],
             "post_type": post_type,
+            "genre": genre,
             "visual_style": visual_style,
+            "format_length": format_length,
             "narrative_mode": narrative_mode,
             "series_id": series_id,
             "episode_number": episode_number,
+            "world_consistency": world_consistency,
             "caption": production["script"].get("caption"),
             "hashtags": production["script"].get("hashtags", []),
             "prior_episode_summaries": episode_summaries,
@@ -1255,10 +1281,13 @@ def _activepieces_payload(
     hook_score: int,
     target_accounts: list[dict] | None = None,
     post_type: str = "video",
+    genre: str = "auto",
     visual_style: str = "real_cinematic",
+    format_length: str = "short",
     narrative_mode: str = "single",
     series_id: str | None = None,
     episode_number: int | None = None,
+    world_consistency: str | None = None,
 ) -> dict:
     title = script["title"][:300]
     payload = {
@@ -1279,10 +1308,13 @@ def _activepieces_payload(
         "external_post_id": None,
         "script": script,
         "post_type": post_type,
+        "genre": genre,
         "visual_style": visual_style,
+        "format_length": format_length,
         "narrative_mode": narrative_mode,
         "series_id": series_id,
         "episode_number": episode_number,
+        "world_consistency": world_consistency,
         "caption": script.get("caption", ""),
         "hashtags": script.get("hashtags", []),
     }
@@ -1506,10 +1538,13 @@ def _queue_production_job(
             niche=" ".join(normalize_text(data.niche).split()),
             platform=data.platform,
             post_type=data.post_type,
+            genre=data.genre,
             visual_style=data.visual_style,
+            format_length=data.format_length,
             narrative_mode=data.narrative_mode,
             series_id=data.series_id,
             episode_number=data.episode_number,
+            world_consistency=data.world_consistency,
             caption=data.caption,
             hashtags=data.hashtags,
             language=data.language or media_pipeline.default_language(),

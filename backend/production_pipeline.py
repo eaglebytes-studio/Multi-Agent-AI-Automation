@@ -67,15 +67,29 @@ class MediaProducer(Protocol):
 
 
 class LiveResearchProvider:
-    def research(self, niche: str, platform: str, language: str = "en-US") -> dict:
+    def research(
+        self,
+        niche: str,
+        platform: str,
+        language: str = "en-US",
+        genre: str = "auto",
+        visual_style: str = "real_cinematic",
+        format_length: str = "short",
+    ) -> dict:
         niche = normalize_text(niche)
+        duration_guidance = {
+            "short": "30-60 seconds, vertical 9:16, fast opening and frequent visual changes",
+            "episode": "3-8 minutes, landscape 16:9, structured chapters and explanatory pacing",
+            "film": "10-25+ minutes, landscape 16:9, sustained narrative arc and deliberate pacing",
+        }[format_length]
         result = agents.call_llm(
             "Run three coordinated research roles in one fast JSON response. trend_scout finds "
-            "3-5 current, distinct short-form angles; competitor_analyzer summarizes winning "
+            "3-5 current, distinct angles appropriate to the requested genre and duration; competitor_analyzer summarizes winning "
             "high-level hook patterns and cliches to avoid without copying any creator; topic_ranker "
-            "chooses one original angle for a useful 30-45 second vertical video. "
+            "chooses one original angle appropriate to the requested format. "
             f"Return audience-facing text in {language}.\n"
             f"Niche: {niche}\nTarget platform: {platform}\n"
+            f"Genre: {genre}\nVisual style: {visual_style}\nFormat length: {format_length} ({duration_guidance})\n"
             'Return JSON shaped as {"trend_scout":{"trending_angles":[{"topic":"...","angle":"..."}]},'
             '"competitor_analyzer":{"winning_hook_patterns":["..."],"avoid_cliches":["..."]},'
             '"topic_ranker":{"selected_topic":"...","angle_summary":"..."}}. '
@@ -133,7 +147,7 @@ class LiveResearchProvider:
 
 
 class MockResearchProvider:
-    def research(self, niche: str, platform: str) -> dict:
+    def research(self, niche: str, platform: str, **_options) -> dict:
         topic = f"{niche.strip()} in three useful steps"
         return {
             "selected_topic": topic,
@@ -206,6 +220,9 @@ class LiveScriptProvider:
                 "thread from these prior episodes without repeating their scripts: "
                 f"{json.dumps(prior_episodes[-8:], ensure_ascii=False)}"
             )
+        world_consistency = research.get("world_consistency")
+        if world_consistency:
+            continuity += f"\nPreserve this shared character/world bible: {world_consistency}"
         video_context["grounded_summary"] = (
             f"{existing_summary}\nResearch angle: {research['angle_summary']}{continuity}"
         )
@@ -216,6 +233,10 @@ class LiveScriptProvider:
             video_context=video_context,
             gemini_max_attempts=2,
             language=research.get("language", "en-US"),
+            genre=research.get("genre", "auto"),
+            visual_style=research.get("visual_style", "real_cinematic"),
+            format_length=research.get("format_length", "short"),
+            world_consistency=continuity.strip() or None,
         )["script"]
 
 
@@ -288,6 +309,8 @@ class ConfiguredMediaProducer:
         on_step: Callable[[str], None] | None = None,
         on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
         visual_style: str = "real_cinematic",
+        genre: str = "auto",
+        format_length: str = "short",
     ) -> dict:
         renderer = media_pipeline.ConfiguredMediaRenderer()
         return renderer.render_with_uploader(
@@ -296,6 +319,8 @@ class ConfiguredMediaProducer:
             on_step=on_step,
             on_agent=on_agent,
             visual_style=visual_style,
+            genre=genre,
+            format_length=format_length,
         )
 
 
@@ -318,6 +343,8 @@ class ConfiguredImageMediaProducer:
         uploader,
         *,
         visual_style: str = "real_cinematic",
+        genre: str = "auto",
+        format_length: str = "short",
         on_step: Callable[[str], None] | None = None,
         on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
     ) -> dict:
@@ -325,6 +352,8 @@ class ConfiguredImageMediaProducer:
             script,
             uploader,
             visual_style=visual_style,
+            genre=genre,
+            format_length=format_length,
             on_step=on_step,
             on_agent=on_agent,
         )
@@ -339,6 +368,24 @@ def _call_provider_with_language(method, *args, language: str):
     if supports_language:
         return method(*args, language=language)
     return method(*args)
+
+
+def _call_provider_with_options(method, *args, **options):
+    parameters = inspect.signature(method).parameters.values()
+    accepts_kwargs = any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters)
+    supported = {
+        key: value for key, value in options.items()
+        if accepts_kwargs or any(parameter.name == key for parameter in parameters)
+    }
+    return method(*args, **supported)
+
+
+def _supported_provider_options(method, options: dict) -> dict:
+    parameters = inspect.signature(method).parameters.values()
+    if any(parameter.kind == inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+        return options
+    names = {parameter.name for parameter in parameters}
+    return {key: value for key, value in options.items() if key in names}
 
 
 def _validate_public_mp4_url(value: object) -> str:
@@ -366,9 +413,14 @@ def run_production(
     dry_run: bool,
     language: str = "en-US",
     post_type: str = "video",
+    genre: str = "auto",
     visual_style: str = "real_cinematic",
+    format_length: str = "short",
     narrative_mode: str = "single",
     episode_summaries: list[dict] | None = None,
+    series_id: str | None = None,
+    episode_number: int | None = None,
+    world_consistency: str | None = None,
     caption: str | None = None,
     hashtags: list[str] | None = None,
     on_stage: Callable[[str], None] | None = None,
@@ -391,8 +443,12 @@ def run_production(
         script_provider = MockScriptProvider() if dry_run else LiveScriptProvider()
     if post_type not in {"video", "image"}:
         raise ValueError("post_type must be video or image")
-    if visual_style not in {"real_cinematic", "cartoon"}:
-        raise ValueError("visual_style must be real_cinematic or cartoon")
+    if genre not in {"auto", "cinematic_story", "documentary", "tech_business", "history_mystery", "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom"}:
+        raise ValueError("Unsupported genre")
+    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
+        raise ValueError("Unsupported visual style")
+    if format_length not in {"short", "episode", "film"}:
+        raise ValueError("Unsupported format length")
     if media_producer is None:
         if post_type == "image":
             media_producer = DryRunImageMediaProducer() if dry_run else ConfiguredImageMediaProducer()
@@ -439,11 +495,14 @@ def run_production(
     research_agents = ("trend_scout", "competitor_analyzer", "topic_ranker")
     research_started = {agent_id: start_agent(agent_id) for agent_id in research_agents}
     try:
-        research = _call_provider_with_language(
+        research = _call_provider_with_options(
             research_provider.research,
             niche,
             platform,
             language=language,
+            genre=genre,
+            visual_style=visual_style,
+            format_length=format_length,
         )
         research = normalize_strings(research)
         if not isinstance(research, dict):
@@ -454,8 +513,12 @@ def run_production(
             "avoid_cliches": [],
         }
         research["language"] = language
+        research["genre"] = genre
+        research["visual_style"] = visual_style
+        research["format_length"] = format_length
         research["narrative_mode"] = narrative_mode
         research["prior_episode_summaries"] = list(episode_summaries or [])
+        research["world_consistency"] = normalize_text(world_consistency or "")
     except Exception:
         for agent_id, started in research_started.items():
             finish_agent(agent_id, started, "failed")
@@ -475,12 +538,16 @@ def run_production(
         hook_writer_started = start_agent("hook_writer")
         architect_started = start_agent("script_architect")
         try:
-            script = _call_provider_with_language(
+            script = _call_provider_with_options(
                 script_provider.create_script,
                 selected_topic,
                 platform,
                 research,
                 language=language,
+                genre=genre,
+                visual_style=visual_style,
+                format_length=format_length,
+                world_consistency=world_consistency,
             )
             script = normalize_strings(script)
             script["language"] = language
@@ -537,23 +604,18 @@ def run_production(
     if post_type == "image":
         report_agent("voiceover_producer", "skipped", detail="Image posts do not generate voiceover")
         report_agent("caption_sync", "completed", detail="Caption and hashtags were prepared for the image handoff")
-        render_parameters = inspect.signature(media_producer.render_and_upload).parameters.values()
         render_options = {
             "visual_style": visual_style,
+            "genre": genre,
+            "format_length": format_length,
             "on_step": on_step,
+            "on_agent": on_agent,
         }
-        if any(
-            parameter.name == "on_agent" or parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in render_parameters
-        ):
-            render_options["on_agent"] = on_agent
-        if any(
-            parameter.name == "visual_style" or parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in render_parameters
-        ):
-            media = media_producer.render_and_upload(script, uploader, **render_options)
-        else:
-            media = media_producer.render_and_upload(script, uploader)
+        media = media_producer.render_and_upload(
+            script,
+            uploader,
+            **_supported_provider_options(media_producer.render_and_upload, render_options),
+        )
         for agent_id in ("scene_director", "brand_compositor"):
             if trace_by_id[agent_id]["status"] == "pending":
                 report_agent(agent_id, "skipped", detail="Image rendering was not executed in dry-run mode")
@@ -563,10 +625,19 @@ def run_production(
             parameter.name == "on_agent" or parameter.kind == inspect.Parameter.VAR_KEYWORD
             for parameter in render_parameters
         )
-        render_options = {"on_step": on_step}
+        render_options = {
+            "on_step": on_step,
+            "genre": genre,
+            "format_length": format_length,
+            "visual_style": visual_style,
+        }
         if supports_agent_trace:
             render_options["on_agent"] = on_agent
-        media = media_producer.render_and_upload(script, uploader, **render_options)
+        media = media_producer.render_and_upload(
+            script,
+            uploader,
+            **_supported_provider_options(media_producer.render_and_upload, render_options),
+        )
     else:
         for agent_id in (
             "voiceover_producer",
@@ -595,6 +666,11 @@ def run_production(
         "media": media,
         "media_url": media_url,
         "post_type": post_type,
+        "genre": genre,
         "visual_style": visual_style,
+        "format_length": format_length,
         "narrative_mode": narrative_mode,
+        "series_id": series_id,
+        "episode_number": episode_number,
+        "world_consistency": world_consistency,
     }

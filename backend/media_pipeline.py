@@ -24,6 +24,11 @@ MEDIA_CONNECT_TIMEOUT_SECONDS = 15
 MEDIA_TIMEOUT = httpx.Timeout(MEDIA_TIMEOUT_SECONDS, connect=MEDIA_CONNECT_TIMEOUT_SECONDS)
 FFMPEG_TIMEOUT_SECONDS = 540
 MAX_FFMPEG_TIMEOUT_SECONDS = 1800
+FORMAT_DURATION_BOUNDS = {
+    "short": (30, 60, 45),
+    "episode": (180, 480, 300),
+    "film": (600, 1500, 900),
+}
 VIDEO_FPS = 30
 SCENE_TRANSITION_SECONDS = 0.35
 TTS_REQUIRED_ENV = (
@@ -267,27 +272,60 @@ def _stock_photo_query(prompt: str) -> str:
     return query or "nature"
 
 
-def visual_style_prompt(prompt: str, visual_style: str, *, faceless: bool = True) -> str:
-    if visual_style not in {"real_cinematic", "cartoon"}:
+def visual_style_prompt(
+    prompt: str,
+    visual_style: str,
+    *,
+    genre: str = "auto",
+    format_length: str = "short",
+    faceless: bool = True,
+) -> str:
+    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
         raise MediaPipelineError("Unsupported visual style", stage="visuals")
+    if genre not in {"auto", "cinematic_story", "documentary", "tech_business", "history_mystery", "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom"}:
+        raise MediaPipelineError("Unsupported genre", stage="visuals")
+    if format_length not in {"short", "episode", "film"}:
+        raise MediaPipelineError("Unsupported format length", stage="visuals")
+    aspect_ratio = "9:16" if format_length == "short" else "16:9"
+    genre_direction = {
+        "auto": "Choose visual language that best fits the subject and audience.",
+        "cinematic_story": "Story-driven cinematic framing, motivated lighting, and expressive composition.",
+        "documentary": "Grounded observational framing, natural light, and credible real-world details.",
+        "tech_business": "Clean modern environments, precise product details, and polished professional lighting.",
+        "history_mystery": "Period-aware artifacts, atmospheric shadows, and historically grounded details.",
+        "horror_thriller": "Suspenseful low-key lighting and unsettling but non-graphic imagery.",
+        "cartoon_kids": "Friendly playful shapes, bright colors, and age-appropriate non-threatening imagery.",
+        "mythology_spiritual": "Respectful symbolic imagery, rich atmosphere, and culturally considerate details.",
+        "brand_ad": "Product-forward composition, clean premium lighting, and clear brand-safe negative space.",
+        "custom": "Follow the specific visual direction in the scene prompt.",
+    }[genre]
     framing = (
         "Faceless vertical composition: show hands, objects, over-the-shoulder views from behind, "
         "or environments; no visible face, no direct portrait, and no readable text."
         if faceless
         else "No readable text or logos."
     )
-    if visual_style == "cartoon":
-        direction = (
-            "Create a polished 2D cartoon illustration with clean vector-like shapes, expressive "
-            "color blocking, smooth outlines, and a consistent illustrated style; do not use "
-            "photorealistic imagery."
-        )
-    else:
-        direction = (
-            "Create photorealistic real-world B-roll with cinematic natural lighting, realistic "
-            "materials, restrained depth of field, and documentary framing."
-        )
-    return f"Scene: {normalize_text(prompt)} Style direction: {direction} {framing}"
+    style_direction = {
+        "real_cinematic": "Photorealistic real-world imagery, cinematic natural lighting, realistic materials, restrained depth of field.",
+        "3d_animated": "Polished 3D animated scene, dimensional forms, coherent materials, cinematic render lighting.",
+        "2d_cartoon": "Polished 2D cartoon illustration, clear silhouettes, expressive color blocking, consistent clean outlines.",
+        "motion_graphic": "Editorial motion-graphics composition, bold geometric shapes, layered typography-safe negative space, clean vector forms.",
+    }[visual_style]
+    length_direction = "Fast visual beats for short-form" if format_length == "short" else "Composed for sustained landscape storytelling"
+    return (
+        f"Scene: {normalize_text(prompt)} Genre direction: {genre_direction} "
+        f"Style direction: {style_direction} Format: {aspect_ratio}. {length_direction}. {framing}"
+    )
+
+
+def target_duration_seconds(format_length: str, narration_word_count: int) -> int:
+    if format_length not in FORMAT_DURATION_BOUNDS:
+        raise MediaPipelineError("Unsupported format length", stage="visuals")
+    minimum, maximum, default = FORMAT_DURATION_BOUNDS[format_length]
+    if format_length == "short" and narration_word_count < 65:
+        return default
+    estimated = math.ceil(max(0, narration_word_count) * 60 / 130)
+    return min(maximum, max(minimum, estimated))
 
 
 def _image_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -323,7 +361,7 @@ def _composite_image_post(
     *,
     visual_style: str,
 ) -> None:
-    if visual_style not in {"real_cinematic", "cartoon"}:
+    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
         raise MediaPipelineError("Unsupported visual style", stage="image_composite")
     try:
         with Image.open(source_path) as source:
@@ -332,8 +370,8 @@ def _composite_image_post(
                 (1080, 1350),
                 method=Image.Resampling.LANCZOS,
             )
-        contrast = 1.08 if visual_style == "cartoon" else 1.04
-        saturation = 1.24 if visual_style == "cartoon" else 1.08
+        contrast = 1.1 if visual_style in {"3d_animated", "2d_cartoon", "motion_graphic"} else 1.04
+        saturation = 1.2 if visual_style in {"3d_animated", "2d_cartoon"} else 1.08
         canvas = ImageEnhance.Contrast(canvas).enhance(contrast)
         canvas = ImageEnhance.Color(canvas).enhance(saturation).convert("RGBA")
         gradient = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
@@ -741,6 +779,7 @@ def build_ffmpeg_command(
     ffmpeg_bin: str = "ffmpeg",
     scene_duration: float = 6,
     visual_style: str = "real_cinematic",
+    format_length: str = "short",
     watermark_image_path: Path | None = None,
     watermark_position: str | None = None,
     watermark_opacity: float | None = None,
@@ -749,8 +788,10 @@ def build_ffmpeg_command(
         raise ValueError("At least one scene image is required")
     if scene_duration <= 0 or not isfinite(scene_duration):
         raise MediaPipelineError("Scene duration must be a positive finite number", stage="ffmpeg")
-    if visual_style not in {"real_cinematic", "cartoon"}:
+    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
         raise MediaPipelineError("Unsupported visual style", stage="ffmpeg")
+    if format_length not in {"short", "episode", "film"}:
+        raise MediaPipelineError("Unsupported format length", stage="ffmpeg")
     if watermark_image_path is not None:
         if watermark_image_path.expanduser().resolve() != WATERMARK_DEFAULT_PATH.resolve():
             watermark_image_path = None
@@ -772,14 +813,20 @@ def build_ffmpeg_command(
         SCENE_TRANSITION_SECONDS * (scene_count - 1) / scene_count
     )
     frame_count = max(1, math.ceil(clip_duration * VIDEO_FPS))
-    grade = "eq=contrast=1.16:saturation=1.28" if visual_style == "cartoon" else "eq=contrast=1.04:saturation=1.08"
-    motion_amount = 0.05 if visual_style == "cartoon" else 0.08
+    width, height = (1080, 1920) if format_length == "short" else (1920, 1080)
+    grades = {
+        "real_cinematic": ("eq=contrast=1.04:saturation=1.08", 0.08),
+        "3d_animated": ("eq=contrast=1.1:saturation=1.2", 0.06),
+        "2d_cartoon": ("eq=contrast=1.16:saturation=1.28", 0.05),
+        "motion_graphic": ("eq=contrast=1.12:saturation=1.12", 0.04),
+    }
+    grade, motion_amount = grades[visual_style]
     filters = []
     for index, image_path in enumerate(image_paths):
         source = f"[{index}:v]"
         normalized = (
-            f"{source}scale=1080:1920:force_original_aspect_ratio=increase,"
-            f"crop=1080:1920,{grade},setsar=1"
+            f"{source}scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},{grade},setsar=1"
         )
         if image_path.suffix.lower() in {".mp4", ".mov", ".webm"}:
             filters.append(
@@ -800,7 +847,7 @@ def build_ffmpeg_command(
             filters.append(
                 f"{normalized},zoompan=z='{zoom}':x='{pan}':"
                 f"y='(ih-ih/zoom)*0.5':d={frame_count}:"
-                f"s=1080x1920:fps={VIDEO_FPS},trim=duration={clip_duration:.6f},"
+                f"s={width}x{height}:fps={VIDEO_FPS},trim=duration={clip_duration:.6f},"
                 f"setpts=PTS-STARTPTS[v{index}]"
             )
 
@@ -892,6 +939,8 @@ class ConfiguredMediaRenderer:
         on_step: Callable[[str], None] | None = None,
         on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
         visual_style: str = "real_cinematic",
+        genre: str = "auto",
+        format_length: str = "short",
     ) -> dict:
         selected_tts = tts_provider()
         selected_visual = (
@@ -899,8 +948,12 @@ class ConfiguredMediaRenderer:
         )
         if selected_tts is None or selected_visual is None:
             raise MediaPipelineError("Configure TTS and a visual or video provider before rendering")
-        if visual_style not in {"real_cinematic", "cartoon"}:
+        if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
             raise MediaPipelineError("Unsupported visual style", stage="visuals")
+        if genre not in {"auto", "cinematic_story", "documentary", "tech_business", "history_mystery", "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom"}:
+            raise MediaPipelineError("Unsupported genre", stage="visuals")
+        if format_length not in {"short", "episode", "film"}:
+            raise MediaPipelineError("Unsupported format length", stage="visuals")
 
         tts_url = os.getenv("MEDIA_TTS_URL", "").strip()
         tts_key = os.getenv("MEDIA_TTS_API_KEY", "").strip()
@@ -930,7 +983,7 @@ class ConfiguredMediaRenderer:
                     )
 
             scenes = script["scenes"]
-            target_duration = min(45, max(30, math.ceil(len(script["voiceover"].split()) / 2.5)))
+            target_duration = target_duration_seconds(format_length, len(script["voiceover"].split()))
             scene_duration = target_duration / len(scenes)
             image_paths = []
             with _tracked_stage("visuals", on_step), _tracked_agent("scene_director", on_agent):
@@ -946,7 +999,12 @@ class ConfiguredMediaRenderer:
                     use_stock_photo = selected_visual in {"pexels", "unsplash"}
                     extension = ".mp4" if use_video_gen else ".jpg" if use_stock_photo else ".png"
                     image_path = folder / f"scene-{index:02}{extension}"
-                    visual_prompt = visual_style_prompt(scene["visual"], visual_style)
+                    visual_prompt = visual_style_prompt(
+                        scene["visual"],
+                        visual_style,
+                        genre=genre,
+                        format_length=format_length,
+                    )
                     if selected_visual == "pexels":
                         _download_pexels_photo(visual_prompt, image_path)
                     elif selected_visual == "unsplash":
@@ -961,7 +1019,7 @@ class ConfiguredMediaRenderer:
                             video_gen_key if use_video_gen else visual_key,
                             {
                                 "prompt": visual_prompt,
-                                "aspect_ratio": "9:16",
+                                "aspect_ratio": "9:16" if format_length == "short" else "16:9",
                                 "format": "mp4" if use_video_gen else "png",
                                 "duration_seconds": scene_duration,
                             },
@@ -985,6 +1043,7 @@ class ConfiguredMediaRenderer:
                     ffmpeg_bin=ffmpeg_bin,
                     scene_duration=scene_duration,
                     visual_style=visual_style,
+                    format_length=format_length,
                     watermark_image_path=watermark_path,
                 )
                 try:
@@ -1010,6 +1069,7 @@ class ConfiguredMediaRenderer:
                         ffmpeg_bin=ffmpeg_bin,
                         scene_duration=scene_duration,
                         visual_style=visual_style,
+                        format_length=format_length,
                         watermark_opacity=_watermark_opacity(None),
                     )
                     try:
@@ -1039,8 +1099,9 @@ class ConfiguredMediaRenderer:
                 "media_url": media_url,
                 "reason": None,
                 "dry_run": dry_run,
-                "width": 1080,
-                "height": 1920,
+                "width": 1080 if format_length == "short" else 1920,
+                "height": 1920 if format_length == "short" else 1080,
+                "format_length": format_length,
                 "duration_seconds": target_duration,
             }
 
@@ -1050,6 +1111,8 @@ def render_image_with_uploader(
     uploader,
     *,
     visual_style: str = "real_cinematic",
+    genre: str = "auto",
+    format_length: str = "short",
     on_step: Callable[[str], None] | None = None,
     on_agent: Callable[[str, str, int | None, str | None], None] | None = None,
 ) -> dict:
@@ -1066,7 +1129,13 @@ def render_image_with_uploader(
     scenes = script.get("scenes") if isinstance(script.get("scenes"), list) else []
     scene = scenes[0] if scenes and isinstance(scenes[0], dict) else {}
     source_prompt = scene.get("visual") or script.get("title") or script.get("caption") or "A useful short-form post"
-    prompt = visual_style_prompt(str(source_prompt), visual_style, faceless=True)
+    prompt = visual_style_prompt(
+        str(source_prompt),
+        visual_style,
+        genre=genre,
+        format_length=format_length,
+        faceless=True,
+    )
     with tempfile.TemporaryDirectory(prefix="shorts-image-") as workdir:
         folder = Path(workdir)
         source_path = folder / ("source.jpg" if provider in {"pexels", "unsplash"} else "source.png")
