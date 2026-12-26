@@ -23,14 +23,14 @@ log = logging.getLogger("media_pipeline")
 MEDIA_TIMEOUT_SECONDS = 120
 MEDIA_CONNECT_TIMEOUT_SECONDS = 15
 MEDIA_TIMEOUT = httpx.Timeout(MEDIA_TIMEOUT_SECONDS, connect=MEDIA_CONNECT_TIMEOUT_SECONDS)
-FFMPEG_TIMEOUT_SECONDS = 180
+FFMPEG_TIMEOUT_SECONDS = 300
 MAX_FFMPEG_TIMEOUT_SECONDS = 1800
 FORMAT_DURATION_BOUNDS = {
     "short": (30, 60, 45),
     "episode": (180, 480, 300),
     "film": (600, 1500, 900),
 }
-VIDEO_FPS = 30
+VIDEO_FPS = 24
 SCENE_TRANSITION_SECONDS = 0.35
 TTS_REQUIRED_ENV = (
     "MEDIA_TTS_URL",
@@ -306,7 +306,7 @@ def _broaden_stock_photo_query(prompt: str) -> str:
 
 
 def _write_visual_fallback_frame(destination: Path, format_length: str) -> None:
-    width, height = (1080, 1920) if format_length == "short" else (1280, 720)
+    width, height = output_video_dimensions(format_length)
     image = Image.new("RGB", (width, height), (8, 10, 17))
     draw = ImageDraw.Draw(image)
     for y in range(height):
@@ -379,6 +379,44 @@ def target_duration_seconds(format_length: str, narration_word_count: int) -> in
         return default
     estimated = math.ceil(max(0, narration_word_count) * 60 / 130)
     return min(maximum, max(minimum, estimated))
+
+
+def output_video_dimensions(format_length: str) -> tuple[int, int]:
+    if format_length not in {"short", "episode", "film"}:
+        raise MediaPipelineError("Unsupported format length", stage="ffmpeg")
+    if format_length != "short":
+        return 1920, 1080
+
+    raw_width = os.getenv("VIDEO_WIDTH", "").strip()
+    raw_height = os.getenv("VIDEO_HEIGHT", "").strip()
+    if not raw_width and not raw_height:
+        return 720, 1280
+    if not raw_width or not raw_height:
+        raise MediaPipelineError(
+            "VIDEO_WIDTH and VIDEO_HEIGHT must both be configured",
+            stage="ffmpeg",
+        )
+    try:
+        width, height = int(raw_width), int(raw_height)
+    except ValueError as exc:
+        raise MediaPipelineError(
+            "VIDEO_WIDTH and VIDEO_HEIGHT must be valid 9:16 dimensions",
+            stage="ffmpeg",
+        ) from exc
+    if (
+        width < 2
+        or height < 2
+        or width > 1080
+        or height > 1920
+        or width % 2
+        or height % 2
+        or width * 16 != height * 9
+    ):
+        raise MediaPipelineError(
+            "VIDEO_WIDTH and VIDEO_HEIGHT must be even 9:16 dimensions no larger than 1080x1920",
+            stage="ffmpeg",
+        )
+    return width, height
 
 
 def _image_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -917,7 +955,7 @@ def build_ffmpeg_command(
         SCENE_TRANSITION_SECONDS * (scene_count - 1) / scene_count
     )
     frame_count = max(1, math.ceil(clip_duration * VIDEO_FPS))
-    width, height = (1080, 1920) if format_length == "short" else (1920, 1080)
+    width, height = output_video_dimensions(format_length)
     grades = {
         "real_cinematic": ("eq=contrast=1.04:saturation=1.08", 0.08),
         "3d_animated": ("eq=contrast=1.1:saturation=1.2", 0.06),
@@ -1008,7 +1046,8 @@ def build_ffmpeg_command(
         "-map", "[video]",
         "-map", f"{audio_index}:a:0",
         "-c:v", "libx264",
-        "-preset", "veryfast",
+        "-preset", "ultrafast",
+        "-tune", "fastdecode",
         "-threads", "1",
     ])
     if format_length == "short":
@@ -1019,6 +1058,7 @@ def build_ffmpeg_command(
         ])
     command.extend([
         "-pix_fmt", "yuv420p",
+        "-r", str(VIDEO_FPS),
         "-c:a", "aac",
         "-shortest",
         "-movflags", "+faststart",
@@ -1223,13 +1263,14 @@ class ConfiguredMediaRenderer:
                         "Media upload provider must return a public HTTPS media_url",
                         stage="upload",
                     )
+            output_width, output_height = output_video_dimensions(format_length)
             return {
                 "status": "rendered",
                 "media_url": media_url,
                 "reason": None,
                 "dry_run": dry_run,
-                "width": 1080 if format_length == "short" else 1920,
-                "height": 1920 if format_length == "short" else 1080,
+                "width": output_width,
+                "height": output_height,
                 "format_length": format_length,
                 "duration_seconds": target_duration,
             }

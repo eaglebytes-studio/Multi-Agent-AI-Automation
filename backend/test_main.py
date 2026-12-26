@@ -15,6 +15,7 @@ for key in (
     "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY", "UNSPLASH_ACCESS_KEY",
     "PRODUCTION_JOB_STALE_SECONDS",
     "FFMPEG_TIMEOUT_SECONDS",
+    "VIDEO_WIDTH", "VIDEO_HEIGHT",
     "WATERMARK_TEXT", "WATERMARK_IMAGE_PATH", "WATERMARK_IMAGE_URL",
     "WATERMARK_POSITION", "WATERMARK_OPACITY",
     "TENANT_API_KEYS", "OAUTH_ENCRYPTION_KEY", "OAUTH_REDIRECT_BASE_URL", "FRONTEND_BASE_URL",
@@ -371,16 +372,45 @@ ffmpeg_command = media_pipeline.build_ffmpeg_command(
     Path("captions.srt"),
     Path("short.mp4"),
 )
-assert "1080:1920" in " ".join(ffmpeg_command)
+assert "720:1280" in " ".join(ffmpeg_command)
 assert "subtitles=" in " ".join(ffmpeg_command)
-assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "veryfast"
+assert "-preset" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-preset") + 1] == "ultrafast"
+assert "-tune" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-tune") + 1] == "fastdecode"
 assert "-threads" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-threads") + 1] == "1"
 assert ffmpeg_command[ffmpeg_command.index("-b:v") + 1] == "2500k"
 assert ffmpeg_command[ffmpeg_command.index("-maxrate") + 1] == "2500k"
 assert ffmpeg_command[ffmpeg_command.index("-bufsize") + 1] == "5000k"
+assert ffmpeg_command[ffmpeg_command.index("-r") + 1] == "24"
 assert "-pix_fmt" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-pix_fmt") + 1] == "yuv420p"
 assert "-movflags" in ffmpeg_command and ffmpeg_command[ffmpeg_command.index("-movflags") + 1] == "+faststart"
 assert "-s" not in ffmpeg_command
+assert media_pipeline.output_video_dimensions("short") == (720, 1280)
+assert media_pipeline.output_video_dimensions("episode") == (1920, 1080)
+os.environ["VIDEO_WIDTH"] = "540"
+os.environ["VIDEO_HEIGHT"] = "960"
+assert media_pipeline.output_video_dimensions("short") == (540, 960)
+configured_resolution_command = media_pipeline.build_ffmpeg_command(
+    [Path("scene.png")],
+    Path("voice.wav"),
+    Path("captions.srt"),
+    Path("configured-short.mp4"),
+)
+assert "scale=540:960" in " ".join(configured_resolution_command)
+os.environ["VIDEO_HEIGHT"] = ""
+try:
+    media_pipeline.output_video_dimensions("short")
+    raise AssertionError("Short video dimensions accepted a missing VIDEO_HEIGHT")
+except media_pipeline.MediaPipelineError as exc:
+    assert "VIDEO_WIDTH and VIDEO_HEIGHT" in str(exc)
+os.environ["VIDEO_WIDTH"] = "640"
+os.environ["VIDEO_HEIGHT"] = "1280"
+try:
+    media_pipeline.output_video_dimensions("short")
+    raise AssertionError("Short video dimensions accepted a non-9:16 aspect ratio")
+except media_pipeline.MediaPipelineError as exc:
+    assert "9:16" in str(exc)
+os.environ["VIDEO_WIDTH"] = ""
+os.environ["VIDEO_HEIGHT"] = ""
 fallback_filter = ffmpeg_command[ffmpeg_command.index("-filter_complex") + 1]
 long_form_command = media_pipeline.build_ffmpeg_command(
     [Path("scene-1.png"), Path("scene-2.mp4")],
@@ -392,7 +422,8 @@ long_form_command = media_pipeline.build_ffmpeg_command(
     watermark_image_path=media_pipeline.WATERMARK_DEFAULT_PATH,
 )
 long_form_filter = long_form_command[long_form_command.index("-filter_complex") + 1]
-assert "scale=1920:1080" in long_form_filter and "s=1920x1080:fps=30" in long_form_filter
+assert "scale=1920:1080" in long_form_filter and "s=1920x1080:fps=24" in long_form_filter
+assert long_form_command[long_form_command.index("-r") + 1] == "24"
 assert "eq=contrast=1.12:saturation=1.12" in long_form_filter
 assert long_form_filter.count("overlay=") == 1 and long_form_filter.count("drawtext=") == 0
 assert fallback_filter.count("drawtext=") == 1
@@ -426,7 +457,7 @@ assert image_watermark_command[image_watermark_command.index("-pix_fmt") + 1] ==
 assert image_watermark_command[image_watermark_command.index("-movflags") + 1] == "+faststart"
 assert str(media_pipeline.WATERMARK_DEFAULT_PATH) in image_watermark_command
 assert "zoompan=" in image_watermark_filter
-assert "d=180:s=1080x1920:fps=30" in image_watermark_filter
+assert "d=144:s=720x1280:fps=24" in image_watermark_filter
 assert "eq=contrast=1.04:saturation=1.08" in image_watermark_filter
 assert "MarginV=520" in image_watermark_filter and "Shadow=2" in image_watermark_filter
 logo_filter = image_watermark_filter.split(";")[-1].split("[watermark]", 1)[0]
@@ -442,8 +473,8 @@ animated_filter = animated_command[animated_command.index("-filter_complex") + 1
 assert animated_filter.count("zoompan=") == 3
 assert animated_filter.count("xfade=transition=fade:duration=0.35:") == 1
 assert animated_filter.count("xfade=transition=smoothleft:duration=0.35:") == 1
-assert "z='min(1+0.08,1+0.08*on/127)'" in animated_filter
-assert "z='max(1,1+0.08-0.08*on/127)'" in animated_filter
+assert "z='min(1+0.08,1+0.08*on/102)'" in animated_filter
+assert "z='max(1,1+0.08-0.08*on/102)'" in animated_filter
 assert "offset=3.883333" in animated_filter and "offset=7.766667" in animated_filter
 with tempfile.TemporaryDirectory() as caption_dir:
     captions_path = Path(caption_dir) / "captions.srt"
@@ -477,7 +508,7 @@ non_brand_image_command = media_pipeline.build_ffmpeg_command(
 non_brand_filter = non_brand_image_command[non_brand_image_command.index("-filter_complex") + 1]
 assert "drawtext=text='Eaglebytes'" in non_brand_filter
 assert "activepieces-logo.png" not in non_brand_image_command
-assert media_pipeline.ffmpeg_timeout_seconds() == 180
+assert media_pipeline.ffmpeg_timeout_seconds() == 300
 os.environ["FFMPEG_TIMEOUT_SECONDS"] = "417"
 assert media_pipeline.ffmpeg_timeout_seconds() == 417
 os.environ["FFMPEG_TIMEOUT_SECONDS"] = "600"
@@ -701,7 +732,7 @@ try:
         )
         assert fallback_result["visual_fallback"] is True
         with media_pipeline.Image.open(fallback_frame) as image:
-            assert image.size == (1080, 1920)
+            assert image.size == (720, 1280)
         assert len(unsplash_fallback_searches) == 3
 finally:
     httpx.get = real_httpx_get
@@ -749,7 +780,7 @@ def mock_ffmpeg_run(command, **kwargs):
     command_text = " ".join(command)
     assert "voiceover.mp3" in command_text
     assert "scene-01.jpg" in command_text or "scene-01.mp4" in command_text
-    assert "scale=1080:1920" in command_text
+    assert "scale=720:1280" in command_text
     Path(command[-1]).write_bytes(b"mock-mp4")
 
 
@@ -952,8 +983,10 @@ try:
     assert fallback_filter.count("drawtext=") == 1 and fallback_filter.count("overlay=") == 0
     assert "text='Eaglebytes'" in fallback_filter
     assert all(name not in fallback_filter for name in ("Activepieces", "FFmpeg", "Multi-Agent"))
-    assert fallback_command[fallback_command.index("-preset") + 1] == "veryfast"
+    assert fallback_command[fallback_command.index("-preset") + 1] == "ultrafast"
+    assert fallback_command[fallback_command.index("-tune") + 1] == "fastdecode"
     assert fallback_command[fallback_command.index("-threads") + 1] == "1"
+    assert fallback_command[fallback_command.index("-r") + 1] == "24"
     assert fallback_command[fallback_command.index("-pix_fmt") + 1] == "yuv420p"
     assert fallback_command[fallback_command.index("-movflags") + 1] == "+faststart"
     assert "stderr_tail=overlay stalled" in media_pipeline._ffmpeg_failure_detail(
