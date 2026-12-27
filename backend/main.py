@@ -933,6 +933,10 @@ def _production_missing(*, platform: str | None = None, post_type: str = "video"
             ("UNSPLASH_ACCESS_KEY",),
         ]
         if post_type == "video":
+            visual_options.extend([
+                ("COVERR_API_KEY",),
+                ("RUNWAYML_API_SECRET",),
+            ])
             visual_options.append(("VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"))
         missing.append(_missing_group(
             "visuals",
@@ -2680,6 +2684,10 @@ def production_status():
         "visual_provider": media_pipeline.visual_provider(),
         "pexels_configured": media_pipeline.pexels_is_configured(),
         "unsplash_configured": media_pipeline.unsplash_is_configured(),
+        "coverr_configured": media_pipeline.coverr_is_configured(),
+        "runway_configured": media_pipeline.runway_is_configured(),
+        "runway_fallback_enabled": media_pipeline.runway_fallback_enabled(),
+        "video_provider": agents.env("VIDEO_PROVIDER") or "auto",
         "video_gen_configured": media_pipeline.video_gen_is_configured(),
         "supported_languages": list(media_pipeline.EDGE_VOICES),
         "tts_default_language": media_pipeline.default_language(),

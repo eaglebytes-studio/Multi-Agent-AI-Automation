@@ -188,6 +188,9 @@ The test script uses a temporary SQLite database by default and stubs outbound p
 | `WATERMARK_POSITION` | No | `top-right` by default; also supports `top-left`, `bottom-left`, and `bottom-right`. |
 | `WATERMARK_OPACITY` | No | Watermark alpha from `0` to `1`; defaults to `0.8`. |
 | `MEDIA_VISUAL_URL` / `MEDIA_VISUAL_API_KEY` | No | 9:16 scene-image adapter endpoint and bearer key. |
+| `VIDEO_PROVIDER` | No | `auto` by default: uses Coverr first, allows Runway fallback only when explicitly enabled; supports `coverr` or `runway` to select directly. |
+| `COVERR_API_KEY` | No | Coverr stock video API key for moving scene clips. |
+| `RUNWAYML_API_SECRET` / `RUNWAY_FALLBACK` | No | Runway text-to-video API secret and opt-in Coverr fallback flag; Runway is otherwise used only with `VIDEO_PROVIDER=runway`. |
 | `VIDEO_GEN_URL` / `VIDEO_GEN_API_KEY` | No | Optional generic scene-video API; when configured, returns raw MP4 bytes or JSON containing an HTTPS `video_url`. |
 | `PEXELS_API_KEY` | No | Built-in portrait stock-photo fallback when generic visuals/video are not configured. |
 | `UNSPLASH_ACCESS_KEY` | No | Built-in portrait stock-photo fallback after Pexels when generic visuals/video are not configured. |

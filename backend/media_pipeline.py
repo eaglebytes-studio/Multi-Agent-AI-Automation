@@ -44,6 +44,8 @@ VIDEO_GEN_REQUIRED_ENV = (
     "VIDEO_GEN_URL",
     "VIDEO_GEN_API_KEY",
 )
+COVERR_REQUIRED_ENV = ("COVERR_API_KEY",)
+RUNWAY_REQUIRED_ENV = ("RUNWAYML_API_SECRET",)
 LEGACY_UPLOAD_REQUIRED_ENV = (
     "MEDIA_UPLOAD_URL",
     "MEDIA_UPLOAD_API_KEY",
@@ -51,6 +53,10 @@ LEGACY_UPLOAD_REQUIRED_ENV = (
 REQUIRED_ENV = (*TTS_REQUIRED_ENV, *VISUAL_REQUIRED_ENV, *LEGACY_UPLOAD_REQUIRED_ENV)
 PEXELS_API_URL = "https://api.pexels.com/v1/search"
 UNSPLASH_API_URL = "https://api.unsplash.com/search/photos"
+COVERR_API_URL = "https://api.coverr.co/videos"
+RUNWAY_API_URL = "https://api.dev.runwayml.com/v1"
+RUNWAY_TIMEOUT_SECONDS = 300
+RUNWAY_POLL_INTERVAL_SECONDS = 2
 EDGE_VOICES = {
     "en-US": "en-US-AriaNeural",
     "hi-IN": "hi-IN-SwaraNeural",
@@ -207,6 +213,9 @@ def unsplash_is_configured() -> bool:
 
 
 def visual_provider() -> str | None:
+    selected_video_provider = configured_video_provider()
+    if selected_video_provider:
+        return selected_video_provider
     if video_gen_is_configured():
         return "video_gen"
     if _has_env(VISUAL_REQUIRED_ENV):
@@ -219,7 +228,7 @@ def visual_provider() -> str | None:
 
 
 def visuals_are_configured() -> bool:
-    return visual_provider() in {"http", "pexels", "unsplash"}
+    return visual_provider() in {"coverr", "runway", "video_gen", "http", "pexels", "unsplash"}
 
 
 def image_visual_provider() -> str | None:
@@ -234,6 +243,33 @@ def image_visual_provider() -> str | None:
 
 def video_gen_is_configured() -> bool:
     return _has_env(VIDEO_GEN_REQUIRED_ENV)
+
+
+def coverr_is_configured() -> bool:
+    return _has_env(COVERR_REQUIRED_ENV)
+
+
+def runway_is_configured() -> bool:
+    return _has_env(RUNWAY_REQUIRED_ENV)
+
+
+def runway_fallback_enabled() -> bool:
+    return os.getenv("RUNWAY_FALLBACK", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def configured_video_provider() -> str | None:
+    configured = os.getenv("VIDEO_PROVIDER", "auto").strip().lower() or "auto"
+    if configured not in {"auto", "coverr", "runway"}:
+        raise MediaPipelineError("VIDEO_PROVIDER must be auto, coverr, or runway", stage="visuals")
+    if configured == "coverr":
+        return "coverr" if coverr_is_configured() else None
+    if configured == "runway":
+        return "runway" if runway_is_configured() else None
+    if coverr_is_configured():
+        return "coverr"
+    if runway_fallback_enabled() and runway_is_configured():
+        return "runway"
+    return None
 
 
 def is_configured() -> bool:
@@ -681,6 +717,173 @@ def _download_pexels_photo(prompt: str, destination: Path) -> None:
         raise MediaPipelineError("Pexels photo download returned an empty image")
 
 
+def _coverr_video_url(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    entries = payload.get("hits") or payload.get("videos") or payload.get("results")
+    if entries is None and isinstance(payload.get("data"), dict):
+        data = payload["data"]
+        entries = data.get("hits") or data.get("videos") or data.get("results")
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        urls = entry.get("urls") if isinstance(entry, dict) else None
+        if not isinstance(urls, dict):
+            continue
+        for key in ("mp4", "mp4_preview"):
+            url = urls.get(key)
+            if isinstance(url, str) and url.startswith("https://"):
+                return url
+    return None
+
+
+def _download_coverr_video(
+    prompt: str,
+    destination: Path,
+    *,
+    on_heartbeat: Callable[[], None] | None = None,
+) -> bool:
+    api_key = os.getenv("COVERR_API_KEY", "").strip()
+    if not api_key:
+        return False
+    query = _broaden_stock_photo_query(prompt)
+    attempts = (
+        {"query": query, "urls": "true", "page_size": 5, "filter": "is_vertical:true"},
+        {"query": query, "urls": "true", "page_size": 5},
+    )
+    try:
+        asset_url = None
+        for params in attempts:
+            if on_heartbeat:
+                on_heartbeat()
+            response = httpx.get(
+                COVERR_API_URL,
+                headers={"x-api-key": api_key},
+                params=params,
+                timeout=MEDIA_TIMEOUT,
+            )
+            response.raise_for_status()
+            asset_url = _coverr_video_url(response.json())
+            if asset_url:
+                break
+        if not asset_url:
+            return False
+        if on_heartbeat:
+            on_heartbeat()
+        _download(asset_url, destination)
+        if on_heartbeat:
+            on_heartbeat()
+        return True
+    except (httpx.HTTPError, MediaPipelineError, ValueError, TypeError) as exc:
+        destination.unlink(missing_ok=True)
+        log.warning("video_fallback provider=coverr reason=%s", type(exc).__name__)
+        return False
+
+
+def _runway_video_url(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    output = payload.get("output")
+    candidates = output if isinstance(output, list) else [output]
+    for candidate in candidates:
+        if isinstance(candidate, str) and candidate.startswith("https://"):
+            return candidate
+        if isinstance(candidate, dict):
+            url = candidate.get("url") or candidate.get("video_url")
+            if isinstance(url, str) and url.startswith("https://"):
+                return url
+    return None
+
+
+def _download_runway_video(
+    prompt: str,
+    destination: Path,
+    *,
+    on_heartbeat: Callable[[], None] | None = None,
+) -> bool:
+    api_key = os.getenv("RUNWAYML_API_SECRET", "").strip()
+    if not api_key:
+        return False
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "X-Runway-Version": "2024-11-06",
+        "Content-Type": "application/json",
+    }
+    try:
+        response = httpx.post(
+            f"{RUNWAY_API_URL}/text_to_video",
+            headers=headers,
+            json={
+                "model": "gen4_turbo",
+                "promptText": normalize_text(prompt),
+                "ratio": "720:1280",
+                "duration": 5,
+            },
+            timeout=MEDIA_TIMEOUT,
+        )
+        response.raise_for_status()
+        task = response.json()
+        task_id = task.get("id") if isinstance(task, dict) else None
+        if not isinstance(task_id, str) or not task_id:
+            raise MediaPipelineError("Runway response omitted the task id")
+
+        deadline = time.monotonic() + RUNWAY_TIMEOUT_SECONDS
+        task_url = f"{RUNWAY_API_URL}/tasks/{task_id}"
+        while True:
+            if on_heartbeat:
+                on_heartbeat()
+            if time.monotonic() >= deadline:
+                raise MediaPipelineError("Runway video generation timed out")
+            task_response = httpx.get(task_url, headers=headers, timeout=MEDIA_TIMEOUT)
+            task_response.raise_for_status()
+            task = task_response.json()
+            status = task.get("status") if isinstance(task, dict) else None
+            if status == "SUCCEEDED":
+                asset_url = _runway_video_url(task)
+                if not asset_url:
+                    raise MediaPipelineError("Runway completed without a downloadable video URL")
+                _download(asset_url, destination)
+                return True
+            if status in {"FAILED", "CANCELED"}:
+                failure = task.get("failure") or task.get("failureCode") or "unknown error"
+                raise MediaPipelineError(f"Runway video generation failed ({str(failure)[:160]})")
+            time.sleep(RUNWAY_POLL_INTERVAL_SECONDS)
+    except (httpx.HTTPError, MediaPipelineError, ValueError, TypeError) as exc:
+        destination.unlink(missing_ok=True)
+        log.warning("video_fallback provider=runway reason=%s", str(exc)[:240])
+        return False
+
+
+def _download_fallback_visual(
+    provider: str,
+    prompt: str,
+    destination: Path,
+    *,
+    on_heartbeat: Callable[[], None] | None,
+    format_length: str,
+) -> dict:
+    if provider == "pexels":
+        _download_pexels_photo(prompt, destination)
+        return {"visual_fallback": True, "reason": "video provider returned no clip; using Pexels image"}
+    if provider == "unsplash":
+        return _download_unsplash_photo(
+            prompt,
+            destination,
+            on_heartbeat=on_heartbeat,
+            format_length=format_length,
+        )
+    if provider == "http":
+        _post_asset(
+            os.getenv("MEDIA_VISUAL_URL", "").strip(),
+            os.getenv("MEDIA_VISUAL_API_KEY", "").strip(),
+            {"prompt": prompt, "aspect_ratio": "9:16" if format_length == "short" else "16:9", "format": "png"},
+            destination,
+            url_field="image_url",
+        )
+        return {"visual_fallback": True, "reason": "video provider returned no clip; using image adapter"}
+    raise MediaPipelineError("No image fallback provider is configured", stage="visuals")
+
+
 def _render_edge_tts(text: str, destination: Path, language: str | None = None) -> None:
     try:
         import aiohttp
@@ -1095,9 +1298,7 @@ class ConfiguredMediaRenderer:
         format_length: str = "short",
     ) -> dict:
         selected_tts = tts_provider()
-        selected_visual = (
-            "video_gen" if video_gen_is_configured() else visual_provider()
-        )
+        selected_visual = visual_provider()
         if selected_tts is None or selected_visual is None:
             raise MediaPipelineError("Configure TTS and a visual or video provider before rendering")
         if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
@@ -1148,42 +1349,110 @@ class ConfiguredMediaRenderer:
                 for index, scene in enumerate(scenes, 1):
                     if on_step:
                         on_step("visuals_progress")
-                    use_video_gen = selected_visual == "video_gen"
-                    use_stock_photo = selected_visual in {"pexels", "unsplash"}
-                    extension = ".mp4" if use_video_gen else ".jpg" if use_stock_photo else ".png"
-                    image_path = folder / f"scene-{index:02}{extension}"
                     visual_prompt = visual_style_prompt(
                         scene["visual"],
                         visual_style,
                         genre=genre,
                         format_length=format_length,
                     )
-                    if selected_visual == "pexels":
-                        _download_pexels_photo(visual_prompt, image_path)
-                    elif selected_visual == "unsplash":
-                        visual_result = _download_unsplash_photo(
-                            visual_prompt,
-                            image_path,
-                            on_heartbeat=visuals_heartbeat,
-                            format_length=format_length,
-                        )
-                        if visual_result.get("visual_fallback") and on_agent:
-                            visual_fallback_reasons.append(
-                                str(visual_result.get("reason") or "stock visual fallback used")
+                    if selected_visual in {"coverr", "runway", "video_gen"}:
+                        image_path = folder / f"scene-{index:02}.mp4"
+                        video_downloaded = False
+                        if selected_visual == "coverr":
+                            video_downloaded = _download_coverr_video(
+                                visual_prompt,
+                                image_path,
+                                on_heartbeat=visuals_heartbeat,
                             )
+                            if (
+                                not video_downloaded
+                                and os.getenv("VIDEO_PROVIDER", "auto").strip().lower() == "auto"
+                                and runway_fallback_enabled()
+                                and runway_is_configured()
+                            ):
+                                video_downloaded = _download_runway_video(
+                                    visual_prompt,
+                                    image_path,
+                                    on_heartbeat=visuals_heartbeat,
+                                )
+                        elif selected_visual == "runway":
+                            video_downloaded = _download_runway_video(
+                                visual_prompt,
+                                image_path,
+                                on_heartbeat=visuals_heartbeat,
+                            )
+                        else:
+                            _post_asset(
+                                video_gen_url,
+                                video_gen_key,
+                                {
+                                    "prompt": visual_prompt,
+                                    "aspect_ratio": "9:16" if format_length == "short" else "16:9",
+                                    "format": "mp4",
+                                    "duration_seconds": scene_duration,
+                                },
+                                image_path,
+                                url_field="video_url",
+                            )
+                            video_downloaded = True
+
+                        if not video_downloaded:
+                            fallback_provider = image_visual_provider()
+                            extension = ".jpg" if fallback_provider in {"pexels", "unsplash"} else ".png"
+                            image_path = folder / f"scene-{index:02}{extension}"
+                            fallback_reason = (
+                                f"{selected_visual} returned no video clip; "
+                                f"falling back to {fallback_provider or 'dark frame'}"
+                            )
+                            if fallback_provider:
+                                try:
+                                    visual_result = _download_fallback_visual(
+                                        fallback_provider,
+                                        visual_prompt,
+                                        image_path,
+                                        on_heartbeat=visuals_heartbeat,
+                                        format_length=format_length,
+                                    )
+                                    if visual_result.get("visual_fallback"):
+                                        fallback_reason = str(
+                                            visual_result.get("reason") or fallback_reason
+                                        )
+                                except (MediaPipelineError, httpx.HTTPError, OSError) as exc:
+                                    image_path.unlink(missing_ok=True)
+                                    fallback_reason += f"; image fallback failed ({type(exc).__name__})"
+                                    _write_visual_fallback_frame(image_path, format_length)
+                            else:
+                                _write_visual_fallback_frame(image_path, format_length)
+                            visual_fallback_reasons.append(fallback_reason)
                     else:
-                        _post_asset(
-                            video_gen_url if use_video_gen else visual_url,
-                            video_gen_key if use_video_gen else visual_key,
-                            {
-                                "prompt": visual_prompt,
-                                "aspect_ratio": "9:16" if format_length == "short" else "16:9",
-                                "format": "mp4" if use_video_gen else "png",
-                                "duration_seconds": scene_duration,
-                            },
-                            image_path,
-                            url_field="video_url" if use_video_gen else "image_url",
-                        )
+                        extension = ".jpg" if selected_visual in {"pexels", "unsplash"} else ".png"
+                        image_path = folder / f"scene-{index:02}{extension}"
+                        if selected_visual == "pexels":
+                            _download_pexels_photo(visual_prompt, image_path)
+                        elif selected_visual == "unsplash":
+                            visual_result = _download_unsplash_photo(
+                                visual_prompt,
+                                image_path,
+                                on_heartbeat=visuals_heartbeat,
+                                format_length=format_length,
+                            )
+                            if visual_result.get("visual_fallback") and on_agent:
+                                visual_fallback_reasons.append(
+                                    str(visual_result.get("reason") or "stock visual fallback used")
+                                )
+                        else:
+                            _post_asset(
+                                visual_url,
+                                visual_key,
+                                {
+                                    "prompt": visual_prompt,
+                                    "aspect_ratio": "9:16" if format_length == "short" else "16:9",
+                                    "format": "png",
+                                    "duration_seconds": scene_duration,
+                                },
+                                image_path,
+                                url_field="image_url",
+                            )
                     image_paths.append(image_path)
             if visual_fallback_reasons and on_agent:
                 on_agent(

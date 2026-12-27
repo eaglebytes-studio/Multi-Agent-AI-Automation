@@ -1,6 +1,7 @@
 """Run: python test_main.py  (set TEST_DATABASE_URL to test against Postgres; its tables are dropped)."""
 import os
 import tempfile
+import time
 
 os.environ["DATABASE_URL"] = os.getenv("TEST_DATABASE_URL") or f"sqlite:///{tempfile.mkdtemp()}/test.db"
 for key in (
@@ -11,6 +12,7 @@ for key in (
     "FACEBOOK_PUBLISH_WEBHOOK_URL", "LINKEDIN_PUBLISH_WEBHOOK_URL", "YOUTUBE_API_KEY",
     "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
     "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
+    "VIDEO_PROVIDER", "COVERR_API_KEY", "RUNWAYML_API_SECRET", "RUNWAY_FALLBACK",
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
     "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY", "UNSPLASH_ACCESS_KEY",
     "PRODUCTION_JOB_STALE_SECONDS",
@@ -572,9 +574,28 @@ assert media_pipeline.visual_provider() == "http"
 os.environ["VIDEO_GEN_URL"] = "https://video.example.test/generate"
 os.environ["VIDEO_GEN_API_KEY"] = "mock-video-key"
 assert media_pipeline.visual_provider() == "video_gen"
+os.environ["COVERR_API_KEY"] = "mock-coverr-key"
+os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
+os.environ["VIDEO_PROVIDER"] = "auto"
+assert media_pipeline.configured_video_provider() == "coverr"
+assert media_pipeline.visual_provider() == "coverr"
+os.environ["COVERR_API_KEY"] = ""
+assert media_pipeline.configured_video_provider() is None
+os.environ["RUNWAY_FALLBACK"] = "true"
+assert media_pipeline.configured_video_provider() == "runway"
+os.environ["VIDEO_PROVIDER"] = "runway"
+os.environ["RUNWAY_FALLBACK"] = ""
+assert media_pipeline.configured_video_provider() == "runway"
+os.environ["VIDEO_PROVIDER"] = "unsupported"
+try:
+    media_pipeline.configured_video_provider()
+    raise AssertionError("Invalid VIDEO_PROVIDER was accepted")
+except media_pipeline.MediaPipelineError as exc:
+    assert "VIDEO_PROVIDER" in str(exc)
 for key in (
     "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
-    "UNSPLASH_ACCESS_KEY",
+    "UNSPLASH_ACCESS_KEY", "VIDEO_PROVIDER", "COVERR_API_KEY",
+    "RUNWAYML_API_SECRET", "RUNWAY_FALLBACK",
 ):
     os.environ[key] = ""
 os.environ["PEXELS_API_KEY"] = "mock-pexels-key"
@@ -621,6 +642,104 @@ try:
 finally:
     httpx.get = real_httpx_get
     httpx.stream = real_httpx_stream
+
+coverr_calls = []
+real_httpx_get = httpx.get
+real_httpx_stream = httpx.stream
+
+
+def mock_coverr_get(url, **kwargs):
+    coverr_calls.append((url, kwargs))
+    if "filter" in kwargs["params"]:
+        return httpx.Response(200, json={"hits": []}, request=httpx.Request("GET", url))
+    return httpx.Response(
+        200,
+        json={"hits": [{"urls": {"mp4_preview": "https://cdn.coverr.invalid/clip.mp4"}}]},
+        request=httpx.Request("GET", url),
+    )
+
+
+httpx.get = mock_coverr_get
+httpx.stream = mock_pexels_stream
+os.environ["COVERR_API_KEY"] = "mock-coverr-key"
+try:
+    with tempfile.TemporaryDirectory() as workdir:
+        video_path = Path(workdir) / "coverr-scene.mp4"
+        assert media_pipeline._download_coverr_video(
+            "Antarctica snow radar cinematic scene", video_path
+        )
+        assert video_path.read_bytes() == b"mock-jpeg"
+    assert len(coverr_calls) == 2
+    assert coverr_calls[0][0] == media_pipeline.COVERR_API_URL
+    assert coverr_calls[0][1]["headers"]["x-api-key"] == "mock-coverr-key"
+    assert coverr_calls[0][1]["params"] == {
+        "query": "antarctica snow radar",
+        "urls": "true",
+        "page_size": 5,
+        "filter": "is_vertical:true",
+    }
+    assert "filter" not in coverr_calls[1][1]["params"]
+finally:
+    httpx.get = real_httpx_get
+    httpx.stream = real_httpx_stream
+    os.environ["COVERR_API_KEY"] = ""
+
+real_httpx_post = httpx.post
+real_httpx_get = httpx.get
+real_download = media_pipeline._download
+real_sleep = time.sleep
+runway_posts = []
+runway_polls = []
+
+
+def mock_runway_post(url, **kwargs):
+    runway_posts.append((url, kwargs))
+    return httpx.Response(
+        200,
+        json={"id": "task-123"},
+        request=httpx.Request("POST", url),
+    )
+
+
+def mock_runway_get(url, **kwargs):
+    runway_polls.append((url, kwargs))
+    result = {"status": "RUNNING"}
+    if len(runway_polls) > 1:
+        result = {"status": "SUCCEEDED", "output": ["https://cdn.runway.invalid/scene.mp4"]}
+    return httpx.Response(200, json=result, request=httpx.Request("GET", url))
+
+
+def mock_video_download(url, destination):
+    assert url == "https://cdn.runway.invalid/scene.mp4"
+    Path(destination).write_bytes(b"mock-runway-video")
+
+
+httpx.post = mock_runway_post
+httpx.get = mock_runway_get
+media_pipeline._download = mock_video_download
+time.sleep = lambda _seconds: None
+os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
+try:
+    with tempfile.TemporaryDirectory() as workdir:
+        runway_path = Path(workdir) / "runway-scene.mp4"
+        assert media_pipeline._download_runway_video(
+            "A moving cinematic snowstorm", runway_path
+        )
+        assert runway_path.read_bytes() == b"mock-runway-video"
+    request_url, request_options = runway_posts[0]
+    assert request_url == f"{media_pipeline.RUNWAY_API_URL}/text_to_video"
+    assert request_options["headers"]["Authorization"] == "Bearer mock-runway-key"
+    assert request_options["headers"]["X-Runway-Version"] == "2024-11-06"
+    assert request_options["json"]["ratio"] == "720:1280"
+    assert request_options["json"]["duration"] == 5
+    assert len(runway_polls) == 2
+    assert all(url == f"{media_pipeline.RUNWAY_API_URL}/tasks/task-123" for url, _ in runway_polls)
+finally:
+    httpx.post = real_httpx_post
+    httpx.get = real_httpx_get
+    media_pipeline._download = real_download
+    time.sleep = real_sleep
+    os.environ["RUNWAYML_API_SECRET"] = ""
 
 real_httpx_get = httpx.get
 unsplash_calls = []
@@ -1560,6 +1679,9 @@ with TestClient(main.app) as client:
     assert initial_production_status["visual_provider"] is None
     assert initial_production_status["pexels_configured"] is False
     assert initial_production_status["unsplash_configured"] is False
+    assert initial_production_status["coverr_configured"] is False
+    assert initial_production_status["runway_configured"] is False
+    assert initial_production_status["video_provider"] == "auto"
     missing_by_component = {
         item["component"]: item for item in initial_production_status["missing"]
     }
@@ -1579,6 +1701,8 @@ with TestClient(main.app) as client:
         ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
         ["PEXELS_API_KEY"],
         ["UNSPLASH_ACCESS_KEY"],
+        ["COVERR_API_KEY"],
+        ["RUNWAYML_API_SECRET"],
         ["VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"],
     ]
     assert client.get("/api/production-status").status_code == 401
@@ -2086,6 +2210,8 @@ with TestClient(main.app) as client:
         ["MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY"],
         ["PEXELS_API_KEY"],
         ["UNSPLASH_ACCESS_KEY"],
+        ["COVERR_API_KEY"],
+        ["RUNWAYML_API_SECRET"],
         ["VIDEO_GEN_URL", "VIDEO_GEN_API_KEY"],
     ]
     with db.Session() as session:
