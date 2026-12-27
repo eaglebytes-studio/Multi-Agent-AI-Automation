@@ -13,6 +13,7 @@ for key in (
     "MEDIA_TTS_URL", "MEDIA_TTS_API_KEY", "MEDIA_VISUAL_URL", "MEDIA_VISUAL_API_KEY",
     "MEDIA_UPLOAD_URL", "MEDIA_UPLOAD_API_KEY", "VIDEO_GEN_URL", "VIDEO_GEN_API_KEY",
     "VIDEO_PROVIDER", "COVERR_API_KEY", "RUNWAYML_API_SECRET", "RUNWAY_FALLBACK",
+    "DRY_RUN",
     "CLOUDINARY_URL", "CLOUDINARY_CLOUD_NAME", "CLOUDINARY_API_KEY", "CLOUDINARY_API_SECRET",
     "TTS_PROVIDER", "TTS_EDGE_VOICE", "PEXELS_API_KEY", "UNSPLASH_ACCESS_KEY",
     "PRODUCTION_JOB_STALE_SECONDS",
@@ -2263,12 +2264,14 @@ with TestClient(main.app) as client:
     agents.send_to_activepieces = lambda *args, **kwargs: (_ for _ in ()).throw(
         AssertionError("Readiness-only request must not call Activepieces")
     )
+    os.environ["DRY_RUN"] = "true"
     live_ready_response = client.post("/pipeline/auto-produce", json={
         "niche": "preflight-only topic",
         "platform": "Instagram Reels",
         "idempotency_key": "ready-provider-preflight",
         "dry_run": False,
     }, headers=AUTH)
+    os.environ["DRY_RUN"] = ""
     assert live_ready_response.status_code == 200
     ready_job = live_ready_response.json()["job"]
     assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
