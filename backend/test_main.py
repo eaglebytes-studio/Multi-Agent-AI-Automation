@@ -1405,6 +1405,7 @@ with TestClient(main.app) as client:
             "niche": "do not trust a body tenant",
             "platform": "YouTube Shorts",
             "target_account_ids": [account_b_id],
+            "dry_run": True,
         },
         headers=tenant_a_headers,
     )
@@ -1973,6 +1974,7 @@ with TestClient(main.app) as client:
         "niche": "beginner home gardening",
         "platform": "Instagram Reels",
         "idempotency_key": "safe-auto-production-1",
+        "dry_run": True,
         "publish_at": "2026-12-25T10:00:00+05:30",
         "genre": "documentary",
         "visual_style": "motion_graphic",
@@ -2086,6 +2088,7 @@ with TestClient(main.app) as client:
         "niche": "a different niche is ignored by idempotency",
         "platform": "Instagram Reels",
         "idempotency_key": "safe-auto-production-1",
+        "dry_run": True,
     }, headers=AUTH).json()["job"]
     assert duplicate_job["job_id"] == production_job_id and duplicate_job["deduplicated"] is True
     assert production_mocks["renders"] == 1 and production_mocks["uploads"] == 1
@@ -2122,6 +2125,7 @@ with TestClient(main.app) as client:
         "platform": "Instagram Reels",
         "language": "hi-IN",
         "idempotency_key": "safe-auto-production-hi-in",
+        "dry_run": True,
     }, headers=AUTH)
     assert localized_response.status_code == 200
     localized_job_id = localized_response.json()["job"]["job_id"]
@@ -2310,6 +2314,10 @@ with TestClient(main.app) as client:
     assert live_ready_response.status_code == 200
     ready_job = live_ready_response.json()["job"]
     assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
+    assert main.AutoProduceInput.model_validate({
+        "niche": "default live mode",
+        "platform": "Instagram Reels",
+    }).dry_run is False
     assert len(ready_job["result"]["agent_trace"]) == 12
     assert all(item["status"] == "idle" for item in ready_job["result"]["agent_trace"])
 
@@ -2626,6 +2634,7 @@ with TestClient(main.app) as client:
         "niche": "scheduled gardening post",
         "platform": "Facebook",
         "idempotency_key": "tenant-scheduled-post",
+        "dry_run": True,
         "schedule": {"mode": "cron", "timezone": "Asia/Kolkata", "run_at_iso": scheduled_for},
         "post_type": "image",
         "caption": "A scheduled tip",

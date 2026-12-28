@@ -212,7 +212,7 @@ class AutoProduceInput(BaseModel):
     niche: str = Field(min_length=1, max_length=1000)
     platform: Literal["Instagram Reels", "YouTube Shorts", "Facebook", "LinkedIn"]
     language: Literal["en-US", "hi-IN", "bn-IN", "es-ES", "fr-FR", "pt-BR"] | None = None
-    dry_run: bool = True
+    dry_run: bool = False
     idempotency_key: str | None = Field(default=None, max_length=255)
     publish_at: datetime | None = None
     target_account_ids: list[int] = Field(default_factory=list, max_length=10)

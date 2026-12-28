@@ -869,7 +869,7 @@ function CompactStudio() {
   const [niche, setNiche] = useState('');
   const [platform, setPlatform] = useState('YouTube Shorts');
   const [language, setLanguage] = useState('');
-  const [dryRun, setDryRun] = useState(true);
+  const [dryRun, setDryRun] = useState(false);
   const [postType, setPostType] = useState('video');
   const [genre, setGenre] = useState('auto');
   const [visualStyle, setVisualStyle] = useState('real_cinematic');
@@ -1373,7 +1373,7 @@ function CompactStudio() {
           <div className="topbar-right">
             <HealthPill status={health} onRefresh={checkHealth} />
             <div className="topbar-actions">
-              <button className="topbar-action topbar-action-primary" type="button" onClick={() => navigateToView('automation')}><Icon name="plus" size={15} /><span>New Short</span></button>
+              <button className="topbar-action topbar-action-primary" type="button" onClick={() => { setDryRun(false); navigateToView('automation'); }}><Icon name="plus" size={15} /><span>New Short</span></button>
               <button className="topbar-action" type="button" onClick={() => { setDryRun(true); navigateToView('automation'); }}><Icon name="play" size={14} /><span>Dry Run Test</span></button>
               <button className="topbar-action topbar-settings" type="button" onClick={() => setSettingsOpen(true)}><Icon name="settings" size={15} /><span>Settings</span></button>
             </div>
@@ -1500,7 +1500,7 @@ function CompactStudio() {
                     <small>{platform === 'LinkedIn' ? 'Professional tone · concise hashtags' : platform === 'Facebook' ? 'Facebook Page / Reels caption' : platform === 'Instagram Reels' ? 'Reels caption with hashtags' : 'Shorts description and hashtags'} · {(caption || '').length}/5000 characters</small>
                   </div>
                   <div className="watermark-preview"><span className="field-label">Video watermark</span><span className="watermark-preview-card"><BrandLogo className="watermark-preview-logo" /><strong>Eaglebytes</strong><small>BRAND MARK</small></span></div>
-                  <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Safe default · builds a preview without publishing</small></span></label>
+                  <label className="dry-run-toggle"><input type="checkbox" checked={dryRun} onChange={(event) => setDryRun(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>Dry Run</strong><small>Turn on to build a preview without publishing</small></span></label>
                   {!dryRun && !liveReady && <p className="production-live-note">Live production needs all providers and this platform enabled.</p>}
                   {error && <div className="production-error" role="alert"><strong>Production status</strong><span>{error}</span></div>}
                   {missing.length > 0 && <div className="production-missing"><strong>Setup required</strong>{missing.map((item) => <p key={item.component}>{item.component}: {item.options?.flatMap((option) => option.missing_env || []).join(', ') || 'configuration required'}</p>)}</div>}
