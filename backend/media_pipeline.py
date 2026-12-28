@@ -254,6 +254,9 @@ def runway_is_configured() -> bool:
 
 
 def runway_fallback_enabled() -> bool:
+    configured = os.getenv("VIDEO_PROVIDER", "auto").strip().lower() or "auto"
+    if configured in {"auto", "coverr"} and runway_is_configured():
+        return True
     return os.getenv("RUNWAY_FALLBACK", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
@@ -262,12 +265,14 @@ def configured_video_provider() -> str | None:
     if configured not in {"auto", "coverr", "runway"}:
         raise MediaPipelineError("VIDEO_PROVIDER must be auto, coverr, or runway", stage="visuals")
     if configured == "coverr":
-        return "coverr" if coverr_is_configured() else None
+        if coverr_is_configured():
+            return "coverr"
+        return "runway" if runway_is_configured() else None
     if configured == "runway":
         return "runway" if runway_is_configured() else None
     if coverr_is_configured():
         return "coverr"
-    if runway_fallback_enabled() and runway_is_configured():
+    if runway_is_configured():
         return "runway"
     return None
 
@@ -288,8 +293,10 @@ def _download(url: str, destination: Path) -> None:
     if not url.startswith("https://"):
         raise MediaPipelineError("Media provider returned a non-HTTPS asset URL")
     bytes_written = 0
+    status_code = None
     try:
         with httpx.stream("GET", url, timeout=MEDIA_TIMEOUT) as response:
+            status_code = response.status_code
             response.raise_for_status()
             with destination.open("wb") as asset_file:
                 for chunk in response.iter_bytes():
@@ -303,7 +310,8 @@ def _download(url: str, destination: Path) -> None:
         raise MediaPipelineError(f"Media asset download failed ({type(exc).__name__})") from exc
     if not bytes_written:
         destination.unlink(missing_ok=True)
-        raise MediaPipelineError("Media asset download returned an empty asset")
+        status_detail = f" (HTTP {status_code})" if status_code is not None else ""
+        raise MediaPipelineError(f"Media asset download returned an empty asset{status_detail}")
 
 
 def _stock_photo_query(prompt: str) -> str:
@@ -737,23 +745,37 @@ def _coverr_video_url(payload: object) -> str | None:
     return None
 
 
+def _video_provider_error(provider: str, exc: Exception) -> str:
+    root_error = exc
+    while root_error.__cause__ is not None:
+        root_error = root_error.__cause__
+    if isinstance(root_error, httpx.HTTPStatusError):
+        response = root_error.response
+        detail = response.text.strip()[:300] or response.reason_phrase
+        return f"{provider} HTTP {response.status_code}: {detail}"
+    detail = str(root_error).strip() or str(exc).strip()
+    return f"{provider} {type(root_error).__name__}: {detail[:300]}"
+
+
 def _download_coverr_video(
     prompt: str,
     destination: Path,
     *,
     on_heartbeat: Callable[[], None] | None = None,
-) -> bool:
+) -> tuple[bool, list[str]]:
     api_key = os.getenv("COVERR_API_KEY", "").strip()
     if not api_key:
-        return False
+        return False, ["COVERR_API_KEY is not configured"]
     query = _broaden_stock_photo_query(prompt)
     attempts = (
         {"query": query, "urls": "true", "page_size": 5, "filter": "is_vertical:true"},
         {"query": query, "urls": "true", "page_size": 5},
     )
-    try:
-        asset_url = None
-        for params in attempts:
+    provider_errors = []
+    asset_url = None
+    for attempt_index, params in enumerate(attempts):
+        response = None
+        try:
             if on_heartbeat:
                 on_heartbeat()
             response = httpx.get(
@@ -764,20 +786,31 @@ def _download_coverr_video(
             )
             response.raise_for_status()
             asset_url = _coverr_video_url(response.json())
-            if asset_url:
-                break
-        if not asset_url:
-            return False
+        except (httpx.HTTPError, ValueError, TypeError) as exc:
+            reason = _video_provider_error("coverr", exc)
+            if response is not None and isinstance(exc, (ValueError, TypeError)):
+                reason = f"HTTP {response.status_code}: {reason}"
+            provider_errors.append(reason)
+            break
+        if asset_url:
+            break
+        provider_errors.append(
+            f"HTTP {response.status_code}: "
+            f"{'vertical' if attempt_index == 0 else 'unfiltered'} search returned no video clips"
+        )
+    if not asset_url:
+        return False, provider_errors
+    try:
         if on_heartbeat:
             on_heartbeat()
         _download(asset_url, destination)
         if on_heartbeat:
             on_heartbeat()
-        return True
-    except (httpx.HTTPError, MediaPipelineError, ValueError, TypeError) as exc:
+        return True, provider_errors
+    except (httpx.HTTPError, MediaPipelineError, OSError, ValueError, TypeError) as exc:
         destination.unlink(missing_ok=True)
-        log.warning("video_fallback provider=coverr reason=%s", type(exc).__name__)
-        return False
+        provider_errors.append(_video_provider_error("coverr", exc))
+        return False, provider_errors
 
 
 def _runway_video_url(payload: object) -> str | None:
@@ -800,15 +833,16 @@ def _download_runway_video(
     destination: Path,
     *,
     on_heartbeat: Callable[[], None] | None = None,
-) -> bool:
+) -> tuple[bool, str | None]:
     api_key = os.getenv("RUNWAYML_API_SECRET", "").strip()
     if not api_key:
-        return False
+        return False, "RUNWAYML_API_SECRET is not configured"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "X-Runway-Version": "2024-11-06",
         "Content-Type": "application/json",
     }
+    last_response = None
     try:
         response = httpx.post(
             f"{RUNWAY_API_URL}/text_to_video",
@@ -821,11 +855,14 @@ def _download_runway_video(
             },
             timeout=MEDIA_TIMEOUT,
         )
+        last_response = response
         response.raise_for_status()
         task = response.json()
         task_id = task.get("id") if isinstance(task, dict) else None
         if not isinstance(task_id, str) or not task_id:
-            raise MediaPipelineError("Runway response omitted the task id")
+            raise MediaPipelineError(
+                f"HTTP {response.status_code}: Runway response omitted the task id"
+            )
 
         deadline = time.monotonic() + RUNWAY_TIMEOUT_SECONDS
         task_url = f"{RUNWAY_API_URL}/tasks/{task_id}"
@@ -833,25 +870,39 @@ def _download_runway_video(
             if on_heartbeat:
                 on_heartbeat()
             if time.monotonic() >= deadline:
-                raise MediaPipelineError("Runway video generation timed out")
+                status_detail = (
+                    f" after HTTP {last_response.status_code}"
+                    if last_response is not None
+                    else ""
+                )
+                raise MediaPipelineError(f"Runway video generation timed out{status_detail}")
             task_response = httpx.get(task_url, headers=headers, timeout=MEDIA_TIMEOUT)
+            last_response = task_response
             task_response.raise_for_status()
             task = task_response.json()
             status = task.get("status") if isinstance(task, dict) else None
             if status == "SUCCEEDED":
                 asset_url = _runway_video_url(task)
                 if not asset_url:
-                    raise MediaPipelineError("Runway completed without a downloadable video URL")
+                    raise MediaPipelineError(
+                        f"HTTP {task_response.status_code}: "
+                        "Runway completed without a downloadable video URL"
+                    )
                 _download(asset_url, destination)
-                return True
+                return True, None
             if status in {"FAILED", "CANCELED"}:
                 failure = task.get("failure") or task.get("failureCode") or "unknown error"
-                raise MediaPipelineError(f"Runway video generation failed ({str(failure)[:160]})")
+                raise MediaPipelineError(
+                    f"HTTP {task_response.status_code}: Runway task status {status} "
+                    f"({str(failure)[:160]})"
+                )
             time.sleep(RUNWAY_POLL_INTERVAL_SECONDS)
     except (httpx.HTTPError, MediaPipelineError, ValueError, TypeError) as exc:
         destination.unlink(missing_ok=True)
-        log.warning("video_fallback provider=runway reason=%s", str(exc)[:240])
-        return False
+        reason = _video_provider_error("runway", exc)
+        if last_response is not None and isinstance(exc, (ValueError, TypeError)):
+            reason = f"HTTP {last_response.status_code}: {reason}"
+        return False, reason
 
 
 def _download_fallback_visual(
@@ -1340,6 +1391,8 @@ class ConfiguredMediaRenderer:
             scene_duration = target_duration / len(scenes)
             image_paths = []
             visual_fallback_reasons = []
+            scene_video_providers = []
+            provider_errors = []
             with _tracked_stage("visuals", on_step), _tracked_agent("scene_director", on_agent):
                 visuals_heartbeat = (
                     (lambda: on_step("visuals_progress"))
@@ -1355,32 +1408,70 @@ class ConfiguredMediaRenderer:
                         genre=genre,
                         format_length=format_length,
                     )
+                    scene_provider = None
                     if selected_visual in {"coverr", "runway", "video_gen"}:
                         image_path = folder / f"scene-{index:02}.mp4"
                         video_downloaded = False
                         if selected_visual == "coverr":
-                            video_downloaded = _download_coverr_video(
+                            video_downloaded, coverr_errors = _download_coverr_video(
                                 visual_prompt,
                                 image_path,
                                 on_heartbeat=visuals_heartbeat,
                             )
-                            if (
-                                not video_downloaded
-                                and os.getenv("VIDEO_PROVIDER", "auto").strip().lower() == "auto"
-                                and runway_fallback_enabled()
-                                and runway_is_configured()
-                            ):
-                                video_downloaded = _download_runway_video(
+                            for reason in coverr_errors:
+                                provider_error = {
+                                    "scene": index,
+                                    "provider": "coverr",
+                                    "reason": reason,
+                                }
+                                provider_errors.append(provider_error)
+                                outcome = "empty" if "returned no video clips" in reason else "failed"
+                                log.warning(
+                                    "scene_visual scene=%02d provider=coverr status=%s reason=%s",
+                                    index,
+                                    outcome,
+                                    reason,
+                                )
+                            if video_downloaded:
+                                scene_provider = "coverr"
+                            elif runway_is_configured():
+                                video_downloaded, runway_error = _download_runway_video(
                                     visual_prompt,
                                     image_path,
                                     on_heartbeat=visuals_heartbeat,
                                 )
+                                if runway_error:
+                                    provider_errors.append({
+                                        "scene": index,
+                                        "provider": "runway",
+                                        "reason": runway_error,
+                                    })
+                                    log.warning(
+                                        "scene_visual scene=%02d provider=runway status=failed reason=%s",
+                                        index,
+                                        runway_error,
+                                    )
+                                if video_downloaded:
+                                    scene_provider = "runway"
                         elif selected_visual == "runway":
-                            video_downloaded = _download_runway_video(
+                            video_downloaded, runway_error = _download_runway_video(
                                 visual_prompt,
                                 image_path,
                                 on_heartbeat=visuals_heartbeat,
                             )
+                            if runway_error:
+                                provider_errors.append({
+                                    "scene": index,
+                                    "provider": "runway",
+                                    "reason": runway_error,
+                                })
+                                log.warning(
+                                    "scene_visual scene=%02d provider=runway status=failed reason=%s",
+                                    index,
+                                    runway_error,
+                                )
+                            if video_downloaded:
+                                scene_provider = "runway"
                         else:
                             _post_asset(
                                 video_gen_url,
@@ -1395,6 +1486,7 @@ class ConfiguredMediaRenderer:
                                 url_field="video_url",
                             )
                             video_downloaded = True
+                            scene_provider = "video_gen"
 
                         if not video_downloaded:
                             fallback_provider = image_visual_provider()
@@ -1424,9 +1516,25 @@ class ConfiguredMediaRenderer:
                             else:
                                 _write_visual_fallback_frame(image_path, format_length)
                             visual_fallback_reasons.append(fallback_reason)
+                            scene_provider = "image_fallback"
+                            log.warning(
+                                "scene_visual scene=%02d provider=image_fallback status=used reason=%s",
+                                index,
+                                fallback_reason[:600],
+                            )
+                        else:
+                            log.info(
+                                "scene_visual scene=%02d provider=%s status=used",
+                                index,
+                                scene_provider,
+                            )
                     else:
                         extension = ".jpg" if selected_visual in {"pexels", "unsplash"} else ".png"
                         image_path = folder / f"scene-{index:02}{extension}"
+                        fallback_reason = (
+                            "no configured Coverr or Runway video provider; "
+                            f"using {selected_visual} image source"
+                        )
                         if selected_visual == "pexels":
                             _download_pexels_photo(visual_prompt, image_path)
                         elif selected_visual == "unsplash":
@@ -1439,6 +1547,9 @@ class ConfiguredMediaRenderer:
                             if visual_result.get("visual_fallback") and on_agent:
                                 visual_fallback_reasons.append(
                                     str(visual_result.get("reason") or "stock visual fallback used")
+                                )
+                                fallback_reason = str(
+                                    visual_result.get("reason") or fallback_reason
                                 )
                         else:
                             _post_asset(
@@ -1453,6 +1564,17 @@ class ConfiguredMediaRenderer:
                                 image_path,
                                 url_field="image_url",
                             )
+                        scene_provider = "image_fallback"
+                        visual_fallback_reasons.append(fallback_reason)
+                        log.info(
+                            "scene_visual scene=%02d provider=image_fallback status=used reason=%s",
+                            index,
+                            fallback_reason[:600],
+                        )
+                    scene_video_providers.append({
+                        "scene": index,
+                        "provider": scene_provider or "image_fallback",
+                    })
                     image_paths.append(image_path)
             if visual_fallback_reasons and on_agent:
                 on_agent(
@@ -1533,6 +1655,7 @@ class ConfiguredMediaRenderer:
                         stage="upload",
                     )
             output_width, output_height = output_video_dimensions(format_length)
+            used_providers = {item["provider"] for item in scene_video_providers}
             return {
                 "status": "rendered",
                 "media_url": media_url,
@@ -1542,6 +1665,15 @@ class ConfiguredMediaRenderer:
                 "height": output_height,
                 "format_length": format_length,
                 "duration_seconds": target_duration,
+                "video_provider": (
+                    next(iter(used_providers))
+                    if len(used_providers) == 1
+                    else "mixed"
+                    if used_providers
+                    else None
+                ),
+                "scene_video_providers": scene_video_providers,
+                "provider_errors": provider_errors,
             }
 
 

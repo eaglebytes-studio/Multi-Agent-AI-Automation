@@ -716,6 +716,10 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
                 ),
             })
         result["agent_trace"] = public_trace
+    media_result = result.get("media")
+    media_result = media_result if isinstance(media_result, dict) else {}
+    provider_errors = media_result.get("provider_errors")
+    scene_video_providers = media_result.get("scene_video_providers")
     return {
         "job_id": job.id,
         "idempotency_key": job.idempotency_key,
@@ -741,6 +745,17 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "angle_summary": job.angle_summary,
         "script": job.script_json,
         "media_url": job.media_url,
+        "video_provider": result.get("video_provider", media_result.get("video_provider")),
+        "scene_video_providers": (
+            result.get("scene_video_providers", scene_video_providers)
+            if isinstance(result.get("scene_video_providers", scene_video_providers), list)
+            else []
+        ),
+        "provider_errors": (
+            result.get("provider_errors", provider_errors)
+            if isinstance(result.get("provider_errors", provider_errors), list)
+            else []
+        ),
         "pipeline_run_id": job.pipeline_run_id,
         "views": job.views,
         "likes": job.likes,
@@ -1274,6 +1289,9 @@ def _run_production_job(job_id: int) -> None:
             "retries_used": production["retries_used"],
             "media": production["media"],
             "media_url": production["media_url"],
+            "video_provider": production.get("video_provider"),
+            "scene_video_providers": production.get("scene_video_providers", []),
+            "provider_errors": production.get("provider_errors", []),
             "post_type": post_type,
             "genre": genre,
             "visual_style": visual_style,

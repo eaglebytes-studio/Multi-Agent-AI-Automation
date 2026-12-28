@@ -616,9 +616,9 @@ os.environ["VIDEO_PROVIDER"] = "auto"
 assert media_pipeline.configured_video_provider() == "coverr"
 assert media_pipeline.visual_provider() == "coverr"
 os.environ["COVERR_API_KEY"] = ""
-assert media_pipeline.configured_video_provider() is None
-os.environ["RUNWAY_FALLBACK"] = "true"
 assert media_pipeline.configured_video_provider() == "runway"
+assert media_pipeline.runway_fallback_enabled() is True
+os.environ["RUNWAY_FALLBACK"] = "true"
 os.environ["VIDEO_PROVIDER"] = "runway"
 os.environ["RUNWAY_FALLBACK"] = ""
 assert media_pipeline.configured_video_provider() == "runway"
@@ -701,10 +701,12 @@ os.environ["COVERR_API_KEY"] = "mock-coverr-key"
 try:
     with tempfile.TemporaryDirectory() as workdir:
         video_path = Path(workdir) / "coverr-scene.mp4"
-        assert media_pipeline._download_coverr_video(
+        downloaded, provider_errors = media_pipeline._download_coverr_video(
             "Antarctica snow radar cinematic scene", video_path
         )
+        assert downloaded is True
         assert video_path.read_bytes() == b"mock-jpeg"
+    assert provider_errors == ["HTTP 200: vertical search returned no video clips"]
     assert len(coverr_calls) == 2
     assert coverr_calls[0][0] == media_pipeline.COVERR_API_URL
     assert coverr_calls[0][1]["headers"]["x-api-key"] == "mock-coverr-key"
@@ -718,6 +720,25 @@ try:
 finally:
     httpx.get = real_httpx_get
     httpx.stream = real_httpx_stream
+    os.environ["COVERR_API_KEY"] = ""
+
+real_httpx_get = httpx.get
+os.environ["COVERR_API_KEY"] = "mock-coverr-key"
+httpx.get = lambda url, **kwargs: httpx.Response(
+    429,
+    json={"error": "quota exceeded"},
+    request=httpx.Request("GET", url),
+)
+try:
+    with tempfile.TemporaryDirectory() as workdir:
+        video_path = Path(workdir) / "coverr-rate-limited.mp4"
+        downloaded, provider_errors = media_pipeline._download_coverr_video(
+            "Antarctica snow radar", video_path
+        )
+    assert downloaded is False
+    assert provider_errors and "HTTP 429" in provider_errors[0]
+finally:
+    httpx.get = real_httpx_get
     os.environ["COVERR_API_KEY"] = ""
 
 real_httpx_post = httpx.post
@@ -758,9 +779,10 @@ os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
 try:
     with tempfile.TemporaryDirectory() as workdir:
         runway_path = Path(workdir) / "runway-scene.mp4"
-        assert media_pipeline._download_runway_video(
+        downloaded, provider_error = media_pipeline._download_runway_video(
             "A moving cinematic snowstorm", runway_path
         )
+        assert downloaded is True and provider_error is None
         assert runway_path.read_bytes() == b"mock-runway-video"
     request_url, request_options = runway_posts[0]
     assert request_url == f"{media_pipeline.RUNWAY_API_URL}/text_to_video"
@@ -775,6 +797,25 @@ finally:
     httpx.get = real_httpx_get
     media_pipeline._download = real_download
     time.sleep = real_sleep
+    os.environ["RUNWAYML_API_SECRET"] = ""
+
+real_httpx_post = httpx.post
+os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
+httpx.post = lambda url, **kwargs: httpx.Response(
+    503,
+    json={"error": "temporarily unavailable"},
+    request=httpx.Request("POST", url),
+)
+try:
+    with tempfile.TemporaryDirectory() as workdir:
+        runway_path = Path(workdir) / "runway-failure.mp4"
+        downloaded, provider_error = media_pipeline._download_runway_video(
+            "A moving cinematic snowstorm", runway_path
+        )
+    assert downloaded is False
+    assert provider_error and "HTTP 503" in provider_error
+finally:
+    httpx.post = real_httpx_post
     os.environ["RUNWAYML_API_SECRET"] = ""
 
 real_httpx_get = httpx.get
@@ -1026,6 +1067,44 @@ try:
     media_pipeline._post_asset = real_post_asset
     os.environ["VIDEO_GEN_URL"] = ""
     os.environ["VIDEO_GEN_API_KEY"] = ""
+
+    original_coverr_downloader = media_pipeline._download_coverr_video
+    original_runway_downloader = media_pipeline._download_runway_video
+    video_provider_calls = []
+
+    def failed_coverr_scene(prompt, destination, *, on_heartbeat=None):
+        video_provider_calls.append("coverr")
+        return False, ["coverr HTTP 429: quota exceeded"]
+
+    def successful_runway_scene(prompt, destination, *, on_heartbeat=None):
+        video_provider_calls.append("runway")
+        Path(destination).write_bytes(b"mock-runway-b-roll")
+        return True, None
+
+    media_pipeline._download_coverr_video = failed_coverr_scene
+    media_pipeline._download_runway_video = successful_runway_scene
+    os.environ["VIDEO_PROVIDER"] = "auto"
+    os.environ["COVERR_API_KEY"] = "mock-coverr-key"
+    os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
+    try:
+        moving_rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+            SCRIPT,
+            MockLiveUploader(),
+        )
+    finally:
+        media_pipeline._download_coverr_video = original_coverr_downloader
+        media_pipeline._download_runway_video = original_runway_downloader
+        os.environ["VIDEO_PROVIDER"] = ""
+        os.environ["COVERR_API_KEY"] = ""
+        os.environ["RUNWAYML_API_SECRET"] = ""
+    assert video_provider_calls == ["coverr", "runway"]
+    assert moving_rendered["video_provider"] == "runway"
+    assert moving_rendered["scene_video_providers"] == [{"scene": 1, "provider": "runway"}]
+    assert moving_rendered["provider_errors"] == [{
+        "scene": 1,
+        "provider": "coverr",
+        "reason": "coverr HTTP 429: quota exceeded",
+    }]
 finally:
     media_pipeline.edge_tts_is_configured = real_edge_tts_configured
     media_pipeline._render_edge_tts = real_edge_renderer
@@ -2378,6 +2457,13 @@ with TestClient(main.app) as client:
             "status": "rendered",
             "media_url": "https://cdn.example.test/mock-live-production.mp4",
             "duration_seconds": 36,
+            "video_provider": "runway",
+            "scene_video_providers": [{"scene": 1, "provider": "runway"}],
+            "provider_errors": [{
+                "scene": 1,
+                "provider": "coverr",
+                "reason": "coverr HTTP 429: quota exceeded",
+            }],
         }
 
     def mock_activepieces(payload, webhook_url):
@@ -2406,6 +2492,13 @@ with TestClient(main.app) as client:
     assert completed_live_job["current_stage"] == "completed"
     assert completed_live_job["result"]["handoff"]["dispatch_status"] == "sent"
     assert completed_live_job["result"]["media_url"] == "https://cdn.example.test/mock-live-production.mp4"
+    assert completed_live_job["video_provider"] == "runway"
+    assert completed_live_job["scene_video_providers"] == [{"scene": 1, "provider": "runway"}]
+    assert completed_live_job["provider_errors"] == [{
+        "scene": 1,
+        "provider": "coverr",
+        "reason": "coverr HTTP 429: quota exceeded",
+    }]
     live_trace = {entry["agent_id"]: entry for entry in completed_live_job["result"]["agent_trace"]}
     assert len(live_trace) == 12
     assert all(live_trace[agent_id]["status"] == "done" for agent_id in (

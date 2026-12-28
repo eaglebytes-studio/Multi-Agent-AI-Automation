@@ -809,6 +809,12 @@ select.text-input option { background: #18181b; color: #f4f4f5; }
 .showcase-data details { color: #a1a1aa; font-size: 8px; }
 .showcase-data summary { cursor: pointer; }
 .showcase-data pre { max-height: 180px; overflow: auto; margin: 7px 0 0; border: 1px solid rgba(161, 161, 170, .1); border-radius: 6px; padding: 8px; background: rgba(0, 0, 0, .28); color: #b9bbc4; font-family: var(--mono); font-size: 7px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.visual-provider-diagnostics { display: grid; gap: 6px; margin-top: 9px; border: 1px solid rgba(34, 211, 238, .14); border-radius: 7px; padding: 9px; background: rgba(34, 211, 238, .035); color: #a1a1aa; font-size: 8px; }
+.visual-provider-diagnostics summary { color: #a5f3fc; cursor: pointer; font-family: var(--mono); }
+.visual-provider-diagnostics summary strong { color: #e4e4e7; font-weight: 600; text-transform: capitalize; }
+.visual-provider-diagnostics ul { display: grid; gap: 4px; margin: 0; padding-left: 16px; overflow-wrap: anywhere; }
+.visual-provider-diagnostics .provider-errors { color: #fbbf24; }
+.visual-provider-diagnostics small { color: #71717a; }
 .showcase-links { display: flex; flex-wrap: wrap; gap: 5px 9px; border-top: 1px solid rgba(161, 161, 170, .09); padding-top: 7px; font-family: var(--mono); font-size: 7px; }
 .showcase-links > span { flex-basis: 100%; color: #777782; text-transform: uppercase; letter-spacing: .06em; }
 @keyframes agentFlowDash { to { stroke-dashoffset: -36; } }
