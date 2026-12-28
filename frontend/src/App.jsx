@@ -890,14 +890,8 @@ function CompactStudio() {
   const [integrationBusy, setIntegrationBusy] = useState('');
   const [integrationError, setIntegrationError] = useState('');
   const [integrationMessage, setIntegrationMessage] = useState('');
-  const [autopilotEnabled, setAutopilotEnabled] = useState(() => {
-    try { return window.localStorage.getItem('eaglebytes_autopilot_enabled') !== 'false'; }
-    catch { return true; }
-  });
-  const [autopilotSchedule, setAutopilotSchedule] = useState(() => {
-    try { return window.localStorage.getItem('eaglebytes_autopilot_schedule') || 'manual'; }
-    catch { return 'manual'; }
-  });
+  const [autopilotEnabled, setAutopilotEnabled] = useState(true);
+  const [autopilotSchedule, setAutopilotSchedule] = useState('manual');
   const plannerWindow = useMemo(() => {
     const startDate = plannerHorizon === 'custom' && plannerStartDate
       ? plannerStartDate
@@ -937,14 +931,25 @@ function CompactStudio() {
     plannerEndDate, plannerWeekdays, plannerSlots, plannerContentMix, plannerPlatforms,
   ]);
 
-  useEffect(() => {
-    try {
-      window.localStorage.setItem('eaglebytes_autopilot_enabled', String(autopilotEnabled));
-      window.localStorage.setItem('eaglebytes_autopilot_schedule', autopilotSchedule);
-    } catch {
-      setError('Autopilot preferences could not be saved in this browser.');
+  function chooseAutopilotSchedule(value) {
+    setAutopilotSchedule(value);
+    if (value === 'manual') {
+      setScheduleMode('manual');
+      return;
     }
-  }, [autopilotEnabled, autopilotSchedule]);
+    setAutopilotEnabled(true);
+    setScheduleMode('daily');
+    setDailySlots(value === 'daily' ? '09:00' : '09:00, 18:00');
+  }
+
+  function toggleAutopilot(enabled) {
+    setAutopilotEnabled(enabled);
+    if (!enabled && scheduleMode === 'daily') {
+      setScheduleMode('manual');
+    } else if (enabled && autopilotSchedule !== 'manual') {
+      setScheduleMode('daily');
+    }
+  }
 
   function navigateSidebar(item) {
     if (item.id === 'settings') {
@@ -1302,6 +1307,9 @@ function CompactStudio() {
     catch { setError('Could not access the clipboard.'); }
   };
   const hookScore = job?.hook_score ?? job?.result?.hook_score;
+  const activeScheduledCount = scheduledPosts.filter(
+    (post) => ['scheduled', 'queued', 'running'].includes(post.status),
+  ).length;
   const viewTitles = {
     dashboard: 'Your production studio',
     automation: 'Automation workspace',
@@ -1360,7 +1368,7 @@ function CompactStudio() {
             <>
               <section className="dashboard-hero">
                 <div><p className="eyebrow">EAGLEBYTES · VIDEO FACTORY</p><h1>Make ideas <span>move.</span></h1><p>Your production command center for branded short-form video.</p></div>
-                <div className={`autopilot-status ${autopilotEnabled ? 'is-active' : 'is-paused'}`}><span className="autopilot-status-icon"><Icon name="sparkles" size={18} /></span><span><strong>{autopilotEnabled ? 'Autopilot Active' : 'Autopilot Paused'}</strong><small>Hands-Free production pipeline</small></span><i /></div>
+                <div className={`autopilot-status ${activeScheduledCount ? 'is-active' : autopilotEnabled ? '' : 'is-paused'}`}><span className="autopilot-status-icon"><Icon name="sparkles" size={18} /></span><span><strong>{activeScheduledCount ? 'Scheduled Runs Active' : autopilotEnabled ? 'Ready to Automate' : 'Autopilot Paused'}</strong><small>{activeScheduledCount ? `${activeScheduledCount} recurring or queued run${activeScheduledCount === 1 ? '' : 's'}` : 'Submit a brief to create a server schedule'}</small></span><i /></div>
               </section>
               <section className="metrics-strip" aria-label="Production metrics">
                 <MetricCard label="Jobs" value={stats.jobs} />
@@ -1415,10 +1423,10 @@ function CompactStudio() {
           {activeNav === 'automation' && (
             <>
               <section className="autopilot-card">
-                <div className="autopilot-card-copy"><p className="eyebrow">HANDS-FREE WORKFLOW</p><h1>Autopilot Mode</h1><p>AI agents automatically research trends, write scripts, render animated 9:16 shorts, and publish to connected accounts with zero manual work.</p><small>Run creation is available now. Schedule preferences are saved in this browser; recurring execution requires a server-side scheduler, which is not configured by this app.</small></div>
+                <div className="autopilot-card-copy"><p className="eyebrow">HANDS-FREE WORKFLOW</p><h1>Autopilot Mode</h1><p>AI agents automatically research trends, write scripts, render animated 9:16 shorts, and publish to connected accounts with zero manual work.</p><small>Select a cadence, then submit a topic in Create branded short to add recurring runs to the server queue. The scheduler checks due runs every 15 seconds; the toggle alone does not create a job. Render Free services can sleep while idle, delaying unattended runs until the service wakes.</small></div>
                 <div className="autopilot-controls">
-                  <label className="autopilot-toggle"><input type="checkbox" checked={autopilotEnabled} onChange={(event) => setAutopilotEnabled(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>{autopilotEnabled ? 'Enabled' : 'Paused'}</strong><small>Pipeline mode</small></span></label>
-                  <div className="schedule-control"><span>Schedule preference</span><div>{[['daily', 'Daily'], ['twice_daily', 'Twice Daily'], ['manual', 'Manual']].map(([value, label]) => <button key={value} type="button" className={autopilotSchedule === value ? 'is-selected' : ''} onClick={() => setAutopilotSchedule(value)} aria-pressed={autopilotSchedule === value}>{label}</button>)}</div></div>
+                  <label className="autopilot-toggle"><input type="checkbox" checked={autopilotEnabled} onChange={(event) => toggleAutopilot(event.target.checked)} /><span className="toggle-track"><span /></span><span><strong>{autopilotEnabled ? 'Enabled' : 'Paused'}</strong><small>Recurring run creation</small></span></label>
+                  <div className="schedule-control"><span>Schedule preference</span><div>{[['daily', 'Daily'], ['twice_daily', 'Twice Daily'], ['manual', 'Manual']].map(([value, label]) => <button key={value} type="button" className={autopilotSchedule === value ? 'is-selected' : ''} onClick={() => chooseAutopilotSchedule(value)} aria-pressed={autopilotSchedule === value}>{label}</button>)}</div></div>
                 </div>
               </section>
               <ProductionWorkflow job={job} />
@@ -1451,11 +1459,18 @@ function CompactStudio() {
                   {narrativeMode === 'episode' && <><div className="studio-form-row"><label className="form-field"><span className="field-label">Series name / ID</span><input className="text-input" value={seriesId} onChange={(event) => setSeriesId(event.target.value)} maxLength={128} placeholder="e.g. garden-basics" required /></label><label className="form-field"><span className="field-label">Episode number</span><input className="text-input" type="number" min="1" max="100000" value={episodeNumber} onChange={(event) => setEpisodeNumber(event.target.value)} required /></label></div><label className="form-field world-consistency-field"><span className="field-label">Shared character / world consistency</span><textarea className="text-input topic-input" value={worldConsistency} onChange={(event) => setWorldConsistency(event.target.value)} maxLength={5000} rows={3} placeholder="Recurring characters, setting, visual traits, rules, and ongoing story threads..." /><small>Used as a continuity guide for scripting and scene direction in every episode.</small></label></>}
                   <div className="schedule-editor">
                     <span className="field-label">Schedule timing</span>
-                    <div className="schedule-mode-options">{[['manual', 'Post Now'], ['once', 'Schedule Date/Time'], ['daily', 'Daily Slots']].map(([value, label]) => <button key={value} className={scheduleMode === value ? 'is-selected' : ''} type="button" onClick={() => setScheduleMode(value)} aria-pressed={scheduleMode === value}>{label}</button>)}</div>
+                    <div className="schedule-mode-options">{[['manual', 'Post Now'], ['once', 'Schedule Date/Time'], ['daily', 'Daily Slots']].map(([value, label]) => <button key={value} className={scheduleMode === value ? 'is-selected' : ''} type="button" onClick={() => {
+                      setScheduleMode(value);
+                      if (value === 'manual') setAutopilotSchedule('manual');
+                      if (value === 'daily') {
+                        setAutopilotEnabled(true);
+                        if (autopilotSchedule === 'manual') setAutopilotSchedule('twice_daily');
+                      }
+                    }} aria-pressed={scheduleMode === value}>{label}</button>)}</div>
                     {scheduleMode === 'once' && <label className="form-field schedule-detail-field"><span className="field-label">Local date & time</span><input className="text-input" type="datetime-local" value={scheduleAt} onChange={(event) => setScheduleAt(event.target.value)} required /></label>}
                     {scheduleMode === 'daily' && <label className="form-field schedule-detail-field"><span className="field-label">Daily slots (HH:MM, comma separated)</span><input className="text-input" value={dailySlots} onChange={(event) => setDailySlots(event.target.value)} placeholder="09:00, 18:00" /></label>}
                     <label className="form-field schedule-timezone"><span className="field-label">Timezone</span><input className="text-input" value={scheduleTimezone} onChange={(event) => setScheduleTimezone(event.target.value)} placeholder="Asia/Kolkata" /></label>
-                    <small>{scheduleMode === 'manual' ? 'Start production immediately.' : scheduleMode === 'once' ? 'The server queue will create the production job at this time.' : 'Repeats daily at these local times; the backend scheduler must be running.'}</small>
+                    <small>{scheduleMode === 'manual' ? 'Start production immediately.' : scheduleMode === 'once' ? 'The server queue will create the production job at this time.' : 'Repeats daily at these local times. Submit this brief to create the recurring server-queue entry; the worker checks due runs every 15 seconds.'}</small>
                   </div>
                   <div className="form-field content-editor">
                     <label className="field-label" htmlFor="post-caption">Editable caption & hashtags</label>

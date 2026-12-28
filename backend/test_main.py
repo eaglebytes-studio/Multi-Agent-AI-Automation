@@ -2607,6 +2607,48 @@ with TestClient(main.app) as client:
     assert client.post(f"/pipeline/scheduled-posts/{scheduled_id}/resume", headers=tenant_a_headers).json()["scheduled_post"]["status"] == "scheduled"
     assert client.delete(f"/pipeline/scheduled-posts/{scheduled_id}", headers=tenant_a_headers).json()["scheduled_post"]["status"] == "cancelled"
 
+    due_payload = main.AutoProduceInput(
+        niche="scheduled queue worker test",
+        platform="Facebook",
+        idempotency_key="scheduled-queue-worker-test",
+        dry_run=True,
+        schedule=main.ScheduleInput(mode="queue"),
+    )
+    with db.Session.begin() as session:
+        due_post = db.ScheduledPost(
+            tenant_id="tenant-a",
+            idempotency_key="scheduled-queue-worker-test",
+            schedule_json={"mode": "queue", "timezone": "Asia/Kolkata"},
+            payload_json=due_payload.model_dump(mode="json", exclude={"schedule"}),
+            status="queued",
+            next_run_at=main.utcnow() - timedelta(seconds=1),
+        )
+        session.add(due_post)
+        session.flush()
+        due_post_id = due_post.id
+
+    original_scheduled_worker = main._run_production_job
+    scheduled_worker_calls = []
+
+    def complete_scheduled_job(job_id):
+        scheduled_worker_calls.append(job_id)
+        with db.Session.begin() as session:
+            session.get(db.ProductionJob, job_id).status = "completed"
+
+    main._run_production_job = complete_scheduled_job
+    try:
+        assert main._claim_due_scheduled_posts(tenant_id="tenant-a") == [due_post_id]
+        main._execute_scheduled_post(due_post_id)
+    finally:
+        main._run_production_job = original_scheduled_worker
+    with db.Session() as session:
+        completed_scheduled_post = session.get(db.ScheduledPost, due_post_id)
+        completed_scheduled_job = session.get(db.ProductionJob, completed_scheduled_post.last_job_id)
+        assert completed_scheduled_post.status == "completed"
+        assert completed_scheduled_post.last_job_status == "completed"
+        assert completed_scheduled_job.dry_run is True
+        assert scheduled_worker_calls == [completed_scheduled_job.id]
+
     with db.Session() as session:
         session.add_all((
             db.ProductionJob(
