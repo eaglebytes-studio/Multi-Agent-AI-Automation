@@ -13,6 +13,11 @@ const CONTENT_GENRES = [
 const VISUAL_STYLES = [
   ['real_cinematic', 'Real Cinematic'], ['3d_animated', '3D Animated'],
   ['2d_cartoon', '2D Cartoon'], ['motion_graphic', 'Motion Graphic'],
+  ['anime', 'Anime'], ['mythic', 'Mythic'], ['sci_fi', 'Sci-Fi'],
+  ['noir', 'Noir'], ['documentary', 'Documentary'],
+];
+const ANIMATION_MODES = [
+  ['auto', 'Auto'], ['generative', 'Generative (Runway)'], ['stock', 'Stock (Coverr)'],
 ];
 const PRODUCTION_STAGES = [
   { id: 'researching', label: 'Research', stages: ['researching'], icon: 'search' },
@@ -873,6 +878,7 @@ function CompactStudio() {
   const [postType, setPostType] = useState('video');
   const [genre, setGenre] = useState('auto');
   const [visualStyle, setVisualStyle] = useState('real_cinematic');
+  const [animationMode, setAnimationMode] = useState('auto');
   const [formatLength, setFormatLength] = useState('short');
   const [narrativeMode, setNarrativeMode] = useState('single');
   const [seriesId, setSeriesId] = useState('');
@@ -1188,6 +1194,7 @@ function CompactStudio() {
         post_type: postType,
         genre,
         visual_style: visualStyle,
+        animation_mode: animationMode,
         format_length: postType === 'video' ? formatLength : 'short',
         narrative_mode: narrativeMode,
         ...(narrativeMode === 'episode' ? {
@@ -1267,6 +1274,9 @@ function CompactStudio() {
         slots,
         content_mix: plannerContentMix,
         dry_run: dryRun,
+        genre,
+        visual_style: visualStyle,
+        animation_mode: animationMode,
         target_account_ids: selectedAccountIds,
         ...(plannerHorizon === 'custom' && plannerStartDate ? { start_date: plannerStartDate } : {}),
         ...(plannerHorizon === 'custom' && plannerCustomMode === 'range'
@@ -1429,8 +1439,8 @@ function CompactStudio() {
                   <div className={`video-preview-frame ${job?.format_length && job.format_length !== 'short' ? `preview-${job.format_length}` : ''}`}>
                     {job?.media_url && !job.media_url.includes('.invalid/') ? job.post_type === 'image' ? <img className="generated-image-preview" src={job.media_url} alt={job.script?.title || 'Generated branded post'} /> : <video controls playsInline preload="metadata" src={job.media_url}><a href={job.media_url}>Open generated video</a></video> : <div className="video-placeholder"><BrandLogo className="preview-logo" /><Icon name="play" size={25} /><span>{job?.is_showcase ? 'ILLUSTRATIVE SHOWCASE' : job?.media_url ? 'Dry-run preview' : postType === 'image' ? 'IMAGE POST PREVIEW' : '9:16 VIDEO PREVIEW'}</span><small>{job?.is_showcase ? job.script?.title : job?.media_url ? 'No media rendered in dry run' : 'Your generated post will appear here'}</small></div>}
                   </div>
-                  {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span><span>{job.genre || 'auto'} · {job.visual_style || 'real_cinematic'} · {job.format_length || 'short'}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
-                  {job?.video_provider && <details className="visual-provider-diagnostics"><summary>Visual provider: <strong>{job.video_provider.replace(/_/g, ' ')}</strong></summary>{Array.isArray(job.scene_video_providers) && <ul>{job.scene_video_providers.map((scene) => <li key={scene.scene}>Scene {scene.scene}: {String(scene.provider || 'unknown').replace(/_/g, ' ')}</li>)}</ul>}{Array.isArray(job.provider_errors) && job.provider_errors.length > 0 ? <ul className="provider-errors">{job.provider_errors.map((item, index) => <li key={`${item.scene}-${item.provider}-${index}`}>Scene {item.scene} · {item.provider}: {item.reason}</li>)}</ul> : <small>No provider errors recorded.</small>}</details>}
+                  {job && <div className="preview-meta"><span className="hook-score-badge">{hookScore != null ? `Hook score ${hookScore}/100` : job.platform}</span><span>{job.animation_mode || 'auto'} · {job.style_preset || job.visual_style || 'real_cinematic'} · {job.format_length || 'short'}</span>{job.pipeline_run_id && <span>Pipeline #{job.pipeline_run_id}</span>}{job.is_showcase && <span>Illustrative data only</span>}</div>}
+                  {job && (job.video_provider || job.scenes?.length || job.provider_errors?.length) && <details className="visual-provider-diagnostics"><summary>Visuals · {job.animation_mode || 'auto'} · {job.style_preset || job.visual_style}</summary>{Array.isArray(job.scenes) && job.scenes.length > 0 ? <ul>{job.scenes.map((scene) => <li key={scene.scene}>Scene {scene.scene}: {String(scene.provider || 'unknown').replace(/_/g, ' ')}{scene.error ? ` · ${scene.error}` : ''}</li>)}</ul> : null}{Array.isArray(job.provider_errors) && job.provider_errors.length > 0 ? <ul className="provider-errors">{job.provider_errors.map((item, index) => <li key={`${item.scene}-${item.provider}-${index}`}>Scene {item.scene} · {item.provider}: {item.reason}</li>)}</ul> : <small>No provider errors recorded.</small>}</details>}
                   {job?.status === 'completed' && job.media_url && !job.is_showcase && <div className="preview-actions"><button className="button button-quiet" type="button" onClick={copyUrl}>Copy URL <Icon name="copy" size={14} /></button><a className="button button-quiet" href={job.media_url} download>Download {job.post_type === 'image' ? 'Image' : 'MP4'} <Icon name="arrow" size={14} /></a><button className="button button-quiet" type="button" onClick={() => setMetricsOpen(true)}>Update metrics</button></div>}
                   {job?.is_showcase && <div className="showcase-data"><span className="showcase-label">ILLUSTRATIVE SAMPLE · NO LIVE METRICS</span><strong>{job.script.title}</strong><p><b>Hook:</b> {job.script.hook}</p><details><summary>Inspect sample job payload</summary><pre>{JSON.stringify({ job_id: job.job_id, status: job.status, niche: job.niche, platform: job.platform, hook_score: job.hook_score, script: job.script, agent_trace: job.result.agent_trace }, null, 2)}</pre></details></div>}
                   {(error || job?.error) && <div className="production-error" role="alert"><strong>{failed ? `Failed at ${stageFromError(job.error) || 'production'}` : 'Production status'}</strong><span>{job?.error || error}</span></div>}
@@ -1473,6 +1483,7 @@ function CompactStudio() {
                     <label className="form-field"><span className="field-label">Post type</span><select className="text-input" value={postType} onChange={(event) => setPostType(event.target.value)}><option value="video">Video (Faceless)</option><option value="image">Image + Copy</option></select></label>
                     <label className="form-field"><span className="field-label">Genre</span><select className="text-input" value={genre} onChange={(event) => setGenre(event.target.value)}>{CONTENT_GENRES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
                     <label className="form-field"><span className="field-label">Visual style</span><select className="text-input" value={visualStyle} onChange={(event) => setVisualStyle(event.target.value)}>{VISUAL_STYLES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                    {postType === 'video' && <label className="form-field"><span className="field-label">Animation mode</span><select className="text-input" value={animationMode} onChange={(event) => setAnimationMode(event.target.value)}>{ANIMATION_MODES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
                     {postType === 'video' && <label className="form-field"><span className="field-label">Format length</span><select className="text-input" value={formatLength} onChange={(event) => setFormatLength(event.target.value)}><option value="short">Short · 30–60 sec · 9:16</option><option value="episode">Episode · 3–8 min · 16:9</option><option value="film">Film · 10–25+ min · 16:9</option></select></label>}
                     <label className="form-field"><span className="field-label">Series mode</span><select className="text-input" value={narrativeMode} onChange={(event) => setNarrativeMode(event.target.value)}><option value="single">Single Post</option><option value="episode">Episode Series</option></select></label>
                   </div>
@@ -1517,7 +1528,7 @@ function CompactStudio() {
                   const schedule = post.schedule || {};
                   return <div className="scheduled-queue-item" key={post.scheduled_post_id}>
                     <div className="scheduled-queue-copy"><strong>{post.niche || 'Scheduled post'}</strong><span>{post.next_run_at ? new Date(post.next_run_at).toLocaleString() : 'No next run'}</span></div>
-                    <div className="scheduled-queue-badges"><span>{post.post_type === 'image' ? 'Image' : 'Video'}</span><span>{post.genre || 'auto'}</span>{post.post_type !== 'image' && <><span>{post.visual_style || 'real_cinematic'}</span><span>{post.format_length || 'short'}</span></>}{post.narrative_mode === 'episode' && <span>Episode {post.episode_number || ''}</span>}<span>{post.status}</span>{schedule.timezone && <span>{schedule.timezone}</span>}</div>
+                    <div className="scheduled-queue-badges"><span>{post.post_type === 'image' ? 'Image' : 'Video'}</span><span>{post.genre || 'auto'}</span>{post.post_type !== 'image' && <><span>{post.visual_style || 'real_cinematic'}</span><span>{post.animation_mode || 'auto'}</span><span>{post.format_length || 'short'}</span></>}{post.narrative_mode === 'episode' && <span>Episode {post.episode_number || ''}</span>}<span>{post.status}</span>{schedule.timezone && <span>{schedule.timezone}</span>}</div>
                     <div className="scheduled-queue-actions">{post.status === 'paused' ? <button type="button" onClick={() => updateScheduledPost(post, 'resume')}>Resume</button> : ['scheduled', 'queued'].includes(post.status) ? <button type="button" onClick={() => updateScheduledPost(post, 'pause')}>Pause</button> : null}{['scheduled', 'queued', 'paused'].includes(post.status) && <button type="button" onClick={() => updateScheduledPost(post, 'cancel')}>Cancel</button>}</div>
                   </div>;
                 })}</div> : <p className="scheduled-queue-empty">No scheduled posts yet. Choose a date/time or daily slots above to add one.</p>}
@@ -1543,6 +1554,10 @@ function CompactStudio() {
                       })}
                     </div>
                   </div>
+                </div>
+                <div className="studio-form-row">
+                  <label className="form-field"><span className="field-label">Visual style</span><select className="text-input" value={visualStyle} onChange={(event) => setVisualStyle(event.target.value)}>{VISUAL_STYLES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                  <label className="form-field"><span className="field-label">Animation mode</span><select className="text-input" value={animationMode} onChange={(event) => setAnimationMode(event.target.value)}>{ANIMATION_MODES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
                 </div>
                 <div className="planner-control-group">
                   <span className="field-label">Schedule horizon</span>

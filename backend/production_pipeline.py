@@ -333,6 +333,8 @@ class ConfiguredMediaProducer:
         visual_style: str = "real_cinematic",
         genre: str = "auto",
         format_length: str = "short",
+        animation_mode: str = "auto",
+        topic: str = "",
     ) -> dict:
         renderer = media_pipeline.ConfiguredMediaRenderer()
         return renderer.render_with_uploader(
@@ -343,6 +345,8 @@ class ConfiguredMediaProducer:
             visual_style=visual_style,
             genre=genre,
             format_length=format_length,
+            animation_mode=animation_mode,
+            topic=topic,
         )
 
 
@@ -438,6 +442,7 @@ def run_production(
     genre: str = "auto",
     visual_style: str = "real_cinematic",
     format_length: str = "short",
+    animation_mode: str = "auto",
     narrative_mode: str = "single",
     episode_summaries: list[dict] | None = None,
     series_id: str | None = None,
@@ -467,8 +472,10 @@ def run_production(
         raise ValueError("post_type must be video or image")
     if genre not in {"auto", "cinematic_story", "documentary", "tech_business", "history_mystery", "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom"}:
         raise ValueError("Unsupported genre")
-    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
+    if visual_style not in media_pipeline.style_presets:
         raise ValueError("Unsupported visual style")
+    if animation_mode not in media_pipeline.ANIMATION_MODES:
+        raise ValueError("animation_mode must be auto, generative, or stock")
     if format_length not in {"short", "episode", "film"}:
         raise ValueError("Unsupported format length")
     if media_producer is None:
@@ -538,6 +545,7 @@ def run_production(
         research["language"] = language
         research["genre"] = genre
         research["visual_style"] = visual_style
+        research["animation_mode"] = animation_mode
         research["format_length"] = format_length
         research["narrative_mode"] = narrative_mode
         research["prior_episode_summaries"] = list(episode_summaries or [])
@@ -676,6 +684,8 @@ def run_production(
             "visual_style": visual_style,
             "genre": genre,
             "format_length": format_length,
+            "animation_mode": animation_mode,
+            "topic": selected_topic,
             "on_step": on_step,
             "on_agent": on_agent,
         }
@@ -698,6 +708,8 @@ def run_production(
             "genre": genre,
             "format_length": format_length,
             "visual_style": visual_style,
+            "animation_mode": animation_mode,
+            "topic": selected_topic,
         }
         if supports_agent_trace:
             render_options["on_agent"] = on_agent
@@ -740,6 +752,9 @@ def run_production(
         "post_type": post_type,
         "genre": genre,
         "visual_style": visual_style,
+        "style_preset": visual_style,
+        "animation_mode": animation_mode,
+        "scenes": media.get("scenes", []),
         "format_length": format_length,
         "narrative_mode": narrative_mode,
         "series_id": series_id,

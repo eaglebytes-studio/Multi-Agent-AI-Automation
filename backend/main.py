@@ -222,7 +222,11 @@ class AutoProduceInput(BaseModel):
         "auto", "cinematic_story", "documentary", "tech_business", "history_mystery",
         "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom",
     ] = "auto"
-    visual_style: Literal["real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"] = "real_cinematic"
+    visual_style: Literal[
+        "real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic",
+        "anime", "mythic", "sci_fi", "noir", "documentary",
+    ] = "real_cinematic"
+    animation_mode: Literal["auto", "generative", "stock"] = "auto"
     format_length: Literal["short", "episode", "film"] = "short"
     narrative_mode: Literal["single", "episode"] = "single"
     series_id: str | None = Field(default=None, max_length=128)
@@ -290,7 +294,11 @@ class GenerateSchedulePlanInput(BaseModel):
         "auto", "cinematic_story", "documentary", "tech_business", "history_mystery",
         "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom",
     ] = "auto"
-    visual_style: Literal["real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"] = "real_cinematic"
+    visual_style: Literal[
+        "real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic",
+        "anime", "mythic", "sci_fi", "noir", "documentary",
+    ] = "real_cinematic"
+    animation_mode: Literal["auto", "generative", "stock"] = "auto"
     format_length: Literal["short", "episode", "film"] = "short"
 
     @field_validator("niche", mode="before")
@@ -728,6 +736,13 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "post_type": job.post_type,
         "genre": job.genre,
         "visual_style": job.visual_style,
+        "animation_mode": job.animation_mode,
+        "style_preset": result.get("style_preset", media_result.get("style_preset", job.visual_style)),
+        "scenes": (
+            result.get("scenes", media_result.get("scenes", []))
+            if isinstance(result.get("scenes", media_result.get("scenes", [])), list)
+            else []
+        ),
         "format_length": job.format_length,
         "narrative_mode": job.narrative_mode,
         "series_id": job.series_id,
@@ -782,6 +797,7 @@ def _scheduled_post_dict(post: ScheduledPost) -> dict:
         "post_type": payload.get("post_type", "video"),
         "genre": payload.get("genre", "auto"),
         "visual_style": payload.get("visual_style", "real_cinematic"),
+        "animation_mode": payload.get("animation_mode", "auto"),
         "format_length": payload.get("format_length", "short"),
         "narrative_mode": payload.get("narrative_mode", "single"),
         "series_id": payload.get("series_id"),
@@ -1151,6 +1167,7 @@ def _run_production_job(job_id: int) -> None:
         post_type = job.post_type
         genre = job.genre
         visual_style = job.visual_style
+        animation_mode = job.animation_mode
         format_length = job.format_length
         narrative_mode = job.narrative_mode
         series_id = job.series_id
@@ -1260,6 +1277,7 @@ def _run_production_job(job_id: int) -> None:
             post_type=post_type,
             genre=genre,
             visual_style=visual_style,
+            animation_mode=animation_mode,
             format_length=format_length,
             narrative_mode=narrative_mode,
             episode_summaries=episode_summaries,
@@ -1295,6 +1313,9 @@ def _run_production_job(job_id: int) -> None:
             "post_type": post_type,
             "genre": genre,
             "visual_style": visual_style,
+            "animation_mode": animation_mode,
+            "style_preset": production.get("style_preset", visual_style),
+            "scenes": production.get("scenes", []),
             "format_length": format_length,
             "narrative_mode": narrative_mode,
             "series_id": series_id,
@@ -1795,6 +1816,7 @@ def _queue_production_job(
             post_type=data.post_type,
             genre=data.genre,
             visual_style=data.visual_style,
+            animation_mode=data.animation_mode,
             format_length=data.format_length,
             narrative_mode=data.narrative_mode,
             series_id=data.series_id,
@@ -2284,6 +2306,7 @@ def generate_schedule_plan(
                         post_type=content_type,
                         genre=data.genre,
                         visual_style=data.visual_style,
+                        animation_mode=data.animation_mode,
                         format_length=data.format_length,
                     )
                     plan_entries.append((post_data, idempotency_key))

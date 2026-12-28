@@ -57,6 +57,63 @@ COVERR_API_URL = "https://api.coverr.co/videos"
 RUNWAY_API_URL = "https://api.dev.runwayml.com/v1"
 RUNWAY_TIMEOUT_SECONDS = 300
 RUNWAY_POLL_INTERVAL_SECONDS = 2
+ANIMATION_MODES = {"auto", "generative", "stock"}
+style_presets = {
+    "real_cinematic": {
+        "art_direction": "Photorealistic locations, believable materials, and restrained cinematic depth.",
+        "camera_motion": "Natural handheld drift, slow push-ins, and motivated tracking.",
+        "lighting": "Plausible natural or practical light with controlled contrast.",
+        "negative_terms": ["illustration", "unmotivated camera movement", "unreadable text", "logos"],
+    },
+    "3d_animated": {
+        "art_direction": "Polished 3D CGI, coherent geometry, tactile materials, and consistent scale.",
+        "camera_motion": "Smooth dolly, orbit, and parallax moves that preserve spatial continuity.",
+        "lighting": "Cinematic key and rim lighting with stable reflections and soft volumetrics.",
+        "negative_terms": ["flickering geometry", "inconsistent materials", "flat cutout motion", "text", "logos"],
+    },
+    "2d_cartoon": {
+        "art_direction": "Clean 2D illustration, readable silhouettes, deliberate shape language, and stable linework.",
+        "camera_motion": "Layered parallax, gentle pans, and purposeful animated accents.",
+        "lighting": "Consistent illustrated shading and clear color separation.",
+        "negative_terms": ["photorealism", "line wobble", "style drift", "unintended text", "logos"],
+    },
+    "motion_graphic": {
+        "art_direction": "Editorial motion graphics, precise vector forms, and typography-safe negative space.",
+        "camera_motion": "Composed pans, scale transitions, and controlled layer movement.",
+        "lighting": "Graphic color fields with crisp highlights and minimal simulated bloom.",
+        "negative_terms": ["photographic clutter", "unreadable typography", "jitter", "logos"],
+    },
+    "anime": {
+        "art_direction": "Expressive anime-inspired character design, intentional line weight, and cinematic backgrounds.",
+        "camera_motion": "Dynamic but legible tracking, held compositions, and selective speed accents.",
+        "lighting": "Clear cel shading with consistent highlights and atmospheric depth.",
+        "negative_terms": ["anatomy drift", "inconsistent character design", "flicker", "text", "logos"],
+    },
+    "mythic": {
+        "art_direction": "Original mythic visual language, monumental environments, symbolic motifs, and coherent world design.",
+        "camera_motion": "Measured reveals, sweeping establishing moves, and deliberate subject tracking.",
+        "lighting": "Atmospheric source light, layered haze, and consistent color symbolism.",
+        "negative_terms": ["unrequested named characters", "inconsistent costume design", "flicker", "text", "logos"],
+    },
+    "sci_fi": {
+        "art_direction": "Original speculative technology, coherent industrial design, and scale-aware environments.",
+        "camera_motion": "Precise tracking, slow reveals, and stable parallax through layered spaces.",
+        "lighting": "Controlled emissive accents, practical sources, and readable shadow detail.",
+        "negative_terms": ["random interface text", "inconsistent technology", "flicker", "logos"],
+    },
+    "noir": {
+        "art_direction": "High-contrast noir composition, graphic silhouettes, and restrained period-neutral details.",
+        "camera_motion": "Slow lateral tracks, deliberate push-ins, and composed reveals.",
+        "lighting": "Directional low-key light, defined shadow shapes, and selective highlights.",
+        "negative_terms": ["flat lighting", "unmotivated color shifts", "flicker", "text", "logos"],
+    },
+    "documentary": {
+        "art_direction": "Observational real-world imagery, credible details, and naturalistic composition.",
+        "camera_motion": "Subtle handheld movement and straightforward subject-following shots.",
+        "lighting": "Available-light realism with restrained correction.",
+        "negative_terms": ["fantastical elements", "staged-looking action", "unreadable text", "logos"],
+    },
+}
 EDGE_VOICES = {
     "en-US": "en-US-AriaNeural",
     "hi-IN": "hi-IN-SwaraNeural",
@@ -260,6 +317,34 @@ def runway_fallback_enabled() -> bool:
     return os.getenv("RUNWAY_FALLBACK", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def resolve_animation_mode(animation_mode: str, visual_style: str, genre: str) -> str:
+    if animation_mode not in ANIMATION_MODES:
+        raise MediaPipelineError("animation_mode must be auto, generative, or stock", stage="visuals")
+    if visual_style not in style_presets:
+        raise MediaPipelineError("Unsupported visual style", stage="visuals")
+    if animation_mode != "auto":
+        return animation_mode
+    narrative_genres = {
+        "cinematic_story", "history_mystery", "horror_thriller",
+        "cartoon_kids", "mythology_spiritual", "brand_ad",
+    }
+    if visual_style in {"real_cinematic", "documentary"} and genre not in narrative_genres:
+        return "stock"
+    return "generative"
+
+
+def visual_continuity_anchor(topic: str, visual_style: str, genre: str) -> str:
+    preset = style_presets.get(visual_style)
+    if preset is None:
+        raise MediaPipelineError("Unsupported visual style", stage="visuals")
+    subject = normalize_text(topic) or "the requested subject"
+    return (
+        f"Shared visual anchor for every scene: {subject}. Keep the same world, recurring "
+        f"subject design, palette, materials, and visual grammar. Art direction: "
+        f"{preset['art_direction']} Genre: {genre}."
+    )
+
+
 def configured_video_provider() -> str | None:
     configured = os.getenv("VIDEO_PROVIDER", "auto").strip().lower() or "auto"
     if configured not in {"auto", "coverr", "runway"}:
@@ -376,8 +461,10 @@ def visual_style_prompt(
     genre: str = "auto",
     format_length: str = "short",
     faceless: bool = True,
+    visual_anchor: str | None = None,
 ) -> str:
-    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
+    preset = style_presets.get(visual_style)
+    if preset is None:
         raise MediaPipelineError("Unsupported visual style", stage="visuals")
     if genre not in {"auto", "cinematic_story", "documentary", "tech_business", "history_mystery", "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom"}:
         raise MediaPipelineError("Unsupported genre", stage="visuals")
@@ -402,16 +489,14 @@ def visual_style_prompt(
         if faceless
         else "No readable text or logos."
     )
-    style_direction = {
-        "real_cinematic": "Photorealistic real-world imagery, cinematic natural lighting, realistic materials, restrained depth of field.",
-        "3d_animated": "Polished 3D animated scene, dimensional forms, coherent materials, cinematic render lighting.",
-        "2d_cartoon": "Polished 2D cartoon illustration, clear silhouettes, expressive color blocking, consistent clean outlines.",
-        "motion_graphic": "Editorial motion-graphics composition, bold geometric shapes, layered typography-safe negative space, clean vector forms.",
-    }[visual_style]
     length_direction = "Fast visual beats for short-form" if format_length == "short" else "Composed for sustained landscape storytelling"
+    anchor = f" {normalize_text(visual_anchor)}" if visual_anchor else ""
+    negative_terms = ", ".join(preset["negative_terms"])
     return (
         f"Scene: {normalize_text(prompt)} Genre direction: {genre_direction} "
-        f"Style direction: {style_direction} Format: {aspect_ratio}. {length_direction}. {framing}"
+        f"Art direction: {preset['art_direction']} Camera motion: {preset['camera_motion']} "
+        f"Lighting: {preset['lighting']} Avoid: {negative_terms}. "
+        f"Format: {aspect_ratio}. {length_direction}. {framing}{anchor}"
     )
 
 
@@ -496,7 +581,7 @@ def _composite_image_post(
     *,
     visual_style: str,
 ) -> None:
-    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
+    if visual_style not in style_presets:
         raise MediaPipelineError("Unsupported visual style", stage="image_composite")
     try:
         with Image.open(source_path) as source:
@@ -505,8 +590,12 @@ def _composite_image_post(
                 (1080, 1350),
                 method=Image.Resampling.LANCZOS,
             )
-        contrast = 1.1 if visual_style in {"3d_animated", "2d_cartoon", "motion_graphic"} else 1.04
-        saturation = 1.2 if visual_style in {"3d_animated", "2d_cartoon"} else 1.08
+        contrast = 1.1 if visual_style in {
+            "3d_animated", "2d_cartoon", "motion_graphic", "anime", "mythic", "sci_fi", "noir",
+        } else 1.04
+        saturation = 1.2 if visual_style in {
+            "3d_animated", "2d_cartoon", "anime", "mythic", "sci_fi",
+        } else 1.08
         canvas = ImageEnhance.Contrast(canvas).enhance(contrast)
         canvas = ImageEnhance.Color(canvas).enhance(saturation).convert("RGBA")
         gradient = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
@@ -725,24 +814,76 @@ def _download_pexels_photo(prompt: str, destination: Path) -> None:
         raise MediaPipelineError("Pexels photo download returned an empty image")
 
 
-def _coverr_video_url(payload: object) -> str | None:
+def _coverr_video_url(
+    payload: object,
+    topic_keywords: set[str],
+) -> tuple[str | None, str]:
     if not isinstance(payload, dict):
-        return None
-    entries = payload.get("hits") or payload.get("videos") or payload.get("results")
+        return None, "returned an invalid response"
+    entries = next(
+        (payload.get(key) for key in ("hits", "videos", "results") if isinstance(payload.get(key), list)),
+        None,
+    )
     if entries is None and isinstance(payload.get("data"), dict):
         data = payload["data"]
-        entries = data.get("hits") or data.get("videos") or data.get("results")
+        entries = next(
+            (data.get(key) for key in ("hits", "videos", "results") if isinstance(data.get(key), list)),
+            None,
+        )
     if not isinstance(entries, list):
-        return None
+        return None, "response omitted its video list"
+    if not entries:
+        return None, "returned no video clips"
+    valid_urls = 0
     for entry in entries:
         urls = entry.get("urls") if isinstance(entry, dict) else None
         if not isinstance(urls, dict):
             continue
-        for key in ("mp4", "mp4_preview"):
-            url = urls.get(key)
-            if isinstance(url, str) and url.startswith("https://"):
-                return url
-    return None
+        asset_url = next(
+            (
+                urls.get(key) for key in ("mp4", "mp4_preview")
+                if isinstance(urls.get(key), str) and urls.get(key).startswith("https://")
+            ),
+            None,
+        )
+        if not asset_url:
+            continue
+        valid_urls += 1
+        metadata_values = []
+        if isinstance(entry, dict):
+            for key in ("title", "name", "description", "category"):
+                value = entry.get(key)
+                if isinstance(value, str):
+                    metadata_values.append(value)
+            for key in ("tags", "keywords"):
+                values = entry.get(key)
+                if isinstance(values, str):
+                    metadata_values.append(values)
+                elif isinstance(values, list):
+                    for value in values:
+                        if isinstance(value, str):
+                            metadata_values.append(value)
+                        elif isinstance(value, dict):
+                            metadata_values.extend(
+                                str(value[field])
+                                for field in ("name", "title", "slug")
+                                if isinstance(value.get(field), str)
+                            )
+        metadata_terms = {
+            term.casefold()
+            for value in metadata_values
+            for term in re.findall(r"[A-Za-z0-9]{3,}", normalize_text(value))
+        }
+        matching_terms = topic_keywords & metadata_terms
+        required_matches = min(2, len(topic_keywords))
+        if required_matches and len(matching_terms) >= required_matches:
+            return asset_url, ""
+    if not valid_urls:
+        return None, "results contained no valid HTTPS MP4 URLs"
+    if not topic_keywords:
+        return None, "results could not be checked against topic keywords"
+    keywords = ", ".join(sorted(topic_keywords))
+    return None, f"returned no clips matching topic keywords ({keywords})"
 
 
 def _video_provider_error(provider: str, exc: Exception) -> str:
@@ -761,12 +902,16 @@ def _download_coverr_video(
     prompt: str,
     destination: Path,
     *,
+    topic: str = "",
     on_heartbeat: Callable[[], None] | None = None,
 ) -> tuple[bool, list[str]]:
     api_key = os.getenv("COVERR_API_KEY", "").strip()
     if not api_key:
         return False, ["COVERR_API_KEY is not configured"]
-    query = _broaden_stock_photo_query(prompt)
+    scene_terms = _broaden_stock_photo_query(prompt).split()
+    topic_terms = _broaden_stock_photo_query(topic).split() if topic.strip() else []
+    topic_keywords = set(dict.fromkeys(scene_terms + topic_terms))
+    query = " ".join(dict.fromkeys(scene_terms + topic_terms))[:100].strip()
     attempts = (
         {"query": query, "urls": "true", "page_size": 5, "filter": "is_vertical:true"},
         {"query": query, "urls": "true", "page_size": 5},
@@ -785,7 +930,7 @@ def _download_coverr_video(
                 timeout=MEDIA_TIMEOUT,
             )
             response.raise_for_status()
-            asset_url = _coverr_video_url(response.json())
+            asset_url, empty_reason = _coverr_video_url(response.json(), topic_keywords)
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             reason = _video_provider_error("coverr", exc)
             if response is not None and isinstance(exc, (ValueError, TypeError)):
@@ -796,7 +941,7 @@ def _download_coverr_video(
             break
         provider_errors.append(
             f"HTTP {response.status_code}: "
-            f"{'vertical' if attempt_index == 0 else 'unfiltered'} search returned no video clips"
+            f"{'vertical' if attempt_index == 0 else 'unfiltered'} search {empty_reason}"
         )
     if not asset_url:
         return False, provider_errors
@@ -1184,7 +1329,7 @@ def build_ffmpeg_command(
         raise ValueError("At least one scene image is required")
     if scene_duration <= 0 or not isfinite(scene_duration):
         raise MediaPipelineError("Scene duration must be a positive finite number", stage="ffmpeg")
-    if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
+    if visual_style not in style_presets:
         raise MediaPipelineError("Unsupported visual style", stage="ffmpeg")
     if format_length not in {"short", "episode", "film"}:
         raise MediaPipelineError("Unsupported format length", stage="ffmpeg")
@@ -1215,6 +1360,11 @@ def build_ffmpeg_command(
         "3d_animated": ("eq=contrast=1.1:saturation=1.2", 0.06),
         "2d_cartoon": ("eq=contrast=1.16:saturation=1.28", 0.05),
         "motion_graphic": ("eq=contrast=1.12:saturation=1.12", 0.04),
+        "anime": ("eq=contrast=1.14:saturation=1.22", 0.05),
+        "mythic": ("eq=contrast=1.1:saturation=1.18", 0.06),
+        "sci_fi": ("eq=contrast=1.12:saturation=1.16", 0.05),
+        "noir": ("eq=contrast=1.2:saturation=0.78", 0.04),
+        "documentary": ("eq=contrast=1.03:saturation=1.04", 0.08),
     }
     grade, motion_amount = grades[visual_style]
     filters = []
@@ -1347,17 +1497,22 @@ class ConfiguredMediaRenderer:
         visual_style: str = "real_cinematic",
         genre: str = "auto",
         format_length: str = "short",
+        animation_mode: str = "auto",
+        topic: str = "",
     ) -> dict:
         selected_tts = tts_provider()
         selected_visual = visual_provider()
-        if selected_tts is None or selected_visual is None:
-            raise MediaPipelineError("Configure TTS and a visual or video provider before rendering")
-        if visual_style not in {"real_cinematic", "3d_animated", "2d_cartoon", "motion_graphic"}:
+        if selected_tts is None:
+            raise MediaPipelineError("Configure TTS before rendering")
+        if visual_style not in style_presets:
             raise MediaPipelineError("Unsupported visual style", stage="visuals")
         if genre not in {"auto", "cinematic_story", "documentary", "tech_business", "history_mystery", "horror_thriller", "cartoon_kids", "mythology_spiritual", "brand_ad", "custom"}:
             raise MediaPipelineError("Unsupported genre", stage="visuals")
         if format_length not in {"short", "episode", "film"}:
             raise MediaPipelineError("Unsupported format length", stage="visuals")
+        effective_mode = resolve_animation_mode(animation_mode, visual_style, genre)
+        if selected_visual is None and image_visual_provider() is None:
+            log.warning("No visual source is configured; using the branded dark-frame fallback")
 
         tts_url = os.getenv("MEDIA_TTS_URL", "").strip()
         tts_key = os.getenv("MEDIA_TTS_API_KEY", "").strip()
@@ -1387,11 +1542,17 @@ class ConfiguredMediaRenderer:
                     )
 
             scenes = script["scenes"]
+            visual_anchor = visual_continuity_anchor(
+                topic or script.get("title", ""),
+                visual_style,
+                genre,
+            )
             target_duration = target_duration_seconds(format_length, len(script["voiceover"].split()))
             scene_duration = target_duration / len(scenes)
             image_paths = []
             visual_fallback_reasons = []
             scene_video_providers = []
+            scene_results = []
             provider_errors = []
             with _tracked_stage("visuals", on_step), _tracked_agent("scene_director", on_agent):
                 visuals_heartbeat = (
@@ -1400,6 +1561,7 @@ class ConfiguredMediaRenderer:
                     else None
                 )
                 for index, scene in enumerate(scenes, 1):
+                    scene_errors = []
                     if on_step:
                         on_step("visuals_progress")
                     visual_prompt = visual_style_prompt(
@@ -1407,45 +1569,113 @@ class ConfiguredMediaRenderer:
                         visual_style,
                         genre=genre,
                         format_length=format_length,
+                        visual_anchor=visual_anchor,
                     )
                     scene_provider = None
-                    if selected_visual in {"coverr", "runway", "video_gen"}:
+                    if animation_mode in ANIMATION_MODES:
                         image_path = folder / f"scene-{index:02}.mp4"
                         video_downloaded = False
-                        if selected_visual == "coverr":
-                            video_downloaded, coverr_errors = _download_coverr_video(
-                                visual_prompt,
-                                image_path,
-                                on_heartbeat=visuals_heartbeat,
-                            )
-                            for reason in coverr_errors:
-                                provider_error = {
+                        should_try_coverr = (
+                            animation_mode == "stock"
+                            or (animation_mode == "auto" and effective_mode == "stock")
+                        )
+                        should_try_runway = (
+                            animation_mode == "generative"
+                            or (animation_mode == "auto" and effective_mode == "generative")
+                            or (animation_mode == "auto" and effective_mode == "stock")
+                        )
+                        legacy_video_gen = (
+                            animation_mode == "auto"
+                            and selected_visual == "video_gen"
+                            and not coverr_is_configured()
+                            and not runway_is_configured()
+                        )
+                        if legacy_video_gen:
+                            try:
+                                _post_asset(
+                                    video_gen_url,
+                                    video_gen_key,
+                                    {
+                                        "prompt": visual_prompt,
+                                        "aspect_ratio": "9:16" if format_length == "short" else "16:9",
+                                        "format": "mp4",
+                                        "duration_seconds": scene_duration,
+                                    },
+                                    image_path,
+                                    url_field="video_url",
+                                )
+                                video_downloaded = True
+                                scene_provider = "video_gen"
+                            except (MediaPipelineError, httpx.HTTPError, OSError) as exc:
+                                reason = f"{type(exc).__name__}: {exc}"
+                                scene_errors.append({
                                     "scene": index,
-                                    "provider": "coverr",
+                                    "provider": "video_gen",
                                     "reason": reason,
-                                }
-                                provider_errors.append(provider_error)
-                                outcome = "empty" if "returned no video clips" in reason else "failed"
+                                })
+                                provider_errors.append(scene_errors[-1])
                                 log.warning(
-                                    "scene_visual scene=%02d provider=coverr status=%s reason=%s",
+                                    "scene_visual scene=%02d provider=video_gen status=failed reason=%s",
                                     index,
-                                    outcome,
+                                    reason[:600],
+                                )
+                        elif should_try_coverr:
+                            if not coverr_is_configured():
+                                reason = "COVERR_API_KEY is not configured"
+                                scene_errors.append({"scene": index, "provider": "coverr", "reason": reason})
+                                provider_errors.append(scene_errors[-1])
+                                log.warning(
+                                    "scene_visual scene=%02d provider=coverr status=unconfigured reason=%s",
+                                    index,
                                     reason,
                                 )
-                            if video_downloaded:
-                                scene_provider = "coverr"
-                            elif runway_is_configured():
+                            else:
+                                video_downloaded, coverr_errors = _download_coverr_video(
+                                    visual_prompt,
+                                    image_path,
+                                    topic=topic or script.get("title", ""),
+                                    on_heartbeat=visuals_heartbeat,
+                                )
+                                for reason in coverr_errors:
+                                    provider_error = {
+                                        "scene": index,
+                                        "provider": "coverr",
+                                        "reason": reason,
+                                    }
+                                    scene_errors.append(provider_error)
+                                    provider_errors.append(provider_error)
+                                    log.warning(
+                                        "scene_visual scene=%02d provider=coverr status=%s reason=%s",
+                                        index,
+                                        "empty" if "returned no video clips" in reason else "failed",
+                                        reason,
+                                    )
+                                if video_downloaded:
+                                    scene_provider = "coverr"
+                        if not video_downloaded and should_try_runway:
+                            if not runway_is_configured():
+                                reason = "RUNWAYML_API_SECRET is not configured"
+                                scene_errors.append({"scene": index, "provider": "runway", "reason": reason})
+                                provider_errors.append(scene_errors[-1])
+                                log.warning(
+                                    "scene_visual scene=%02d provider=runway status=unconfigured reason=%s",
+                                    index,
+                                    reason,
+                                )
+                            else:
                                 video_downloaded, runway_error = _download_runway_video(
                                     visual_prompt,
                                     image_path,
                                     on_heartbeat=visuals_heartbeat,
                                 )
                                 if runway_error:
-                                    provider_errors.append({
+                                    scene_error = {
                                         "scene": index,
                                         "provider": "runway",
                                         "reason": runway_error,
-                                    })
+                                    }
+                                    scene_errors.append(scene_error)
+                                    provider_errors.append(scene_error)
                                     log.warning(
                                         "scene_visual scene=%02d provider=runway status=failed reason=%s",
                                         index,
@@ -1453,49 +1683,19 @@ class ConfiguredMediaRenderer:
                                     )
                                 if video_downloaded:
                                     scene_provider = "runway"
-                        elif selected_visual == "runway":
-                            video_downloaded, runway_error = _download_runway_video(
-                                visual_prompt,
-                                image_path,
-                                on_heartbeat=visuals_heartbeat,
-                            )
-                            if runway_error:
-                                provider_errors.append({
-                                    "scene": index,
-                                    "provider": "runway",
-                                    "reason": runway_error,
-                                })
-                                log.warning(
-                                    "scene_visual scene=%02d provider=runway status=failed reason=%s",
-                                    index,
-                                    runway_error,
-                                )
-                            if video_downloaded:
-                                scene_provider = "runway"
-                        else:
-                            _post_asset(
-                                video_gen_url,
-                                video_gen_key,
-                                {
-                                    "prompt": visual_prompt,
-                                    "aspect_ratio": "9:16" if format_length == "short" else "16:9",
-                                    "format": "mp4",
-                                    "duration_seconds": scene_duration,
-                                },
-                                image_path,
-                                url_field="video_url",
-                            )
-                            video_downloaded = True
-                            scene_provider = "video_gen"
 
                         if not video_downloaded:
                             fallback_provider = image_visual_provider()
                             extension = ".jpg" if fallback_provider in {"pexels", "unsplash"} else ".png"
                             image_path = folder / f"scene-{index:02}{extension}"
                             fallback_reason = (
-                                f"{selected_visual} returned no video clip; "
+                                f"{animation_mode} mode produced no matching video clip; "
                                 f"falling back to {fallback_provider or 'dark frame'}"
                             )
+                            if scene_errors:
+                                fallback_reason += "; " + "; ".join(
+                                    error["reason"] for error in scene_errors
+                                )
                             if fallback_provider:
                                 try:
                                     visual_result = _download_fallback_visual(
@@ -1529,15 +1729,14 @@ class ConfiguredMediaRenderer:
                                 scene_provider,
                             )
                     else:
-                        extension = ".jpg" if selected_visual in {"pexels", "unsplash"} else ".png"
+                        fallback_provider = image_visual_provider()
+                        extension = ".jpg" if fallback_provider in {"pexels", "unsplash"} else ".png"
                         image_path = folder / f"scene-{index:02}{extension}"
-                        fallback_reason = (
-                            "no configured Coverr or Runway video provider; "
-                            f"using {selected_visual} image source"
-                        )
-                        if selected_visual == "pexels":
+                        fallback_reason = "no matching video provider was configured; using "
+                        fallback_reason += fallback_provider or "the branded dark frame"
+                        if fallback_provider == "pexels":
                             _download_pexels_photo(visual_prompt, image_path)
-                        elif selected_visual == "unsplash":
+                        elif fallback_provider == "unsplash":
                             visual_result = _download_unsplash_photo(
                                 visual_prompt,
                                 image_path,
@@ -1551,7 +1750,7 @@ class ConfiguredMediaRenderer:
                                 fallback_reason = str(
                                     visual_result.get("reason") or fallback_reason
                                 )
-                        else:
+                        elif fallback_provider == "http":
                             _post_asset(
                                 visual_url,
                                 visual_key,
@@ -1571,6 +1770,12 @@ class ConfiguredMediaRenderer:
                             index,
                             fallback_reason[:600],
                         )
+                    scene_error = "; ".join(item["reason"] for item in scene_errors) if scene_errors else None
+                    scene_results.append({
+                        "scene": index,
+                        "provider": scene_provider or "image_fallback",
+                        "error": scene_error,
+                    })
                     scene_video_providers.append({
                         "scene": index,
                         "provider": scene_provider or "image_fallback",
@@ -1664,6 +1869,8 @@ class ConfiguredMediaRenderer:
                 "width": output_width,
                 "height": output_height,
                 "format_length": format_length,
+                "animation_mode": animation_mode,
+                "style_preset": visual_style,
                 "duration_seconds": target_duration,
                 "video_provider": (
                     next(iter(used_providers))
@@ -1673,6 +1880,7 @@ class ConfiguredMediaRenderer:
                     else None
                 ),
                 "scene_video_providers": scene_video_providers,
+                "scenes": scene_results,
                 "provider_errors": provider_errors,
             }
 

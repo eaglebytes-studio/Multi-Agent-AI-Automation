@@ -396,6 +396,16 @@ assert media_pipeline.visual_style_prompt(
     genre="history_mystery",
     format_length="film",
 ).find("16:9") >= 0
+assert set(media_pipeline.style_presets["anime"]) >= {
+    "art_direction", "camera_motion", "lighting", "negative_terms",
+}
+assert media_pipeline.resolve_animation_mode("auto", "anime", "cinematic_story") == "generative"
+assert media_pipeline.resolve_animation_mode("auto", "real_cinematic", "auto") == "stock"
+assert media_pipeline.resolve_animation_mode("auto", "documentary", "documentary") == "stock"
+assert media_pipeline.resolve_animation_mode("stock", "anime", "cinematic_story") == "stock"
+assert "Shared visual anchor" in media_pipeline.visual_continuity_anchor(
+    "ocean exploration", "sci_fi", "documentary",
+)
 assert 30 <= media_pipeline.target_duration_seconds("short", 80) <= 60
 assert 180 <= media_pipeline.target_duration_seconds("episode", 450) <= 480
 assert 600 <= media_pipeline.target_duration_seconds("film", 1300) <= 1500
@@ -690,7 +700,11 @@ def mock_coverr_get(url, **kwargs):
         return httpx.Response(200, json={"hits": []}, request=httpx.Request("GET", url))
     return httpx.Response(
         200,
-        json={"hits": [{"urls": {"mp4_preview": "https://cdn.coverr.invalid/clip.mp4"}}]},
+        json={"hits": [{
+            "title": "Antarctica snow radar station",
+            "tags": ["antarctica", "snow", "radar"],
+            "urls": {"mp4_preview": "https://cdn.coverr.invalid/clip.mp4"},
+        }]},
         request=httpx.Request("GET", url),
     )
 
@@ -717,6 +731,15 @@ try:
         "filter": "is_vertical:true",
     }
     assert "filter" not in coverr_calls[1][1]["params"]
+    mismatched_url, mismatch_reason = media_pipeline._coverr_video_url(
+        {"hits": [{
+            "title": "City traffic at sunset",
+            "urls": {"mp4": "https://cdn.coverr.invalid/off-topic.mp4"},
+        }]},
+        {"antarctica", "snow", "radar"},
+    )
+    assert mismatched_url is None
+    assert "no clips matching topic keywords" in mismatch_reason
 finally:
     httpx.get = real_httpx_get
     httpx.stream = real_httpx_stream
@@ -1071,13 +1094,15 @@ try:
     original_coverr_downloader = media_pipeline._download_coverr_video
     original_runway_downloader = media_pipeline._download_runway_video
     video_provider_calls = []
+    runway_prompts = []
 
-    def failed_coverr_scene(prompt, destination, *, on_heartbeat=None):
+    def failed_coverr_scene(prompt, destination, *, topic="", on_heartbeat=None):
         video_provider_calls.append("coverr")
         return False, ["coverr HTTP 429: quota exceeded"]
 
     def successful_runway_scene(prompt, destination, *, on_heartbeat=None):
         video_provider_calls.append("runway")
+        runway_prompts.append(prompt)
         Path(destination).write_bytes(b"mock-runway-b-roll")
         return True, None
 
@@ -1090,6 +1115,8 @@ try:
         moving_rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
             SCRIPT,
             MockLiveUploader(),
+            visual_style="documentary",
+            genre="documentary",
         )
     finally:
         media_pipeline._download_coverr_video = original_coverr_downloader
@@ -1104,6 +1131,73 @@ try:
         "scene": 1,
         "provider": "coverr",
         "reason": "coverr HTTP 429: quota exceeded",
+    }]
+    assert moving_rendered["scenes"] == [{
+        "scene": 1,
+        "provider": "runway",
+        "error": "coverr HTTP 429: quota exceeded",
+    }]
+    assert moving_rendered["animation_mode"] == "auto"
+    assert moving_rendered["style_preset"] == "documentary"
+
+    video_provider_calls.clear()
+    runway_prompts.clear()
+    os.environ["COVERR_API_KEY"] = "mock-coverr-key"
+    os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
+    media_pipeline._download_coverr_video = failed_coverr_scene
+    media_pipeline._download_runway_video = successful_runway_scene
+    try:
+        generative_rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+            SCRIPT,
+            MockLiveUploader(),
+            visual_style="anime",
+            animation_mode="generative",
+            topic="ocean exploration",
+        )
+    finally:
+        media_pipeline._download_coverr_video = original_coverr_downloader
+        media_pipeline._download_runway_video = original_runway_downloader
+        os.environ["COVERR_API_KEY"] = ""
+        os.environ["RUNWAYML_API_SECRET"] = ""
+    assert video_provider_calls == ["runway"]
+    assert "Shared visual anchor for every scene: ocean exploration" in runway_prompts[0]
+    assert generative_rendered["scenes"] == [{
+        "scene": 1,
+        "provider": "runway",
+        "error": None,
+    }]
+
+    def successful_coverr_scene(prompt, destination, *, topic="", on_heartbeat=None):
+        video_provider_calls.append("coverr")
+        Path(destination).write_bytes(b"mock-coverr-b-roll")
+        return True, []
+
+    def unexpected_runway_scene(*args, **kwargs):
+        raise AssertionError("Explicit stock mode must not call Runway")
+
+    video_provider_calls.clear()
+    media_pipeline._download_coverr_video = successful_coverr_scene
+    media_pipeline._download_runway_video = unexpected_runway_scene
+    os.environ["COVERR_API_KEY"] = "mock-coverr-key"
+    os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
+    try:
+        stock_rendered = media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+            SCRIPT,
+            MockLiveUploader(),
+            visual_style="anime",
+            animation_mode="stock",
+            topic="ocean exploration",
+        )
+    finally:
+        media_pipeline._download_coverr_video = original_coverr_downloader
+        media_pipeline._download_runway_video = original_runway_downloader
+        os.environ["COVERR_API_KEY"] = ""
+        os.environ["RUNWAYML_API_SECRET"] = ""
+    assert video_provider_calls == ["coverr"]
+    assert stock_rendered["scenes"] == [{
+        "scene": 1,
+        "provider": "coverr",
+        "error": None,
     }]
 finally:
     media_pipeline.edge_tts_is_configured = real_edge_tts_configured
@@ -1350,6 +1444,14 @@ with TestClient(main.app) as client:
         assert main.AutoProduceInput(niche="test", platform="Facebook", genre=genre_value).genre == genre_value
     for style_value in style_values:
         assert main.AutoProduceInput(niche="test", platform="Facebook", visual_style=style_value).visual_style == style_value
+    for style_value in ("anime", "mythic", "sci_fi", "noir", "documentary"):
+        assert main.AutoProduceInput(niche="test", platform="Facebook", visual_style=style_value).visual_style == style_value
+    for mode_value in ("auto", "generative", "stock"):
+        assert main.AutoProduceInput(
+            niche="test",
+            platform="Facebook",
+            animation_mode=mode_value,
+        ).animation_mode == mode_value
     for length_value in length_values:
         assert main.AutoProduceInput(niche="test", platform="Facebook", format_length=length_value).format_length == length_value
     for invalid_fields in (
@@ -2388,11 +2490,15 @@ with TestClient(main.app) as client:
         "platform": "Instagram Reels",
         "idempotency_key": "ready-provider-preflight",
         "dry_run": False,
+        "visual_style": "anime",
+        "animation_mode": "generative",
     }, headers=AUTH)
     os.environ["DRY_RUN"] = ""
     assert live_ready_response.status_code == 200
     ready_job = live_ready_response.json()["job"]
     assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
+    assert ready_job["visual_style"] == "anime"
+    assert ready_job["animation_mode"] == "generative"
     assert main.AutoProduceInput.model_validate({
         "niche": "default live mode",
         "platform": "Instagram Reels",
@@ -2435,7 +2541,16 @@ with TestClient(main.app) as client:
         capture_production_stage("scripting", "scripting")
         return agents.parse_script(json.dumps({**SCRIPT, "title": "Mocked Live Pipeline"}))
 
-    def mock_configured_render(self, script, uploader, *, on_step=None, on_agent=None):
+    def mock_configured_render(
+        self,
+        script,
+        uploader,
+        *,
+        on_step=None,
+        on_agent=None,
+        animation_mode="auto",
+        topic="",
+    ):
         agent_for_stage = {
             "tts": "voiceover_producer",
             "visuals": "scene_director",
@@ -2459,6 +2574,13 @@ with TestClient(main.app) as client:
             "duration_seconds": 36,
             "video_provider": "runway",
             "scene_video_providers": [{"scene": 1, "provider": "runway"}],
+            "animation_mode": animation_mode,
+            "style_preset": "anime",
+            "scenes": [{
+                "scene": 1,
+                "provider": "runway",
+                "error": None,
+            }],
             "provider_errors": [{
                 "scene": 1,
                 "provider": "coverr",
@@ -2493,6 +2615,13 @@ with TestClient(main.app) as client:
     assert completed_live_job["result"]["handoff"]["dispatch_status"] == "sent"
     assert completed_live_job["result"]["media_url"] == "https://cdn.example.test/mock-live-production.mp4"
     assert completed_live_job["video_provider"] == "runway"
+    assert completed_live_job["animation_mode"] == "generative"
+    assert completed_live_job["style_preset"] == "anime"
+    assert completed_live_job["scenes"] == [{
+        "scene": 1,
+        "provider": "runway",
+        "error": None,
+    }]
     assert completed_live_job["scene_video_providers"] == [{"scene": 1, "provider": "runway"}]
     assert completed_live_job["provider_errors"] == [{
         "scene": 1,
@@ -2730,6 +2859,8 @@ with TestClient(main.app) as client:
         "dry_run": True,
         "schedule": {"mode": "cron", "timezone": "Asia/Kolkata", "run_at_iso": scheduled_for},
         "post_type": "image",
+        "visual_style": "documentary",
+        "animation_mode": "stock",
         "caption": "A scheduled tip",
         "hashtags": ["#gardening"],
     }, headers=tenant_a_headers)
@@ -2737,6 +2868,8 @@ with TestClient(main.app) as client:
     scheduled_post = scheduled_response.json()["scheduled_post"]
     scheduled_id = scheduled_post["scheduled_post_id"]
     assert scheduled_post["post_type"] == "image"
+    assert scheduled_post["visual_style"] == "documentary"
+    assert scheduled_post["animation_mode"] == "stock"
     assert scheduled_post["status"] == "scheduled"
     assert client.get("/pipeline/scheduled-posts", headers=tenant_b_headers).json()["scheduled_posts"] == []
     assert client.post(f"/pipeline/scheduled-posts/{scheduled_id}/pause", headers=tenant_b_headers).status_code == 404
