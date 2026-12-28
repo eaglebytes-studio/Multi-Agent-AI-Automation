@@ -135,9 +135,18 @@ EAGLEBYTES_WATERMARK_TEXT = "Eaglebytes"
 class MediaPipelineError(Exception):
     """Raised when a configured media provider fails or returns unusable data."""
 
-    def __init__(self, message: str, *, stage: str | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        stage: str | None = None,
+        scenes: list[dict] | None = None,
+        provider_errors: list[dict] | None = None,
+    ):
         super().__init__(message)
         self.stage = stage
+        self.scenes = scenes
+        self.provider_errors = provider_errors
 
 
 class RenderResult(Protocol):
@@ -1499,6 +1508,7 @@ class ConfiguredMediaRenderer:
         format_length: str = "short",
         animation_mode: str = "auto",
         topic: str = "",
+        style_anchor: str = "",
     ) -> dict:
         selected_tts = tts_provider()
         selected_visual = visual_provider()
@@ -1542,13 +1552,32 @@ class ConfiguredMediaRenderer:
                     )
 
             scenes = script["scenes"]
-            visual_anchor = visual_continuity_anchor(
+            visual_anchor = style_anchor or visual_continuity_anchor(
                 topic or script.get("title", ""),
                 visual_style,
                 genre,
             )
             target_duration = target_duration_seconds(format_length, len(script["voiceover"].split()))
-            scene_duration = target_duration / len(scenes)
+            generate_per_scene = animation_mode == "generative" or (
+                animation_mode == "auto" and effective_mode == "generative"
+            )
+            render_scenes = scenes
+            if generate_per_scene:
+                scene_count = max(len(scenes), math.ceil(target_duration / 5))
+                render_scenes = [
+                    {
+                        **scenes[index % len(scenes)],
+                        "_source_scene": index % len(scenes) + 1,
+                        "_shot_variant": index // len(scenes) + 1,
+                    }
+                    for index in range(scene_count)
+                ]
+            scene_duration = target_duration / len(render_scenes)
+            if generate_per_scene and not 3 <= scene_duration <= 6:
+                raise MediaPipelineError(
+                    "Generative scene count cannot fit the 3–6 second duration limit",
+                    stage="visuals",
+                )
             image_paths = []
             visual_fallback_reasons = []
             scene_video_providers = []
@@ -1560,12 +1589,20 @@ class ConfiguredMediaRenderer:
                     if on_step
                     else None
                 )
-                for index, scene in enumerate(scenes, 1):
+                for index, scene in enumerate(render_scenes, 1):
                     scene_errors = []
                     if on_step:
                         on_step("visuals_progress")
+                    source_scene = scene.get("_source_scene", index)
+                    shot_variant = scene.get("_shot_variant", 1)
+                    scene_description = scene["visual"]
+                    if shot_variant > 1:
+                        scene_description += (
+                            f" Distinct camera take {shot_variant}: use a new composition "
+                            "and motivated camera movement while preserving the same scene."
+                        )
                     visual_prompt = visual_style_prompt(
-                        scene["visual"],
+                        scene_description,
                         visual_style,
                         genre=genre,
                         format_length=format_length,
@@ -1685,6 +1722,33 @@ class ConfiguredMediaRenderer:
                                     scene_provider = "runway"
 
                         if not video_downloaded:
+                            if animation_mode == "generative":
+                                reason = (
+                                    "; ".join(error["reason"] for error in scene_errors)
+                                    or "Runway returned no video clip"
+                                )
+                                scene_result = {
+                                    "scene": index,
+                                    "source_scene": source_scene,
+                                    "provider": "runway",
+                                    "error": reason,
+                                    "prompt_used": visual_prompt,
+                                }
+                                if not any(
+                                    error.get("provider") == "runway"
+                                    for error in scene_errors
+                                ):
+                                    provider_errors.append({
+                                        "scene": index,
+                                        "provider": "runway",
+                                        "reason": reason,
+                                    })
+                                raise MediaPipelineError(
+                                    f"generative scene {index} failed: {reason}",
+                                    stage="visuals",
+                                    scenes=[*scene_results, scene_result],
+                                    provider_errors=provider_errors,
+                                )
                             fallback_provider = image_visual_provider()
                             extension = ".jpg" if fallback_provider in {"pexels", "unsplash"} else ".png"
                             image_path = folder / f"scene-{index:02}{extension}"
@@ -1773,8 +1837,10 @@ class ConfiguredMediaRenderer:
                     scene_error = "; ".join(item["reason"] for item in scene_errors) if scene_errors else None
                     scene_results.append({
                         "scene": index,
+                        "source_scene": source_scene,
                         "provider": scene_provider or "image_fallback",
                         "error": scene_error,
+                        "prompt_used": visual_prompt,
                     })
                     scene_video_providers.append({
                         "scene": index,
@@ -1871,6 +1937,7 @@ class ConfiguredMediaRenderer:
                 "format_length": format_length,
                 "animation_mode": animation_mode,
                 "style_preset": visual_style,
+                "style_anchor": visual_anchor,
                 "duration_seconds": target_duration,
                 "video_provider": (
                     next(iter(used_providers))

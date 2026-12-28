@@ -737,6 +737,7 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
         "genre": job.genre,
         "visual_style": job.visual_style,
         "animation_mode": job.animation_mode,
+        "style_anchor": job.style_anchor,
         "style_preset": result.get("style_preset", media_result.get("style_preset", job.visual_style)),
         "scenes": (
             result.get("scenes", media_result.get("scenes", []))
@@ -1168,6 +1169,7 @@ def _run_production_job(job_id: int) -> None:
         genre = job.genre
         visual_style = job.visual_style
         animation_mode = job.animation_mode
+        style_anchor = job.style_anchor
         format_length = job.format_length
         narrative_mode = job.narrative_mode
         series_id = job.series_id
@@ -1181,6 +1183,10 @@ def _run_production_job(job_id: int) -> None:
         tenant_id = job.tenant_id
         target_account_ids = list(job.target_account_ids or [])
         publish_at = job.publish_at
+        if not style_anchor:
+            style_anchor = media_pipeline.visual_continuity_anchor(niche, visual_style, genre)
+            job.style_anchor = style_anchor
+            db.commit()
     episode_summaries = _episode_summaries(tenant_id, series_id, episode_number)
 
     current_stage = {"name": "researching"}
@@ -1278,6 +1284,7 @@ def _run_production_job(job_id: int) -> None:
             genre=genre,
             visual_style=visual_style,
             animation_mode=animation_mode,
+            style_anchor=style_anchor,
             format_length=format_length,
             narrative_mode=narrative_mode,
             episode_summaries=episode_summaries,
@@ -1315,6 +1322,7 @@ def _run_production_job(job_id: int) -> None:
             "visual_style": visual_style,
             "animation_mode": animation_mode,
             "style_preset": production.get("style_preset", visual_style),
+            "style_anchor": production.get("style_anchor", style_anchor),
             "scenes": production.get("scenes", []),
             "format_length": format_length,
             "narrative_mode": narrative_mode,
@@ -1465,9 +1473,25 @@ def _run_production_job(job_id: int) -> None:
             error_message=error_message,
             result_json={
                 "agent_trace": [dict(item) for item in agent_trace],
+                "animation_mode": animation_mode,
+                "visual_style": visual_style,
+                "style_preset": visual_style,
+                "style_anchor": style_anchor,
                 **(
                     {"scripting_diagnostics": scripting_diagnostics}
                     if stage == "scripting"
+                    else {}
+                ),
+                **(
+                    {"scenes": exc.scenes}
+                    if isinstance(exc, media_pipeline.MediaPipelineError)
+                    and isinstance(exc.scenes, list)
+                    else {}
+                ),
+                **(
+                    {"provider_errors": exc.provider_errors}
+                    if isinstance(exc, media_pipeline.MediaPipelineError)
+                    and isinstance(exc.provider_errors, list)
                     else {}
                 ),
             },
@@ -1817,6 +1841,11 @@ def _queue_production_job(
             genre=data.genre,
             visual_style=data.visual_style,
             animation_mode=data.animation_mode,
+            style_anchor=media_pipeline.visual_continuity_anchor(
+                " ".join(normalize_text(data.niche).split()),
+                data.visual_style,
+                data.genre,
+            ),
             format_length=data.format_length,
             narrative_mode=data.narrative_mode,
             series_id=data.series_id,

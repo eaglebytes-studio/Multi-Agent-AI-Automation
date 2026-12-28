@@ -335,6 +335,7 @@ class ConfiguredMediaProducer:
         format_length: str = "short",
         animation_mode: str = "auto",
         topic: str = "",
+        style_anchor: str = "",
     ) -> dict:
         renderer = media_pipeline.ConfiguredMediaRenderer()
         return renderer.render_with_uploader(
@@ -347,6 +348,7 @@ class ConfiguredMediaProducer:
             format_length=format_length,
             animation_mode=animation_mode,
             topic=topic,
+            style_anchor=style_anchor,
         )
 
 
@@ -443,6 +445,7 @@ def run_production(
     visual_style: str = "real_cinematic",
     format_length: str = "short",
     animation_mode: str = "auto",
+    style_anchor: str = "",
     narrative_mode: str = "single",
     episode_summaries: list[dict] | None = None,
     series_id: str | None = None,
@@ -520,6 +523,11 @@ def run_production(
 
     niche = normalize_text(niche)
     language = normalize_text(language)
+    style_anchor = style_anchor or media_pipeline.visual_continuity_anchor(
+        niche,
+        visual_style,
+        genre,
+    )
     stage("researching")
     research_agents = ("trend_scout", "competitor_analyzer", "topic_ranker")
     research_started = {agent_id: start_agent(agent_id) for agent_id in research_agents}
@@ -546,6 +554,7 @@ def run_production(
         research["genre"] = genre
         research["visual_style"] = visual_style
         research["animation_mode"] = animation_mode
+        research["style_anchor"] = style_anchor
         research["format_length"] = format_length
         research["narrative_mode"] = narrative_mode
         research["prior_episode_summaries"] = list(episode_summaries or [])
@@ -686,6 +695,7 @@ def run_production(
             "format_length": format_length,
             "animation_mode": animation_mode,
             "topic": selected_topic,
+            "style_anchor": style_anchor,
             "on_step": on_step,
             "on_agent": on_agent,
         }
@@ -710,6 +720,7 @@ def run_production(
             "visual_style": visual_style,
             "animation_mode": animation_mode,
             "topic": selected_topic,
+            "style_anchor": style_anchor,
         }
         if supports_agent_trace:
             render_options["on_agent"] = on_agent
@@ -753,6 +764,7 @@ def run_production(
         "genre": genre,
         "visual_style": visual_style,
         "style_preset": visual_style,
+        "style_anchor": style_anchor or media.get("style_anchor", ""),
         "animation_mode": animation_mode,
         "scenes": media.get("scenes", []),
         "format_length": format_length,

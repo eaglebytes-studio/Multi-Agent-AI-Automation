@@ -101,17 +101,18 @@ db.ensure_production_job_stage_columns(legacy_engine)
 legacy_columns = {column["name"] for column in inspect(legacy_engine).get_columns("production_jobs")}
 assert {
     "current_stage", "stage_updated_at", "language", "views", "likes", "shares",
-    "comments", "estimated_earnings_usd",
+    "comments", "estimated_earnings_usd", "animation_mode", "style_anchor",
 } <= legacy_columns
 with legacy_engine.connect() as connection:
     migrated_job = connection.execute(text(
         "SELECT current_stage, stage_updated_at, language, views, likes, shares, comments, "
-        "estimated_earnings_usd FROM production_jobs WHERE id = 1"
+        "estimated_earnings_usd, animation_mode, style_anchor FROM production_jobs WHERE id = 1"
     )).one()
     assert migrated_job.current_stage == "tts" and migrated_job.stage_updated_at is not None
     assert migrated_job.language == "en-US"
     assert (migrated_job.views, migrated_job.likes, migrated_job.shares, migrated_job.comments) == (0, 0, 0, 0)
     assert migrated_job.estimated_earnings_usd == 0
+    assert migrated_job.animation_mode == "auto" and migrated_job.style_anchor == ""
 legacy_engine.dispose()
 
 ranked = discovery.rank_video_details([
@@ -1132,11 +1133,9 @@ try:
         "provider": "coverr",
         "reason": "coverr HTTP 429: quota exceeded",
     }]
-    assert moving_rendered["scenes"] == [{
-        "scene": 1,
-        "provider": "runway",
-        "error": "coverr HTTP 429: quota exceeded",
-    }]
+    assert moving_rendered["scenes"][0]["provider"] == "runway"
+    assert moving_rendered["scenes"][0]["error"] == "coverr HTTP 429: quota exceeded"
+    assert "Shared visual anchor" in moving_rendered["scenes"][0]["prompt_used"]
     assert moving_rendered["animation_mode"] == "auto"
     assert moving_rendered["style_preset"] == "documentary"
 
@@ -1159,13 +1158,20 @@ try:
         media_pipeline._download_runway_video = original_runway_downloader
         os.environ["COVERR_API_KEY"] = ""
         os.environ["RUNWAYML_API_SECRET"] = ""
-    assert video_provider_calls == ["runway"]
-    assert "Shared visual anchor for every scene: ocean exploration" in runway_prompts[0]
-    assert generative_rendered["scenes"] == [{
-        "scene": 1,
-        "provider": "runway",
-        "error": None,
-    }]
+    assert video_provider_calls == ["runway"] * len(runway_prompts)
+    assert len(generative_rendered["scenes"]) == len(runway_prompts)
+    assert all(
+        "Shared visual anchor for every scene: ocean exploration" in prompt
+        for prompt in runway_prompts
+    )
+    assert all(
+        scene["provider"] == "runway"
+        and scene["error"] is None
+        and "prompt_used" in scene
+        for scene in generative_rendered["scenes"]
+    )
+    generated_scene_duration = generative_rendered["duration_seconds"] / len(generative_rendered["scenes"])
+    assert 3 <= generated_scene_duration <= 6
 
     def successful_coverr_scene(prompt, destination, *, topic="", on_heartbeat=None):
         video_provider_calls.append("coverr")
@@ -1194,11 +1200,33 @@ try:
         os.environ["COVERR_API_KEY"] = ""
         os.environ["RUNWAYML_API_SECRET"] = ""
     assert video_provider_calls == ["coverr"]
-    assert stock_rendered["scenes"] == [{
-        "scene": 1,
-        "provider": "coverr",
-        "error": None,
-    }]
+    assert stock_rendered["scenes"][0]["provider"] == "coverr"
+    assert stock_rendered["scenes"][0]["error"] is None
+    assert "prompt_used" in stock_rendered["scenes"][0]
+
+    def failed_runway_scene(prompt, destination, *, on_heartbeat=None):
+        return False, "runway HTTP 401: rejected key"
+
+    media_pipeline._download_runway_video = failed_runway_scene
+    os.environ["RUNWAYML_API_SECRET"] = "mock-runway-key"
+    try:
+        try:
+            media_pipeline.ConfiguredMediaRenderer().render_with_uploader(
+                SCRIPT,
+                MockLiveUploader(),
+                visual_style="anime",
+                animation_mode="generative",
+                topic="ocean exploration",
+            )
+            raise AssertionError("Generative mode must not replace a failed Runway scene")
+        except media_pipeline.MediaPipelineError as exc:
+            assert "generative scene 1 failed" in str(exc)
+            assert exc.scenes[0]["provider"] == "runway"
+            assert "HTTP 401" in exc.scenes[0]["error"]
+            assert "Shared visual anchor" in exc.scenes[0]["prompt_used"]
+    finally:
+        media_pipeline._download_runway_video = original_runway_downloader
+        os.environ["RUNWAYML_API_SECRET"] = ""
 finally:
     media_pipeline.edge_tts_is_configured = real_edge_tts_configured
     media_pipeline._render_edge_tts = real_edge_renderer
@@ -2499,6 +2527,10 @@ with TestClient(main.app) as client:
     assert ready_job["dry_run"] is False and queued_live_jobs == [ready_job["job_id"]]
     assert ready_job["visual_style"] == "anime"
     assert ready_job["animation_mode"] == "generative"
+    assert ready_job["style_anchor"].startswith("Shared visual anchor for every scene:")
+    with db.Session() as session:
+        persisted_ready_job = session.get(db.ProductionJob, ready_job["job_id"])
+        assert persisted_ready_job.style_anchor == ready_job["style_anchor"]
     assert main.AutoProduceInput.model_validate({
         "niche": "default live mode",
         "platform": "Instagram Reels",
@@ -2550,7 +2582,9 @@ with TestClient(main.app) as client:
         on_agent=None,
         animation_mode="auto",
         topic="",
+        style_anchor="",
     ):
+        assert style_anchor == ready_job["style_anchor"]
         agent_for_stage = {
             "tts": "voiceover_producer",
             "visuals": "scene_director",
@@ -2575,11 +2609,13 @@ with TestClient(main.app) as client:
             "video_provider": "runway",
             "scene_video_providers": [{"scene": 1, "provider": "runway"}],
             "animation_mode": animation_mode,
+            "style_anchor": style_anchor,
             "style_preset": "anime",
             "scenes": [{
                 "scene": 1,
                 "provider": "runway",
                 "error": None,
+                "prompt_used": "mocked Runway scene prompt",
             }],
             "provider_errors": [{
                 "scene": 1,
@@ -2617,10 +2653,12 @@ with TestClient(main.app) as client:
     assert completed_live_job["video_provider"] == "runway"
     assert completed_live_job["animation_mode"] == "generative"
     assert completed_live_job["style_preset"] == "anime"
+    assert completed_live_job["style_anchor"] == ready_job["style_anchor"]
     assert completed_live_job["scenes"] == [{
         "scene": 1,
         "provider": "runway",
         "error": None,
+        "prompt_used": "mocked Runway scene prompt",
     }]
     assert completed_live_job["scene_video_providers"] == [{"scene": 1, "provider": "runway"}]
     assert completed_live_job["provider_errors"] == [{
@@ -2882,6 +2920,8 @@ with TestClient(main.app) as client:
         platform="Facebook",
         idempotency_key="scheduled-queue-worker-test",
         dry_run=True,
+        visual_style="anime",
+        animation_mode="generative",
         schedule=main.ScheduleInput(mode="queue"),
     )
     with db.Session.begin() as session:
@@ -2903,7 +2943,11 @@ with TestClient(main.app) as client:
     def complete_scheduled_job(job_id):
         scheduled_worker_calls.append(job_id)
         with db.Session.begin() as session:
-            session.get(db.ProductionJob, job_id).status = "completed"
+            scheduled_job = session.get(db.ProductionJob, job_id)
+            assert scheduled_job.animation_mode == "generative"
+            assert scheduled_job.visual_style == "anime"
+            assert scheduled_job.style_anchor.startswith("Shared visual anchor for every scene:")
+            scheduled_job.status = "completed"
 
     main._run_production_job = complete_scheduled_job
     try:

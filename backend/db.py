@@ -102,6 +102,7 @@ class ProductionJob(Base):
     genre: Mapped[str] = mapped_column(String(32), nullable=False, default="auto", server_default=text("'auto'"))
     visual_style: Mapped[str] = mapped_column(String(32), nullable=False, default="real_cinematic", server_default=text("'real_cinematic'"))
     animation_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="auto", server_default=text("'auto'"))
+    style_anchor: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default=text("''"))
     format_length: Mapped[str] = mapped_column(String(16), nullable=False, default="short", server_default=text("'short'"))
     narrative_mode: Mapped[str] = mapped_column(String(16), nullable=False, default="single", server_default=text("'single'"))
     series_id: Mapped[str | None] = mapped_column(String(128))
@@ -260,7 +261,7 @@ def ensure_tenant_schema(bind: Engine | None = None) -> None:
 
 
 def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:
-    """Migrate additive stage, language, and real-metrics fields for existing databases."""
+    """Migrate additive production settings, stage, language, and metrics fields."""
     target = bind or engine
     inspector = inspect(target)
     if not inspector.has_table("production_jobs"):
@@ -279,6 +280,7 @@ def ensure_production_job_stage_columns(bind: Engine | None = None) -> None:
         "genre": (String(32), "DEFAULT 'auto' NOT NULL"),
         "visual_style": (String(32), "DEFAULT 'real_cinematic' NOT NULL"),
         "animation_mode": (String(16), "DEFAULT 'auto' NOT NULL"),
+        "style_anchor": (Text(), "DEFAULT '' NOT NULL"),
         "format_length": (String(16), "DEFAULT 'short' NOT NULL"),
         "narrative_mode": (String(16), "DEFAULT 'single' NOT NULL"),
         "series_id": (String(128), None),
