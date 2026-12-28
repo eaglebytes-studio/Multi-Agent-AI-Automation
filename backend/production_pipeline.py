@@ -231,8 +231,17 @@ class LiveScriptProvider:
         world_consistency = research.get("world_consistency")
         if world_consistency:
             continuity += f"\nPreserve this shared character/world bible: {world_consistency}"
+        research_handoff = {
+            "trend_scout": research.get("trending_angles", []),
+            "competitor_analyzer": research.get("competitor_analysis", {}),
+            "topic_ranker": {
+                "selected_topic": research.get("selected_topic") or topic,
+                "angle_summary": research.get("angle_summary", ""),
+            },
+        }
         video_context["grounded_summary"] = (
-            f"{existing_summary}\nResearch angle: {research['angle_summary']}{continuity}"
+            f"{existing_summary}\nResearch agent handoff: "
+            f"{json.dumps(research_handoff, ensure_ascii=False)}{continuity}"
         )
         result = agents.content_script(
             topic,

@@ -265,6 +265,41 @@ assert "Genre: documentary" in research_prompts[0]
 assert "Visual style: motion_graphic" in research_prompts[0]
 assert "Format length: episode (3-8 minutes" in research_prompts[0]
 
+real_content_script = agents.content_script
+script_handoff_inputs = []
+research_handoff = {
+    "trend_scout": researched["trending_angles"],
+    "competitor_analyzer": researched["competitor_analysis"],
+    "topic_ranker": {
+        "selected_topic": researched["selected_topic"],
+        "angle_summary": researched["angle_summary"],
+    },
+}
+
+
+def capture_script_handoff(topic, platform, **kwargs):
+    script_handoff_inputs.append(kwargs["video_context"]["grounded_summary"])
+    return {"script": SCRIPT}
+
+
+agents.content_script = capture_script_handoff
+try:
+    production_pipeline.LiveScriptProvider().create_script(
+        researched["selected_topic"],
+        "YouTube Shorts",
+        {
+            **researched,
+            "original_brief": "Home gardening",
+            "language": "en-US",
+            "genre": "documentary",
+            "visual_style": "motion_graphic",
+            "format_length": "short",
+        },
+    )
+finally:
+    agents.content_script = real_content_script
+assert json.dumps(research_handoff, ensure_ascii=False) in script_handoff_inputs[0]
+
 script_prompts = []
 agents.call_llm = lambda prompt, **kwargs: (
     script_prompts.append(prompt) or {"text": json.dumps({

@@ -346,6 +346,15 @@ function ProductionWorkflow({ job }) {
   );
   const agentTrace = Array.isArray(job?.result?.agent_trace) ? job.result.agent_trace : [];
   const traceById = Object.fromEntries(agentTrace.map((entry) => [entry.agent_id, entry]));
+  const research = job?.result?.research || {};
+  const researchOutputs = {
+    trend_scout: research.trending_angles,
+    competitor_analyzer: research.competitor_analysis,
+    topic_ranker: {
+      selected_topic: job?.selected_topic || research.selected_topic,
+      angle_summary: job?.angle_summary || research.angle_summary,
+    },
+  };
   const stateFor = (node) => {
     if (node.id === 'brief') return job ? 'done' : 'idle';
     const rawStatus = traceById[node.id]?.status;
@@ -360,6 +369,7 @@ function ProductionWorkflow({ job }) {
   const runningNode = AGENT_PIPELINE_NODES.find((node) => stateFor(node) === 'running');
   const selected = AGENT_PIPELINE_NODE_BY_ID[selectedNode] || AGENT_PIPELINE_NODES[0];
   const selectedTrace = traceById[selected.id];
+  const selectedOutput = researchOutputs[selected.id];
 
   useEffect(() => {
     const preference = window.matchMedia?.('(prefers-reduced-motion: reduce)');
@@ -469,6 +479,12 @@ function ProductionWorkflow({ job }) {
           {selected.id === 'brief' ? job ? job.is_showcase ? 'Illustrative showcase' : `Job #${job.job_id}` : 'Ready for a new brief' : `${stateFor(selected)}${selectedTrace?.latency_ms != null ? ` · ${selectedTrace.latency_ms} ms` : ''}`}
         </span>
       </div>
+      {selectedOutput !== undefined && job && (
+        <details className="agent-data-output" open>
+          <summary>Research data · {selected.title}</summary>
+          <pre>{JSON.stringify(selectedOutput, null, 2)}</pre>
+        </details>
+      )}
     </section>
   );
 }
