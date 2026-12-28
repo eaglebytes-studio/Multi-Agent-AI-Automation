@@ -352,7 +352,8 @@ function ProductionWorkflow({ job }) {
     if (rawStatus === 'running') return 'running';
     if (rawStatus === 'completed' || rawStatus === 'done') return 'done';
     if (rawStatus === 'failed') return 'failed';
-    if (rawStatus === 'idle' || rawStatus === 'skipped' || rawStatus === 'pending') return 'idle';
+    if (rawStatus === 'skipped') return 'skipped';
+    if (rawStatus === 'idle' || rawStatus === 'pending') return 'idle';
     if (job?.status === 'completed') return node.id === 'analytics_tracker' ? 'idle' : 'done';
     return 'idle';
   };
@@ -379,6 +380,7 @@ function ProductionWorkflow({ job }) {
         <span className="agent-workflow-legend"><i />10 AI Agents · 2 Media Workers · 12 Connected Nodes</span>
       </div>
       <div className="agent-workflow-scroll">
+        {job?.dry_run && !job.is_showcase && <p className="dry-run-agent-note">Dry Run uses mock research and scripts. Media rendering and publishing are skipped; turn off Dry Run and pass the live-readiness checks to run those agents. Analytics requires verified platform metrics.</p>}
         <div className="agent-workflow-canvas">
           <div className="agent-tier-label research-tier">02 · RESEARCH BRANCH</div>
           <div className="agent-tier-label script-tier">03 · SCRIPT &amp; QA BRANCH</div>
@@ -490,7 +492,8 @@ function AgentStatusTable({ job }) {
             const entry = traceById[agent.id];
             const rawStatus = entry?.status;
             const status = rawStatus === 'completed' ? 'done'
-              : ['idle', 'pending', 'skipped'].includes(rawStatus) ? 'idle'
+              : rawStatus === 'skipped' ? 'skipped'
+                : ['idle', 'pending'].includes(rawStatus) ? 'idle'
                 : ['running', 'done', 'failed'].includes(rawStatus) ? rawStatus
                   : job?.status === 'completed' && agent.id !== 'analytics_tracker' ? 'done' : 'idle';
             return (

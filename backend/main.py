@@ -678,7 +678,7 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
     if isinstance(trace, list):
         trace_statuses = {
             "pending": "idle",
-            "skipped": "idle",
+            "skipped": "skipped",
             "running": "running",
             "completed": "done",
             "done": "done",
@@ -693,11 +693,16 @@ def _production_job_dict(job: ProductionJob, *, deduplicated: bool = False) -> d
             if not isinstance(agent_id, str) or not agent_id:
                 continue
             latency = item.get("latency_ms")
+            raw_status = item.get("status")
             public_trace.append({
                 "agent_id": agent_id,
                 "role": item.get("role") if isinstance(item.get("role"), str) else agent_id,
-                "status": trace_statuses.get(item.get("status"), "idle"),
-                "latency_ms": max(0, latency) if isinstance(latency, int) else 0,
+                "status": trace_statuses.get(raw_status, "idle"),
+                "latency_ms": (
+                    max(0, latency)
+                    if isinstance(latency, int) and raw_status not in {"pending", "skipped", "idle"}
+                    else None
+                ),
                 **({"detail": item["detail"]} if isinstance(item.get("detail"), str) else {}),
                 **(
                     {"hook_quality_warning": True}

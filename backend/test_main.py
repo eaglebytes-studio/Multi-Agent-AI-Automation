@@ -1989,12 +1989,12 @@ with TestClient(main.app) as client:
         "trend_scout", "competitor_analyzer", "topic_ranker", "hook_writer",
         "script_architect", "retention_optimizer",
     ))
-    assert all(trace_by_id[agent_id]["status"] == "idle" for agent_id in (
+    assert all(trace_by_id[agent_id]["status"] == "skipped" for agent_id in (
         "voiceover_producer", "caption_sync", "scene_director", "brand_compositor",
         "publish_dispatcher", "analytics_tracker",
     ))
     assert all({"agent_id", "role", "status", "latency_ms"} <= entry.keys() for entry in trace)
-    assert all(entry["status"] in {"idle", "running", "done", "failed"} for entry in trace)
+    assert all(entry["status"] in {"idle", "skipped", "running", "done", "failed"} for entry in trace)
     assert completed_job["publish_at"] == "2026-12-25T04:30:00Z"
     recent_jobs_response = client.get("/pipeline/auto-produce?limit=10", headers=AUTH)
     assert recent_jobs_response.status_code == 200
@@ -2370,7 +2370,7 @@ with TestClient(main.app) as client:
         "script_architect", "retention_optimizer", "voiceover_producer", "caption_sync",
         "scene_director", "brand_compositor", "publish_dispatcher",
     ))
-    assert live_trace["analytics_tracker"]["status"] == "idle"
+    assert live_trace["analytics_tracker"]["status"] == "skipped"
     assert len(live_handoff_payloads) == 1
     assert live_handoff_payloads[0][0]["dry_run"] is False
     assert live_handoff_payloads[0][0]["media_url"].endswith(".mp4")
